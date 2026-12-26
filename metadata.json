@@ -1,0 +1,14 @@
+{
+  "name": "Ledsagare 1.1",
+  "description": "\nRealtids kamera- och röstnavigation för synskadade och blinda med omedelbara hindervarningar.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "geolocation",
+    "accelerometer",
+    "gyroscope"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

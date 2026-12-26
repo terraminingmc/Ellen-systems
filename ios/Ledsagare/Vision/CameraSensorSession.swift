@@ -1,0 +1,137 @@
+import ARKit
+import AVFoundation
+import CoreMotion
+import Foundation
+import QuartzCore
+
+/// Native 30-60 FPS camera + CoreMotion sensor pipeline.
+/// Drops late video frames immediately instead of building a queue (safety-critical low latency).
+final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    private let captureSession = AVCaptureSession()
+    private let videoQueue = DispatchQueue(label: "se.ledsagare.video", qos: .userInteractive)
+    private let motionManager = CMMotionManager()
+    private let motionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "se.ledsagare.motion"
+        q.qualityOfService = .userInteractive
+        q.maxConcurrentOperationCount = 1
+        return q
+    }()
+
+    private var frameCountWindow = 0
+    private var lastFpsReportTime = CACurrentMediaTime()
+    private var isConfigured = false
+    private var isRunning = false
+
+    var onFpsUpdate: ((Double) -> Void)?
+    var onMotionUpdate: ((Double) -> Void)?
+
+    static func deviceSupportsLiDAR() -> Bool {
+        ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
+    }
+
+    func start(completion: @escaping (Result<Void, Error>) -> Void) {
+        videoQueue.async { [weak self] in
+            guard let self else { return }
+            if self.isRunning {
+                completion(.success(()))
+                return
+            }
+
+            do {
+                if !self.isConfigured {
+                    try self.configureCaptureSession()
+                    self.isConfigured = true
+                }
+                self.frameCountWindow = 0
+                self.lastFpsReportTime = CACurrentMediaTime()
+                self.captureSession.startRunning()
+                self.startMotionUpdates()
+                self.isRunning = true
+                completion(.success(()))
+            } catch {
+                completion(.failure(error))
+            }
+        }
+    }
+
+    func stop() {
+        videoQueue.async { [weak self] in
+            guard let self else { return }
+            if self.isRunning {
+                self.captureSession.stopRunning()
+                self.motionManager.stopDeviceMotionUpdates()
+                self.isRunning = false
+            }
+        }
+    }
+
+    private func configureCaptureSession() throws {
+        captureSession.beginConfiguration()
+        defer { captureSession.commitConfiguration() }
+
+        captureSession.sessionPreset = .hd1280x720
+
+        guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
+            throw NSError(
+                domain: "se.ledsagare.camera",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Ingen bakre kamera hittades på enheten."]
+            )
+        }
+
+        // Request smooth 30 FPS (upgradable to 60 FPS in Phase 2 once CoreML latency is benchmarked)
+        do {
+            try camera.lockForConfiguration()
+            camera.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+            camera.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+            camera.unlockForConfiguration()
+        } catch {
+            // Keep default camera frame duration if locked configuration is rejected
+        }
+
+        let input = try AVCaptureDeviceInput(device: camera)
+        if captureSession.canAddInput(input) {
+            captureSession.addInput(input)
+        }
+
+        let output = AVCaptureVideoDataOutput()
+        output.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ]
+        // Crucial real-time rule: always drop stale frames instead of queueing
+        output.alwaysDiscardsLateVideoFrames = true
+        output.setSampleBufferDelegate(self, queue: videoQueue)
+
+        if captureSession.canAddOutput(output) {
+            captureSession.addOutput(output)
+        }
+    }
+
+    private func startMotionUpdates() {
+        guard motionManager.isDeviceMotionAvailable else { return }
+        motionManager.deviceMotionUpdateInterval = 1.0 / 50.0
+        motionManager.startDeviceMotionUpdates(to: motionQueue) { [weak self] motion, _ in
+            guard let self, let motion else { return }
+            // Pitch in degrees relative to vertical chest-held orientation
+            let pitchDeg = (motion.attitude.pitch * 180.0 / .pi) - 90.0
+            self.onMotionUpdate?(pitchDeg)
+        }
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        frameCountWindow += 1
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastFpsReportTime
+        if elapsed >= 1.0 {
+            let fps = Double(frameCountWindow) / elapsed
+            frameCountWindow = 0
+            lastFpsReportTime = now
+            onFpsUpdate?(fps)
+        }
+    }
+}

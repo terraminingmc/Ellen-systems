@@ -1,0 +1,22 @@
+PROJEKT: Ledsagning
+En webbapp för blinda och synskadade som hjälper användaren att röra sig fritt inomhus och utomhus med kamera, sensorer, röst (Gemini Live) och lokal hinderdetektering (YOLO).
+
+ROLLER OCH ARBETSSÄTT
+- Användaren är projektledare (inte programmerare). Utvecklaren äger koden och förklarar tekniska begrepp på enkel svenska.
+- Diskutera och invänta ett tydligt ja före stora ändringar (ny arkitektur, modellbyte, ändrade säkerhetsregler eller omskrivning av ett lager).
+- Små buggfixar inom överenskommen plan görs direkt och redovisas kort efteråt.
+- Gissa aldrig. Rapportera alltid ärliga mätvärden från verklig testning på iPhone 13 mini (Safari).
+- Skicka alltid test- och prestandamätningar automatiskt till servern så projektledaren aldrig behöver läsa av siffror på skärmen.
+
+TRE LAGER (ORUBBLIGA REGLER)
+1. Molnlagret (Gemini Live): Seende och berättande röst. Beskriver rum, miljöer, skyltar/text och svarar på frågor. Ansvarar aldrig för akuta kollisionsstopp och säger aldrig "Stanna!" eller "Akta!" på eget initiativ.
+2. YOLO-lagret (vakten): Lokal objektdetektering i Web Worker på enheten (mål 30–60 bilder/s på iPhone 13 mini, utan bildkö). Sköter akuta hindervarningar helt utan nätberoende och avbryter alltid molnlagret direkt.
+3. Kontrolllagret (beslutsfattaren): Beräknar gånghastighet från steg och närmandehastighet från kameran, varnar utifrån tid till kollision (startvärde ca 2 s) med hysteres, och styr talprioritet: 1) stopp, 2) försiktighet, 3) molnlagret.
+
+SPRÅK, RIKTNINGAR OCH TYSTNAD I APPEN
+- Klar, lugn, naturlig och saklig svenska. Aldrig robotfraser ("Jag ser att") och inga gissningar vid otydlig bild.
+- Aldrig klockslag (aldrig kl 12/3/9). Använd vardagliga riktningar: rakt fram, snett till vänster/höger, till vänster/höger samt avstånd i meter/halvmeter (eller steg/decimeter under 1 m).
+- Helt tyst när användaren står stilla utan förändring, om användaren inte frågar något.
+- Inga varningspip. Upprepa inte samma varning för ett stillastående hinder. Kommentera aldrig larm vs bild och säg aldrig åt användaren att lita på fötter, käpp eller hörsel.
+- Nytt rum: lugn översikt i 2–3 korta meningar (rumstyp, trösklar/trappor uppåt eller nedåt, fri gångväg, dörrar och möbler). Avbryt alltid direkt om användaren börjar prata.
+- GPS-navigering byggs först när de tre lagren fungerar och är verifierade.
