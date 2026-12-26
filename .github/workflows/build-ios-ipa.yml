@@ -7,6 +7,9 @@ on:
       - ".github/workflows/build-ios-ipa.yml"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-ipa:
     name: Build Unsigned Ledsagare IPA
@@ -57,3 +60,17 @@ jobs:
           name: Ledsagare-unsigned-ipa
           path: ios/Ledsagare-unsigned.ipa
           retention-days: 30
+
+      - name: Publish direct IPA link to GitHub Release (latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BUILD_NOTE="Senaste osignerade IPA-filen för sideloadning på iPhone. Byggd $(date -u '+%Y-%m-%d %H:%M UTC') (${GITHUB_SHA:0:7})."
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest ios/Ledsagare-unsigned.ipa --clobber
+            gh release edit latest --notes "$BUILD_NOTE"
+          else
+            gh release create latest ios/Ledsagare-unsigned.ipa \
+              --title "Ledsagare Native (Senaste bygge)" \
+              --notes "$BUILD_NOTE"
+          fi

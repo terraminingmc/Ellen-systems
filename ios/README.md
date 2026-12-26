@@ -11,9 +11,9 @@ Det här är den inbyggda Swift-grunden för **Ledsagare** på iPhone (iOS 16+, 
 
 ## Bygga och installera på iPhone (utan Mac)
 1. Synka projektet till ditt GitHub-repo.
-2. Öppna fliken **Actions** i ditt GitHub-repo och klicka på körningen **Build iOS IPA (Unsigned)** (du kan även klicka på **Run workflow** manuellt).
-3. När bygget är grönt, ladda ner artefakten **`Ledsagare-unsigned-ipa`** (innehåller `Ledsagare-unsigned.ipa`).
-4. Signera och installera `.ipa`-filen lokalt på din iPhone med ditt sideload-verktyg (t.ex. SideStore, Sideloadly eller ESign).
+2. GitHub bygger automatiskt `.ipa`-filen och publicerar den direkt under **Releases → latest** (utan zip-fil):
+   `https://github.com/<användarnamn>/<reponamn>/releases/download/latest/Ledsagare-unsigned.ipa`
+3. Öppna länken i Safari på din iPhone, ladda ner `Ledsagare-unsigned.ipa` och signera/installera med ditt sideload-verktyg (t.ex. ESign, SideStore eller Sideloadly).
 
 ## Fas 1-test på iPhone 13 mini
 1. Öppna **Ledsagare** och tryck på **Starta Ledsagare**. Godkänn kamera och mikrofon.
