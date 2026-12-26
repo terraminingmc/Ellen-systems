@@ -28,14 +28,15 @@ struct ContentView: View {
 
                 // Hardware verification summary for Phase 1 benchmark on iPhone 13 mini
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Hårdvarukontroll")
+                    Text("Hårdvarukontroll (v0.1.1)")
                         .font(.subheadline.bold())
                         .foregroundColor(.yellow)
 
-                    Text(String(format: "Kamera: %.1f bilder/sekund", coordinator.stateMachine.cameraFps))
+                    Text(String(format: "Kamera: %.1f bilder/s (värsta ruta: %.0f ms)", coordinator.stateMachine.cameraFps, coordinator.stateMachine.worstFrameMs))
                     Text("Ekosläckning (VoiceProcessingIO): \(coordinator.stateMachine.voiceProcessingActive ? "Aktiv" : "Ej aktiv")")
                     Text(String(format: "Mikrofonnivå (RMS): %.3f", coordinator.stateMachine.micLevelRms))
                     Text(String(format: "Rörelsesensor: %@ (lutning %.0f°)", coordinator.stateMachine.motionActive ? "Aktiv" : "Väntar", coordinator.stateMachine.pitchDegrees))
+                    Text("Värme: \(coordinator.stateMachine.thermalLabelSv)")
                     Text("3D-sensor: \(coordinator.stateMachine.hasLiDAR ? "LiDAR aktivt" : "Ingen LiDAR (CoreML + ARKit i Fas 2)")")
                 }
                 .font(.footnote.monospaced())
@@ -55,7 +56,7 @@ struct ContentView: View {
                     Text(coordinator.isActive ? "Stoppa Ledsagare" : "Starta Ledsagare")
                         .font(.title.bold())
                         .foregroundColor(.black)
-                        .frame(maxWidth: .infinity, minHeight: 110)
+                        .frame(maxWidth: .infinity, minHeight: 100)
                         .background(coordinator.isActive ? Color.orange : Color.green)
                         .cornerRadius(22)
                 }
@@ -69,13 +70,28 @@ struct ContentView: View {
                     Text("Testa lokalt stopp och vibration")
                         .font(.headline.bold())
                         .foregroundColor(.white)
-                        .frame(maxWidth: .infinity, minHeight: 64)
+                        .frame(maxWidth: .infinity, minHeight: 60)
                         .background(coordinator.isActive ? Color.red : Color.gray.opacity(0.4))
                         .cornerRadius(16)
                 }
                 .disabled(!coordinator.isActive)
                 .accessibilityLabel("Testa lokalt stopp och vibration")
                 .accessibilityHint("Spelar upp Stanna lokalt med dubbel vibration")
+
+                // Copy offline metrics summary for pasting into chat
+                Button(action: {
+                    coordinator.copyMetricsToClipboard()
+                }) {
+                    Text(coordinator.metricsCopiedRecently ? "Metrics kopierad!" : "Kopiera metrics")
+                        .font(.headline.bold())
+                        .foregroundColor(.black)
+                        .frame(maxWidth: .infinity, minHeight: 56)
+                        .background(coordinator.stateMachine.hasMetricsData ? Color.yellow : Color.gray.opacity(0.4))
+                        .cornerRadius(16)
+                }
+                .disabled(!coordinator.stateMachine.hasMetricsData)
+                .accessibilityLabel(coordinator.metricsCopiedRecently ? "Metrics kopierad" : "Kopiera metrics")
+                .accessibilityHint("Kopierar mätdata från kameran, ekosläckning, värme och stopptester till urklipp")
             }
             .padding(20)
             .background(Color.black.ignoresSafeArea())

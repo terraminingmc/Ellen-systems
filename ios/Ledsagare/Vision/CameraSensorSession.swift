@@ -20,10 +20,12 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
     private var frameCountWindow = 0
     private var lastFpsReportTime = CACurrentMediaTime()
+    private var lastFrameTime: Double = 0
+    private var worstFrameMsWindow: Double = 0
     private var isConfigured = false
     private var isRunning = false
 
-    var onFpsUpdate: ((Double) -> Void)?
+    var onFpsUpdate: ((Double, Double) -> Void)?
     var onMotionUpdate: ((Double) -> Void)?
 
     static func deviceSupportsLiDAR() -> Bool {
@@ -45,6 +47,8 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
                 }
                 self.frameCountWindow = 0
                 self.lastFpsReportTime = CACurrentMediaTime()
+                self.lastFrameTime = 0
+                self.worstFrameMsWindow = 0
                 self.captureSession.startRunning()
                 self.startMotionUpdates()
                 self.isRunning = true
@@ -124,14 +128,24 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        frameCountWindow += 1
         let now = CACurrentMediaTime()
+        if lastFrameTime > 0 {
+            let deltaMs = (now - lastFrameTime) * 1000.0
+            if deltaMs > worstFrameMsWindow {
+                worstFrameMsWindow = deltaMs
+            }
+        }
+        lastFrameTime = now
+
+        frameCountWindow += 1
         let elapsed = now - lastFpsReportTime
         if elapsed >= 1.0 {
             let fps = Double(frameCountWindow) / elapsed
+            let worstMs = worstFrameMsWindow
             frameCountWindow = 0
+            worstFrameMsWindow = 0
             lastFpsReportTime = now
-            onFpsUpdate?(fps)
+            onFpsUpdate?(fps, worstMs)
         }
     }
 }

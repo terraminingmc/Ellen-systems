@@ -39,11 +39,14 @@ final class GuideStateMachine: ObservableObject {
     @Published private(set) var state: GuideState = .idle
     @Published private(set) var statusMessage: String = "Tryck på Starta för att testa kamera, sensorer och ljud."
     @Published var cameraFps: Double = 0
+    @Published var worstFrameMs: Double = 0
     @Published var micLevelRms: Float = 0
     @Published var voiceProcessingActive: Bool = false
     @Published var motionActive: Bool = false
     @Published var pitchDegrees: Double = 0
+    @Published var thermalLabelSv: String = "Normal"
     @Published var hasLiDAR: Bool = false
+    @Published var hasMetricsData: Bool = false
 
     private var lockUntil: Date = .distantPast
 
