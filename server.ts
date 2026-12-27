@@ -1,4 +1,5 @@
 import "dotenv/config";
+import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import http from "http";
@@ -447,6 +448,243 @@ async function startServer() {
 
   app.get("/api/walk-log/latest", (_req, res) => {
     res.json(walkSessionManager.getLatestSummary());
+  });
+
+  // --- Native iOS Telemetry & Debug Snapshot Endpoints ---
+  const IOS_LOG_DIR = path.resolve(__dirname, "walk_logs");
+  const IOS_SNAPSHOT_DIR = path.resolve(IOS_LOG_DIR, "ios-snapshots");
+  const IOS_LATEST_PATH = path.resolve(IOS_LOG_DIR, "ios-latest.json");
+  const iosSessions: Record<string, unknown>[] = [];
+  const iosRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+  const verifyIosTelemetryToken = (req: express.Request): boolean => {
+    const expected = (process.env.IOS_TELEMETRY_TOKEN || "").trim();
+    if (!expected) return true;
+    const provided = String(req.headers["x-ledsagare-token"] || "").trim();
+    const expectedBuf = Buffer.from(expected, "utf8");
+    const providedBuf = Buffer.from(provided, "utf8");
+    if (expectedBuf.length !== providedBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, providedBuf);
+  };
+
+  const allowIosRate = (req: express.Request, maxPerMin: number): boolean => {
+    const ip = String(req.ip || req.socket.remoteAddress || "unknown").slice(0, 64);
+    const now = Date.now();
+    if (iosRateBuckets.size > 500) {
+      iosRateBuckets.clear();
+    }
+    const existing = iosRateBuckets.get(ip);
+    if (!existing || now > existing.resetAt) {
+      iosRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
+      return true;
+    }
+    if (existing.count >= maxPerMin) return false;
+    existing.count += 1;
+    return true;
+  };
+
+  const safeNum = (v: unknown, fallback = 0): number =>
+    typeof v === "number" && Number.isFinite(v) ? v : fallback;
+
+  app.post("/api/ios/telemetry", (req, res) => {
+    if (!verifyIosTelemetryToken(req)) {
+      res.status(401).json({ error: "unauthorized" });
+      return;
+    }
+    if (!allowIosRate(req, 60)) {
+      res.status(429).json({ error: "rate_limited" });
+      return;
+    }
+    try {
+      const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const rawSessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+      const sessionId = /^[A-Za-z0-9._-]{1,64}$/.test(rawSessionId)
+        ? rawSessionId
+        : `ios-${Date.now()}`;
+
+      let snapshotFile: string | null = null;
+      if (
+        typeof body.snapshotJpegBase64 === "string" &&
+        body.snapshotJpegBase64.length > 200 &&
+        body.snapshotJpegBase64.length <= 350_000
+      ) {
+        const cleanB64 = body.snapshotJpegBase64.replace(/^data:image\/jpeg;base64,/, "");
+        const buf = Buffer.from(cleanB64, "base64");
+        if (buf.length > 100 && buf.length <= 260_000 && buf[0] === 0xff && buf[1] === 0xd8) {
+          fs.mkdirSync(IOS_SNAPSHOT_DIR, { recursive: true });
+          const fileName = `${sessionId}-${Date.now()}.jpg`;
+          const target = path.resolve(IOS_SNAPSHOT_DIR, fileName);
+          if (target.startsWith(IOS_SNAPSHOT_DIR + path.sep)) {
+            fs.writeFileSync(target, buf);
+            snapshotFile = fileName;
+            const existingFiles = fs
+              .readdirSync(IOS_SNAPSHOT_DIR)
+              .filter((f) => f.endsWith(".jpg"))
+              .sort();
+            while (existingFiles.length > 40) {
+              const oldest = existingFiles.shift();
+              if (oldest) {
+                const oldestPath = path.resolve(IOS_SNAPSHOT_DIR, oldest);
+                if (oldestPath.startsWith(IOS_SNAPSHOT_DIR + path.sep)) {
+                  try {
+                    fs.unlinkSync(oldestPath);
+                  } catch {
+                    // ignore cleanup race
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const rawSamples = Array.isArray(body.recentSamples) ? body.recentSamples.slice(-60) : [];
+      const recentSamples = rawSamples
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+        .map((s) => ({
+          tSec: Number(safeNum(s.tSec).toFixed(1)),
+          fps: Number(safeNum(s.fps).toFixed(1)),
+          worstFrameMs: Number(safeNum(s.worstFrameMs).toFixed(1)),
+          micRms: Number(safeNum(s.micRms).toFixed(3)),
+          voiceProc: Boolean(s.voiceProc),
+          pitchDeg: Math.round(safeNum(s.pitchDeg)),
+          thermal: String(s.thermal || "unknown").slice(0, 16),
+          batteryPct: Math.round(safeNum(s.batteryPct, -1)),
+          state: String(s.state || "unknown").slice(0, 24),
+        }));
+
+      const rawEvents = Array.isArray(body.recentEvents) ? body.recentEvents.slice(-100) : [];
+      const recentEvents = rawEvents
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+        .map((e) => ({
+          tSec: Number(safeNum(e.tSec).toFixed(1)),
+          type: String(e.type || "event").slice(0, 40),
+          detail: String(e.detail || "").slice(0, 200),
+        }));
+
+      const record: Record<string, unknown> = {
+        receivedAt: new Date().toISOString(),
+        sessionId,
+        buildVersion: String(body.buildVersion || "unknown").slice(0, 24),
+        deviceModel: String(body.deviceModel || "unknown").slice(0, 32),
+        iosVersion: String(body.iosVersion || "unknown").slice(0, 24),
+        hasLiDAR: Boolean(body.hasLiDAR),
+        startedAtIso: String(body.startedAtIso || "").slice(0, 40),
+        durationSec: Number(safeNum(body.durationSec).toFixed(1)),
+        sampleCount: Math.max(0, Math.round(safeNum(body.sampleCount))),
+        fpsMin: Number(safeNum(body.fpsMin).toFixed(1)),
+        fpsAvg: Number(safeNum(body.fpsAvg).toFixed(1)),
+        fpsMax: Number(safeNum(body.fpsMax).toFixed(1)),
+        worstFrameMsPeak: Number(safeNum(body.worstFrameMsPeak).toFixed(1)),
+        voiceProcessingActive: Boolean(body.voiceProcessingActive),
+        audioRoute: String(body.audioRoute || "unknown").slice(0, 80),
+        thermalPeak: String(body.thermalPeak || "unknown").slice(0, 16),
+        batteryStartPct: Math.round(safeNum(body.batteryStartPct, -1)),
+        batteryEndPct: Math.round(safeNum(body.batteryEndPct, -1)),
+        stopTestCount: Math.max(0, Math.round(safeNum(body.stopTestCount))),
+        maxStopPreemptMs: Number(safeNum(body.maxStopPreemptMs).toFixed(2)),
+        latestSnapshotFile: snapshotFile,
+        recentSamples,
+        recentEvents,
+      };
+
+      const existingIdx = iosSessions.findIndex((s) => s.sessionId === sessionId);
+      if (existingIdx >= 0) {
+        const prevSnap = iosSessions[existingIdx].latestSnapshotFile;
+        if (!record.latestSnapshotFile && typeof prevSnap === "string") {
+          record.latestSnapshotFile = prevSnap;
+        }
+        iosSessions[existingIdx] = record;
+      } else {
+        iosSessions.push(record);
+        if (iosSessions.length > 20) {
+          iosSessions.shift();
+        }
+      }
+
+      fs.mkdirSync(IOS_LOG_DIR, { recursive: true });
+      fs.writeFileSync(IOS_LATEST_PATH, JSON.stringify(iosSessions, null, 2), "utf8");
+
+      walkSessionManager.logEvent(sessionId, "client", "ios_telemetry_sync", {
+        buildVersion: record.buildVersion,
+        fpsAvg: record.fpsAvg,
+        worstFrameMsPeak: record.worstFrameMsPeak,
+        voiceProcessingActive: record.voiceProcessingActive,
+        audioRoute: record.audioRoute,
+        thermalPeak: record.thermalPeak,
+        stopTestCount: record.stopTestCount,
+        latestSnapshotFile: record.latestSnapshotFile,
+      });
+
+      res.status(200).json({ ok: true, sessionId, snapshotFile });
+    } catch {
+      res.status(400).json({ error: "invalid_payload" });
+    }
+  });
+
+  app.get("/api/ios/telemetry/latest", (req, res) => {
+    if (!verifyIosTelemetryToken(req)) {
+      res.status(401).json({ error: "unauthorized" });
+      return;
+    }
+    if (!allowIosRate(req, 120)) {
+      res.status(429).json({ error: "rate_limited" });
+      return;
+    }
+    let sessions = iosSessions;
+    if (sessions.length === 0 && fs.existsSync(IOS_LATEST_PATH)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(IOS_LATEST_PATH, "utf8"));
+        if (Array.isArray(parsed)) {
+          sessions = parsed as Record<string, unknown>[];
+        }
+      } catch {
+        // ignore parse failure
+      }
+    }
+    const latest = sessions[sessions.length - 1] ?? null;
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      count: sessions.length,
+      latestSession: latest,
+      recentSessions: sessions.slice(-5).map((s) => ({
+        sessionId: s.sessionId,
+        receivedAt: s.receivedAt,
+        buildVersion: s.buildVersion,
+        durationSec: s.durationSec,
+        fpsAvg: s.fpsAvg,
+        worstFrameMsPeak: s.worstFrameMsPeak,
+        audioRoute: s.audioRoute,
+        thermalPeak: s.thermalPeak,
+        stopTestCount: s.stopTestCount,
+        latestSnapshotFile: s.latestSnapshotFile,
+      })),
+    });
+  });
+
+  app.get("/api/ios/telemetry/snapshot/:filename", (req, res) => {
+    if (!verifyIosTelemetryToken(req)) {
+      res.status(401).json({ error: "unauthorized" });
+      return;
+    }
+    if (!allowIosRate(req, 120)) {
+      res.status(429).json({ error: "rate_limited" });
+      return;
+    }
+    const filename = String(req.params.filename || "");
+    if (!/^[A-Za-z0-9._-]+\.jpg$/.test(filename)) {
+      res.status(400).json({ error: "invalid_filename" });
+      return;
+    }
+    const resolved = path.resolve(IOS_SNAPSHOT_DIR, filename);
+    if (!resolved.startsWith(IOS_SNAPSHOT_DIR + path.sep) || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    res.type("image/jpeg").sendFile(resolved);
   });
 
   app.get("/api/version", (_req, res) => {

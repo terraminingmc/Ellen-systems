@@ -45,6 +45,8 @@ final class GuideStateMachine: ObservableObject {
     @Published var motionActive: Bool = false
     @Published var pitchDegrees: Double = 0
     @Published var thermalLabelSv: String = "Normal"
+    @Published var audioRouteLabel: String = "Väntar"
+    @Published var cloudSyncStatus: String = "Väntar"
     @Published var hasLiDAR: Bool = false
     @Published var hasMetricsData: Bool = false
 

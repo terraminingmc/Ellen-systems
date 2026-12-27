@@ -27,22 +27,21 @@ struct ContentView: View {
                 .accessibilityElement(children: .combine)
 
                 // Hardware verification summary for Phase 1 benchmark on iPhone 13 mini
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Hårdvarukontroll (v0.1.1)")
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Hårdvarukontroll (v0.1.2)")
                         .font(.subheadline.bold())
                         .foregroundColor(.yellow)
 
                     Text(String(format: "Kamera: %.1f bilder/s (värsta ruta: %.0f ms)", coordinator.stateMachine.cameraFps, coordinator.stateMachine.worstFrameMs))
-                    Text("Ekosläckning (VoiceProcessingIO): \(coordinator.stateMachine.voiceProcessingActive ? "Aktiv" : "Ej aktiv")")
+                    Text("Ekosläckning: \(coordinator.stateMachine.voiceProcessingActive ? "Aktiv" : "Ej aktiv") · \(coordinator.stateMachine.audioRouteLabel)")
                     Text(String(format: "Mikrofonnivå (RMS): %.3f", coordinator.stateMachine.micLevelRms))
-                    Text(String(format: "Rörelsesensor: %@ (lutning %.0f°)", coordinator.stateMachine.motionActive ? "Aktiv" : "Väntar", coordinator.stateMachine.pitchDegrees))
-                    Text("Värme: \(coordinator.stateMachine.thermalLabelSv)")
-                    Text("3D-sensor: \(coordinator.stateMachine.hasLiDAR ? "LiDAR aktivt" : "Ingen LiDAR (CoreML + ARKit i Fas 2)")")
+                    Text(String(format: "Rörelsesensor: %@ (lutning %.0f°) · Värme: %@", coordinator.stateMachine.motionActive ? "Aktiv" : "Väntar", coordinator.stateMachine.pitchDegrees, coordinator.stateMachine.thermalLabelSv))
+                    Text("Molnlogg: \(coordinator.stateMachine.cloudSyncStatus)")
                 }
                 .font(.footnote.monospaced())
                 .foregroundColor(.white.opacity(0.92))
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
+                .padding(14)
                 .background(Color.white.opacity(0.06))
                 .cornerRadius(14)
                 .accessibilityElement(children: .combine)

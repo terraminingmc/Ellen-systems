@@ -38,6 +38,7 @@ final class MetricsRecorder {
         let fpsMax: Double
         let worstFrameMsPeak: Double
         let voiceProcessingActive: Bool
+        let audioRoute: String
         let thermalPeak: String
         let batteryStartPct: Int
         let batteryEndPct: Int
@@ -66,9 +67,14 @@ final class MetricsRecorder {
     private var maxStopPreemptMs: Double = 0
     private var hasLiDAR = false
     private var voiceProcessingSeen = false
+    private var latestAudioRoute = "Okänd"
 
     init() {
         UIDevice.current.isBatteryMonitoringEnabled = true
+    }
+
+    func setAudioRoute(_ route: String) {
+        latestAudioRoute = route
     }
 
     func beginSession(hasLiDAR: Bool) {
@@ -85,6 +91,7 @@ final class MetricsRecorder {
         voiceProcessingSeen = false
         stopTestCount = 0
         maxStopPreemptMs = 0
+        latestAudioRoute = "Startar"
 
         let thermal = Self.thermalCode(ProcessInfo.processInfo.thermalState)
         lastThermalRaw = thermal
@@ -168,10 +175,8 @@ final class MetricsRecorder {
         }
     }
 
-    func buildClipboardReport() -> String {
-        guard hasData else {
-            return "Ledsagare Metrics: ingen inspelad session ännu."
-        }
+    func buildSummary() -> Summary? {
+        guard hasData else { return nil }
 
         let validFps = samples.map(\.fps).filter { $0 > 0 }
         let fpsMin = validFps.min() ?? 0
@@ -183,9 +188,9 @@ final class MetricsRecorder {
             events.last?.tSec ?? 0
         )
 
-        let summary = Summary(
+        return Summary(
             sessionId: sessionId,
-            buildVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.1",
+            buildVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.2",
             deviceModel: Self.deviceIdentifier(),
             iosVersion: UIDevice.current.systemVersion,
             hasLiDAR: hasLiDAR,
@@ -197,14 +202,21 @@ final class MetricsRecorder {
             fpsMax: (fpsMax * 10).rounded() / 10,
             worstFrameMsPeak: (worstPeak * 10).rounded() / 10,
             voiceProcessingActive: voiceProcessingSeen,
+            audioRoute: latestAudioRoute,
             thermalPeak: Self.thermalNameForRank(thermalPeakRank),
             batteryStartPct: batteryStartPct,
             batteryEndPct: batteryEndPct,
             stopTestCount: stopTestCount,
             maxStopPreemptMs: (maxStopPreemptMs * 100).rounded() / 100,
-            recentSamples: Array(samples.suffix(15)),
-            recentEvents: Array(events.suffix(25))
+            recentSamples: Array(samples.suffix(20)),
+            recentEvents: Array(events.suffix(40))
         )
+    }
+
+    func buildClipboardReport() -> String {
+        guard let summary = buildSummary() else {
+            return "Ledsagare Metrics: ingen inspelad session ännu."
+        }
 
         persistLatestReportToDisk(summary: summary)
 

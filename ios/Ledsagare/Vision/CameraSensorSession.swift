@@ -1,8 +1,10 @@
 import ARKit
 import AVFoundation
+import CoreImage
 import CoreMotion
 import Foundation
 import QuartzCore
+import UIKit
 
 /// Native 30-60 FPS camera + CoreMotion sensor pipeline.
 /// Drops late video frames immediately instead of building a queue (safety-critical low latency).
@@ -10,6 +12,7 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
     private let captureSession = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "se.ledsagare.video", qos: .userInteractive)
     private let motionManager = CMMotionManager()
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let motionQueue: OperationQueue = {
         let q = OperationQueue()
         q.name = "se.ledsagare.motion"
@@ -24,12 +27,24 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
     private var worstFrameMsWindow: Double = 0
     private var isConfigured = false
     private var isRunning = false
+    private var pendingSnapshotCallback: ((Data?) -> Void)?
 
     var onFpsUpdate: ((Double, Double) -> Void)?
     var onMotionUpdate: ((Double) -> Void)?
 
     static func deviceSupportsLiDAR() -> Bool {
         ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
+    }
+
+    /// Captures a single low-res JPEG frame on the next camera callback without retaining CVPixelBuffers.
+    func requestDebugSnapshot(completion: @escaping (Data?) -> Void) {
+        videoQueue.async { [weak self] in
+            guard let self, self.isRunning else {
+                completion(nil)
+                return
+            }
+            self.pendingSnapshotCallback = completion
+        }
     }
 
     func start(completion: @escaping (Result<Void, Error>) -> Void) {
@@ -147,5 +162,23 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
             lastFpsReportTime = now
             onFpsUpdate?(fps, worstMs)
         }
+
+        if let callback = pendingSnapshotCallback {
+            pendingSnapshotCallback = nil
+            let jpegData = encodeDebugJpeg(from: sampleBuffer)
+            callback(jpegData)
+        }
+    }
+
+    private func encodeDebugJpeg(from sampleBuffer: CMSampleBuffer) -> Data? {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
+        let extent = ciImage.extent
+        guard extent.width > 0, extent.height > 0 else { return nil }
+        let maxDim: CGFloat = 480.0
+        let scale = min(1.0, maxDim / max(extent.width, extent.height))
+        let scaled = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.55)
     }
 }

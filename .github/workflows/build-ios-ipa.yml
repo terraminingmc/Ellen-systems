@@ -54,23 +54,72 @@ jobs:
           zip -r -y Ledsagare-unsigned.ipa Payload
           ls -lh Ledsagare-unsigned.ipa
 
+      - name: Generate AltLoad/AltStore source manifest (apps.json)
+        working-directory: ios
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/Ledsagare.app/Info.plist)
+          BUILD_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build/Ledsagare.app/Info.plist)
+          IPA_SIZE=$(stat -f%z Ledsagare-unsigned.ipa)
+          RELEASE_DATE=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          REPO="${GITHUB_REPOSITORY}"
+          IPA_URL="https://github.com/${REPO}/releases/download/latest/Ledsagare-unsigned.ipa"
+          cat > apps.json <<EOF
+          {
+            "name": "Ledsagare Native",
+            "identifier": "se.ledsagare.source",
+            "subtitle": "Lokal realtidsnavigering för synskadade",
+            "description": "Automatiskt uppdaterad källa för Ledsagare Native (iOS).",
+            "tintColor": "#22C55E",
+            "featuredApps": [
+              "se.ledsagare.app"
+            ],
+            "apps": [
+              {
+                "name": "Ledsagare",
+                "bundleIdentifier": "se.ledsagare.app",
+                "developerName": "Ledsagare",
+                "subtitle": "Navigationsassistent med 30 FPS kamera, lokal säkerhet och full-duplex ljud.",
+                "localizedDescription": "Inbyggd iOS-version av Ledsagare med hårdvaru-ekosläckning, 30 FPS kamera, lokala varningar och automatisk molntelemetri.",
+                "tintColor": "#22C55E",
+                "versions": [
+                  {
+                    "version": "${VERSION}",
+                    "buildVersion": "${BUILD_VER}",
+                    "date": "${RELEASE_DATE}",
+                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — hörbart start-/stopp-pip, VoiceOver-säkert ljud och automatisk telemetri.",
+                    "downloadURL": "${IPA_URL}",
+                    "size": ${IPA_SIZE},
+                    "minOSVersion": "16.0"
+                  }
+                ],
+                "permissions": [],
+                "userPermissions": {}
+              }
+            ],
+            "news": []
+          }
+          EOF
+          cat apps.json
+
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: Ledsagare-unsigned-ipa
-          path: ios/Ledsagare-unsigned.ipa
+          path: |
+            ios/Ledsagare-unsigned.ipa
+            ios/apps.json
           retention-days: 30
 
-      - name: Publish direct IPA link to GitHub Release (latest)
+      - name: Publish direct IPA and apps.json to GitHub Release (latest)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          BUILD_NOTE="Senaste osignerade IPA-filen för sideloadning på iPhone. Byggd $(date -u '+%Y-%m-%d %H:%M UTC') (${GITHUB_SHA:0:7})."
+          BUILD_NOTE="Senaste osignerade IPA + AltLoad-källa (apps.json). Byggd $(date -u '+%Y-%m-%d %H:%M UTC') (${GITHUB_SHA:0:7})."
           if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest ios/Ledsagare-unsigned.ipa --clobber
+            gh release upload latest ios/Ledsagare-unsigned.ipa ios/apps.json --clobber
             gh release edit latest --notes "$BUILD_NOTE"
           else
-            gh release create latest ios/Ledsagare-unsigned.ipa \
+            gh release create latest ios/Ledsagare-unsigned.ipa ios/apps.json \
               --title "Ledsagare Native (Senaste bygge)" \
               --notes "$BUILD_NOTE"
           fi
