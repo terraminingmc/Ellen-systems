@@ -922,6 +922,52 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         return outBuf
     }
 
+    /// Converts incoming 24 kHz signed 16-bit LE mono PCM from Gemini Live directly into an AVAudioPCMBuffer
+    /// matching our active AVAudioEngine renderFormat (typically 48 kHz mono Float32).
+    private static func convertInt16Pcm24kToRenderFormat(
+        _ pcmData: Data,
+        targetFormat: AVAudioFormat,
+        gain: Float
+    ) -> AVAudioPCMBuffer? {
+        let inCount = pcmData.count / 2
+        guard inCount > 0 else { return nil }
+
+        let srcSR: Double = 24_000.0
+        let dstSR = max(8_000.0, targetFormat.sampleRate)
+        let outCount = max(1, Int((Double(inCount) * (dstSR / srcSR)).rounded()))
+
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: AVAudioFrameCount(outCount)),
+              let dst = outBuf.floatChannelData?[0]
+        else { return nil }
+
+        outBuf.frameLength = AVAudioFrameCount(outCount)
+
+        pcmData.withUnsafeBytes { rawBuf in
+            guard rawBuf.count >= inCount * 2 else { return }
+            let step = srcSR / dstSR
+            let maxIdx = inCount - 1
+            for i in 0..<outCount {
+                let pos = Double(i) * step
+                let idx0 = min(maxIdx, Int(pos))
+                let idx1 = min(maxIdx, idx0 + 1)
+                let frac = Float(pos - Double(idx0))
+
+                let lo0 = rawBuf[idx0 * 2]
+                let hi0 = rawBuf[idx0 * 2 + 1]
+                let s0 = Float(Int16(bitPattern: UInt16(lo0) | (UInt16(hi0) << 8))) / 32768.0
+
+                let lo1 = rawBuf[idx1 * 2]
+                let hi1 = rawBuf[idx1 * 2 + 1]
+                let s1 = Float(Int16(bitPattern: UInt16(lo1) | (UInt16(hi1) << 8))) / 32768.0
+
+                let interp = s0 + (s1 - s0) * frac
+                dst[i] = max(-0.95, min(0.95, interp * gain))
+            }
+        }
+
+        return outBuf
+    }
+
     /// Generates an uncompressed 16-bit mono PCM WAV in memory from sine tone segments.
     private static func makeToneWavData(segments: [(freqHz: Double, durationSec: Double, gain: Float)], sampleRate: Int) -> Data? {
         var samples: [Float] = []

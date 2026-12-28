@@ -866,6 +866,10 @@ final class ObstacleControlLayer {
             lastWarningDirectionEn = stop.directionSv == "till vänster" ? "left" : (stop.directionSv == "till höger" ? "right" : "center")
             lastWarningAt = now
 
+            lastWarningLabelSv = obs.labelSv
+            lastWarningDirectionEn = stop.directionSv == "till vänster" ? "left" : (stop.directionSv == "till höger" ? "right" : "center")
+            lastWarningAt = now
+
             return ControlDecision(
                 level: .acuteStop,
                 spokenMessage: "Stanna! \(obs.labelSv)!",
