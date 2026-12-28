@@ -1,0 +1,853 @@
+#!/usr/bin/env node
+/**
+ * Ledsagare Native v0.4.0 — Offline Vision + 3D Depth + Layer 3 Control Simulator
+ *
+ * Runs REAL ONNX neural networks (YOLO11 + MiDaS 3D depth normalized exactly like
+ * Apple DepthAnythingV2SmallF16's relu/reduce_max [0..1] disparity output) against
+ * realistic Swedish indoor scenes BEFORE shipping any iOS build.
+ *
+ * Verifies:
+ *   1. Real YOLO object detections, confidences, distances, and anti-own-hand filter
+ *   2. Scale-invariant 3D Depth barrier detection (closed doors, walls, counters)
+ *   3. 3D Depth per-box floor-rug false-positive killer ("Säng" on flat carpet)
+ *   4. 3D Depth + edge geometry stairs DOWN / stairs UP discrimination
+ *   5. Layer 3 walking vs standing-still control decisions
+ */
+
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import * as ort from "onnxruntime-web";
+
+const ROOT = process.cwd();
+const FIXTURES_DIR = path.resolve(ROOT, "tools/sim_fixtures");
+const YOLO_MODEL_PATH = "/tmp/model-cache/yolo11n_320.onnx";
+const DEPTH_MODEL_PATH = "/tmp/model-cache/midas_v21_small_256.onnx";
+
+const YOLO_SIZE = 320;
+const DEPTH_SIZE = 256;
+const WIDE_FOCAL_FACTOR = 0.68;
+
+const COCO_80 = [
+  "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
+  "traffic light", "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat",
+  "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "backpack",
+  "umbrella", "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball",
+  "kite", "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket",
+  "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple",
+  "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair",
+  "couch", "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse",
+  "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink", "refrigerator",
+  "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush",
+];
+
+// Mirrors exact v0.4.0 Swift YoloCoreMLDetector COCO catalog
+const CLASS_CATALOG = {
+  person: { sv: "Person", h: 1.68, minC: 0.45, namedC: 0.48, moving: true, vehicle: false, furn: false },
+  bicycle: { sv: "Cykel", h: 1.05, minC: 0.36, namedC: 0.40, moving: true, vehicle: true, furn: false },
+  car: { sv: "Bil", h: 1.48, minC: 0.36, namedC: 0.40, moving: true, vehicle: true, furn: false },
+  motorcycle: { sv: "Motorcykel", h: 1.15, minC: 0.38, namedC: 0.42, moving: true, vehicle: true, furn: false },
+  bus: { sv: "Buss", h: 2.85, minC: 0.38, namedC: 0.42, moving: true, vehicle: true, furn: false },
+  truck: { sv: "Lastbil", h: 2.55, minC: 0.38, namedC: 0.42, moving: true, vehicle: true, furn: false },
+  "fire hydrant": { sv: "Stolpe", h: 1.15, minC: 0.35, namedC: 0.38, moving: false, vehicle: false, furn: false },
+  "stop sign": { sv: "Skylt", h: 0.75, minC: 0.36, namedC: 0.40, moving: false, vehicle: false, furn: false },
+  "parking meter": { sv: "Stolpe", h: 1.15, minC: 0.36, namedC: 0.40, moving: false, vehicle: false, furn: false },
+  bench: { sv: "Bänk", h: 0.78, minC: 0.32, namedC: 0.38, moving: false, vehicle: false, furn: true },
+  cat: { sv: "Katt", h: 0.30, minC: 0.42, namedC: 0.45, moving: true, vehicle: false, furn: false },
+  dog: { sv: "Hund", h: 0.55, minC: 0.40, namedC: 0.44, moving: true, vehicle: false, furn: false },
+  horse: { sv: "Häst", h: 1.65, minC: 0.44, namedC: 0.48, moving: true, vehicle: false, furn: false },
+  backpack: { sv: "Väska", h: 0.48, minC: 0.38, namedC: 0.44, moving: false, vehicle: false, furn: true },
+  suitcase: { sv: "Resväska", h: 0.65, minC: 0.34, namedC: 0.40, moving: false, vehicle: false, furn: true },
+  skateboard: { sv: "Sparkcykel", h: 0.95, minC: 0.40, namedC: 0.44, moving: true, vehicle: true, furn: false },
+  chair: { sv: "Stol", h: 0.82, minC: 0.28, namedC: 0.32, moving: false, vehicle: false, furn: true },
+  couch: { sv: "Soffa", h: 0.85, minC: 0.30, namedC: 0.34, moving: false, vehicle: false, furn: true },
+  "potted plant": { sv: "Krukväxt", h: 0.85, minC: 0.34, namedC: 0.40, moving: false, vehicle: false, furn: true },
+  bed: { sv: "Säng", h: 0.65, minC: 0.38, namedC: 0.44, moving: false, vehicle: false, furn: true },
+  "dining table": { sv: "Bord", h: 0.74, minC: 0.28, namedC: 0.32, moving: false, vehicle: false, furn: true },
+  toilet: { sv: "Toalett", h: 0.75, minC: 0.48, namedC: 0.54, moving: false, vehicle: false, furn: true },
+  tv: { sv: "Skärm", h: 0.65, minC: 0.38, namedC: 0.44, moving: false, vehicle: false, furn: true },
+  microwave: { sv: "Mikro", h: 0.35, minC: 0.42, namedC: 0.48, moving: false, vehicle: false, furn: true },
+  oven: { sv: "Spis", h: 0.88, minC: 0.36, namedC: 0.42, moving: false, vehicle: false, furn: true },
+  sink: { sv: "Handfat", h: 0.55, minC: 0.36, namedC: 0.42, moving: false, vehicle: false, furn: true },
+  refrigerator: { sv: "Kylskåp", h: 1.78, minC: 0.38, namedC: 0.44, moving: false, vehicle: false, furn: true },
+};
+
+function probeImageSize(imgPath) {
+  const out = execFileSync("ffprobe", [
+    "-v", "error",
+    "-select_streams", "v:0",
+    "-show_entries", "stream=width,height",
+    "-of", "csv=s=x:p=0",
+    imgPath,
+  ], { encoding: "utf8" }).trim();
+  const [w, h] = out.split("x").map(Number);
+  return { width: w, height: h };
+}
+
+function decodeLetterboxRgb(imgPath, targetSize) {
+  const { width, height } = probeImageSize(imgPath);
+  const scale = Math.min(targetSize / width, targetSize / height);
+  const drawW = Math.floor(width * scale);
+  const drawH = Math.floor(height * scale);
+  const padX = Math.floor((targetSize - drawW) / 2);
+  const padY = Math.floor((targetSize - drawH) / 2);
+
+  const vf = `scale=${drawW}:${drawH}:flags=bilinear,pad=${targetSize}:${targetSize}:${padX}:${padY}:color=0x727272`;
+  const raw = execFileSync("ffmpeg", [
+    "-v", "error",
+    "-i", imgPath,
+    "-vf", vf,
+    "-f", "rawvideo",
+    "-pix_fmt", "rgb24",
+    "pipe:1",
+  ], { maxBuffer: targetSize * targetSize * 4 + 65536 });
+
+  return {
+    rgb: new Uint8Array(raw),
+    padXNorm: padX / targetSize,
+    padYNorm: padY / targetSize,
+    drawWNorm: drawW / targetSize,
+    drawHNorm: drawH / targetSize,
+  };
+}
+
+function decodeStretchedRgb(imgPath, w, h) {
+  const raw = execFileSync("ffmpeg", [
+    "-v", "error",
+    "-i", imgPath,
+    "-vf", `scale=${w}:${h}:flags=bilinear`,
+    "-f", "rawvideo",
+    "-pix_fmt", "rgb24",
+    "pipe:1",
+  ], { maxBuffer: w * h * 4 + 65536 });
+  return new Uint8Array(raw);
+}
+
+function iou(a, b) {
+  const ix1 = Math.max(a.x1, b.x1);
+  const iy1 = Math.max(a.y1, b.y1);
+  const ix2 = Math.min(a.x2, b.x2);
+  const iy2 = Math.min(a.y2, b.y2);
+  const iw = Math.max(0, ix2 - ix1);
+  const ih = Math.max(0, iy2 - iy1);
+  const inter = iw * ih;
+  if (inter <= 0) return 0;
+  const ua = (a.x2 - a.x1) * (a.y2 - a.y1) + (b.x2 - b.x1) * (b.y2 - b.y1) - inter;
+  return ua > 0 ? inter / ua : 0;
+}
+
+function estimateDistM(box, nominalH) {
+  const bh = box.y2 - box.y1;
+  const edgeClipped = box.y1 <= 0.04 || box.y2 >= 0.96;
+  const effH = edgeClipped ? Math.min(1.15, bh * 1.18) : bh;
+  const raw = (nominalH * WIDE_FOCAL_FACTOR) / Math.max(0.10, effH);
+  return Math.max(0.3, Math.min(6.0, Number(raw.toFixed(2))));
+}
+
+async function runYolo(session, imgPath) {
+  const { rgb, padXNorm, padYNorm, drawWNorm, drawHNorm } = decodeLetterboxRgb(imgPath, YOLO_SIZE);
+  const plane = YOLO_SIZE * YOLO_SIZE;
+  const data = new Float32Array(3 * plane);
+  const inv255 = 1 / 255;
+  for (let i = 0; i < plane; i++) {
+    const p = i * 3;
+    data[i] = rgb[p] * inv255;
+    data[plane + i] = rgb[p + 1] * inv255;
+    data[2 * plane + i] = rgb[p + 2] * inv255;
+  }
+
+  const inputName = session.inputNames[0];
+  const outputName = session.outputNames[0];
+  const tensor = new ort.Tensor("float32", data, [1, 3, YOLO_SIZE, YOLO_SIZE]);
+  const res = await session.run({ [inputName]: tensor });
+  const out = res[outputName];
+  const dims = out.dims;
+  const raw = out.data;
+
+  // [1, 84, N]
+  const numChannels = dims[1];
+  const numAnchors = dims[2];
+  const candidates = [];
+  const rejectedOwnHands = [];
+
+  for (let a = 0; a < numAnchors; a++) {
+    let bestIdx = -1;
+    let bestScore = 0;
+    let bestProf = null;
+    for (let c = 0; c < Math.min(80, numChannels - 4); c++) {
+      const name = COCO_80[c];
+      const prof = CLASS_CATALOG[name];
+      if (!prof) continue;
+      const s = raw[(4 + c) * numAnchors + a];
+      if (s > bestScore && s >= prof.minC) {
+        bestScore = s;
+        bestIdx = c;
+        bestProf = prof;
+      }
+    }
+    if (bestIdx < 0) continue;
+
+    const rawCx = raw[0 * numAnchors + a];
+    const rawCy = raw[1 * numAnchors + a];
+    const rawW = raw[2 * numAnchors + a];
+    const rawH = raw[3 * numAnchors + a];
+    const isPx = rawCx > 2 || rawCy > 2 || rawW > 2 || rawH > 2;
+    const cx = isPx ? rawCx / YOLO_SIZE : rawCx;
+    const cy = isPx ? rawCy / YOLO_SIZE : rawCy;
+    const w = isPx ? rawW / YOLO_SIZE : rawW;
+    const h = isPx ? rawH / YOLO_SIZE : rawH;
+    if (w <= 0.01 || h <= 0.01) continue;
+
+    const x1 = Math.max(0, Math.min(1, ((cx - w * 0.5) - padXNorm) / drawWNorm));
+    const x2 = Math.max(0, Math.min(1, ((cx + w * 0.5) - padXNorm) / drawWNorm));
+    const yTop = Math.max(0, Math.min(1, ((cy - h * 0.5) - padYNorm) / drawHNorm));
+    const yBot = Math.max(0, Math.min(1, ((cy + h * 0.5) - padYNorm) / drawHNorm));
+    const bw = x2 - x1;
+    const bh = yBot - yTop;
+    if (bw < 0.035 || bh < 0.05) continue;
+
+    // Vision bottom-left coords: y1=bottom(floor=0), y2=top(ceiling=1)
+    const y1 = 1 - yBot;
+    const y2 = 1 - yTop;
+    if (!bestProf.moving && y1 > 0.66) continue;
+
+    const clsName = COCO_80[bestIdx];
+    const box = { x1, y1, x2, y2 };
+
+    // Anti-own-hand / foreground sleeve filter (exact match to Swift!)
+    if (clsName === "person") {
+      const area = bw * bh;
+      const aspect = bh / Math.max(0.01, bw);
+      const ownLapOrBottomArm = y1 <= 0.06 && y2 <= 0.62 && aspect < 1.15;
+      const edgeArm = y2 <= 0.72 && (x2 >= 0.96 || x1 <= 0.04) && aspect < 1.25 && bw >= 0.28;
+      const fullShadow = area > 0.82 && bestScore < 0.86;
+      if (ownLapOrBottomArm || edgeArm || fullShadow) {
+        rejectedOwnHands.push({ clsName, conf: Number(bestScore.toFixed(2)), box });
+        continue;
+      }
+    }
+
+    candidates.push({
+      clsName,
+      sv: bestScore >= bestProf.namedC ? bestProf.sv : "Hinder",
+      prof: bestProf,
+      conf: Number(bestScore.toFixed(2)),
+      box,
+      distM: estimateDistM(box, bestProf.h),
+    });
+  }
+
+  candidates.sort((a, b) => b.conf - a.conf);
+  const kept = [];
+  for (const c of candidates) {
+    let dup = false;
+    for (const k of kept) {
+      const ov = iou(c.box, k.box);
+      if (c.clsName === k.clsName && ov > 0.45) { dup = true; break; }
+      if (c.prof.furn && k.prof.furn && ov > 0.55) { dup = true; break; }
+    }
+    if (!dup) {
+      kept.push(c);
+      if (kept.length >= 16) break;
+    }
+  }
+  return { detections: kept, rejectedOwnHands };
+}
+
+function quantile(arr, q) {
+  if (arr.length === 0) return 0;
+  arr.sort((a, b) => a - b);
+  return arr[Math.min(arr.length - 1, Math.max(0, Math.floor(q * (arr.length - 1))))];
+}
+
+function sampleRegionQuantile(grid, w, h, x1, y1, x2, y2, q) {
+  const ix1 = Math.max(0, Math.floor(x1 * w));
+  const ix2 = Math.min(w - 1, Math.ceil(x2 * w));
+  const iy1 = Math.max(0, Math.floor(y1 * h));
+  const iy2 = Math.min(h - 1, Math.ceil(y2 * h));
+  const vals = [];
+  for (let y = iy1; y <= iy2; y += 2) {
+    const off = y * w;
+    for (let x = ix1; x <= ix2; x += 2) {
+      const v = grid[off + x];
+      if (Number.isFinite(v)) vals.push(v);
+    }
+  }
+  return quantile(vals, q);
+}
+
+/**
+ * Scale-invariant 3D Depth analysis matching Apple DepthAnythingV2SmallF16 ([0..1] relu/max disparity).
+ * Every threshold is a pure ratio or percentile so it transfers identically between MiDaS and DepthAnythingV2!
+ */
+async function runDepth(session, imgPath) {
+  const rgb = decodeStretchedRgb(imgPath, DEPTH_SIZE, DEPTH_SIZE);
+  const plane = DEPTH_SIZE * DEPTH_SIZE;
+  const data = new Float32Array(3 * plane);
+  const inv255 = 1 / 255;
+  for (let i = 0; i < plane; i++) {
+    const p = i * 3;
+    data[i] = rgb[p] * inv255;
+    data[plane + i] = rgb[p + 1] * inv255;
+    data[2 * plane + i] = rgb[p + 2] * inv255;
+  }
+
+  const inputName = session.inputNames[0];
+  const outputName = session.outputNames[0];
+  const tensor = new ort.Tensor("float32", data, [1, 3, DEPTH_SIZE, DEPTH_SIZE]);
+  const res = await session.run({ [inputName]: tensor });
+  const rawDepth = res[outputName].data;
+
+  // Step 1: Normalize raw disparity by valid-region p95 (y=0.04..0.82, excluding bottom 18% hand/shirt/corner)
+  // so foreground edge spikes can NEVER crush the scene scale — 100% identical between MiDaS and DepthAnythingV2!
+  const rawPos = new Float32Array(plane);
+  for (let i = 0; i < plane; i++) {
+    rawPos[i] = Math.max(0, rawDepth[i]);
+  }
+  const rawValid = [];
+  const validBottomY = Math.floor(0.82 * DEPTH_SIZE);
+  for (let y = Math.floor(0.04 * DEPTH_SIZE); y < validBottomY; y += 3) {
+    const off = y * DEPTH_SIZE;
+    for (let x = 0; x < DEPTH_SIZE; x += 3) {
+      rawValid.push(rawPos[off + x]);
+    }
+  }
+  const validP95 = Math.max(1e-4, quantile(rawValid, 0.95));
+  const depth = new Float32Array(plane);
+  for (let i = 0; i < plane; i++) {
+    depth[i] = Math.min(1.5, rawPos[i] / validP95);
+  }
+
+  const gVals = [];
+  for (let y = Math.floor(0.04 * DEPTH_SIZE); y < validBottomY; y += 3) {
+    const off = y * DEPTH_SIZE;
+    for (let x = 0; x < DEPTH_SIZE; x += 3) {
+      gVals.push(depth[off + x]);
+    }
+  }
+  const p05 = quantile(gVals, 0.05);
+  const p50 = quantile(gVals, 0.50);
+  const p95 = quantile(gVals, 0.95);
+  const span = Math.max(0.05, p95 - p05);
+
+  const torso25 = sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, 0.38, 0.32, 0.62, 0.62, 0.25);
+  const torso50 = sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, 0.36, 0.30, 0.64, 0.64, 0.50);
+  const torso80 = sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, 0.36, 0.30, 0.64, 0.64, 0.80);
+  const lowMid80 = sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, 0.34, 0.46, 0.66, 0.72, 0.80);
+  const floorNear50 = sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, 0.30, 0.68, 0.70, 0.82, 0.50);
+  const left50 = sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, 0.06, 0.24, 0.30, 0.70, 0.50);
+  const right50 = sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, 0.70, 0.24, 0.94, 0.70, 0.50);
+
+  const freeSide = left50 < right50 * 0.86 ? "left" : right50 < left50 * 0.86 ? "right" : "unknown";
+  const torsoNorm = Math.max(0, Math.min(1, (torso80 - p05) / span));
+  const torsoToFloorRatio = torso50 / Math.max(0.05, floorNear50);
+  const lowMidToFloorRatio = lowMid80 / Math.max(0.05, floorNear50);
+
+  // 6 vertical strips from near floor (s0) up to mid-torso (s5)
+  const strips = [
+    sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, 0.30, 0.73, 0.70, 0.82, 0.50),
+    sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, 0.30, 0.64, 0.70, 0.73, 0.50),
+    sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, 0.30, 0.55, 0.70, 0.64, 0.50),
+    sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, 0.30, 0.46, 0.70, 0.55, 0.50),
+    sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, 0.30, 0.37, 0.70, 0.46, 0.50),
+    sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, 0.30, 0.28, 0.70, 0.37, 0.50),
+  ];
+
+  // Center tread corridor [0.30..0.70] avoids side handrails/balusters skewing vertical edges
+  const ex1 = Math.floor(0.30 * DEPTH_SIZE);
+  const ex2 = Math.ceil(0.70 * DEPTH_SIZE);
+  const ey1 = Math.floor(0.46 * DEPTH_SIZE);
+  const ey2 = Math.ceil(0.88 * DEPTH_SIZE);
+  let hEdge = 0;
+  let vEdge = 0;
+  const rowMeans = [];
+  for (let y = ey1; y < ey2; y += 2) {
+    let rowSum = 0;
+    let rowCnt = 0;
+    for (let x = ex1; x < ex2; x += 2) {
+      const l = (yy, xx) => {
+        const idx = (yy * DEPTH_SIZE + xx) * 3;
+        return 0.299 * rgb[idx] + 0.587 * rgb[idx + 1] + 0.114 * rgb[idx + 2];
+      };
+      const lUp = l(Math.max(0, y - 2), x);
+      const lCur = l(y, x);
+      const lDn = l(Math.min(DEPTH_SIZE - 1, y + 2), x);
+      const lLt = l(y, Math.max(0, x - 2));
+      const lRt = l(y, Math.min(DEPTH_SIZE - 1, x + 2));
+      hEdge += Math.abs(lDn - lUp);
+      vEdge += Math.abs(lRt - lLt);
+      rowSum += lCur;
+      rowCnt++;
+    }
+    rowMeans.push(rowCnt > 0 ? rowSum / rowCnt : 0);
+  }
+  const hvEdgeRatio = Number((hEdge / Math.max(1, vEdge)).toFixed(2));
+  const meanRowLuma = rowMeans.reduce((a, b) => a + b, 0) / Math.max(1, rowMeans.length);
+  const minPeakGrad = Math.max(4.5, Math.min(11, meanRowLuma * 0.12));
+
+  let stepRowPeaks = 0;
+  let lastPeakIdx = -10;
+  for (let k = 1; k < rowMeans.length - 1; k++) {
+    const grad = Math.abs(rowMeans[k + 1] - rowMeans[k - 1]);
+    if (grad >= minPeakGrad && k - lastPeakIdx >= 2) {
+      const prevGrad = k >= 2 ? Math.abs(rowMeans[k] - rowMeans[k - 2]) : 0;
+      const nextGrad = k + 2 < rowMeans.length ? Math.abs(rowMeans[k + 2] - rowMeans[k]) : 0;
+      if (grad >= prevGrad && grad >= nextGrad) {
+        stepRowPeaks++;
+        lastPeakIdx = k;
+      }
+    }
+  }
+
+  const [s0, s1, s2, s3, s4, s5] = strips;
+  const midValley = Math.min(s1, s2, s3);
+  const upperBounce = Math.max(s4, s5);
+  // U-shaped stairwell drop-off trough: near-floor edge (s0) drops into a deep mid-frame valley
+  // (s1/s2/s3 <= 0.72*s0) and then bounces back up toward the far stairwell wall (s4/s5 >= 1.32*valley),
+  // combined with repeated horizontal step treads (stepRowPeaks >= 4, and strong hvEdgeRatio or >= 6 treads).
+  const hasStairwellUValley =
+    s0 >= 0.25 &&
+    midValley <= s0 * 0.72 &&
+    upperBounce >= midValley * 1.32 &&
+    torso50 >= floorNear50 * 0.72 &&
+    stepRowPeaks >= 4 &&
+    (hvEdgeRatio >= 1.55 || (stepRowPeaks >= 6 && hvEdgeRatio >= 1.05));
+  const hasApproachStairwellTrough =
+    s0 >= 0.45 &&
+    stepRowPeaks >= 4 &&
+    ((s3 <= s0 * 0.40 && s4 <= s0 * 0.32 && s5 >= s4 * 1.18 && hvEdgeRatio >= 1.65) ||
+      (s3 <= s0 * 0.30 && s4 <= s0 * 0.20 && hvEdgeRatio >= 1.70));
+  const hasNearFootCliffDrop =
+    s0 >= 0.55 &&
+    s1 >= s0 * 0.58 &&
+    s2 <= s1 * 0.50 &&
+    s3 <= s1 * 0.38 &&
+    hvEdgeRatio >= 1.70 &&
+    stepRowPeaks >= 4;
+
+  const hasDropOffTrough =
+    hasStairwellUValley ||
+    hasApproachStairwellTrough ||
+    hasNearFootCliffDrop;
+
+  const upHvMin = meanRowLuma < 75 ? 2.05 : 2.55;
+  const hasRisingStepWall =
+    !hasDropOffTrough &&
+    s0 >= 0.45 &&
+    s0 > s3 * 1.30 &&
+    s5 >= s0 * 0.34 &&
+    torsoNorm >= 0.26 &&
+    torsoToFloorRatio >= 0.38 &&
+    torsoToFloorRatio <= 0.72 &&
+    hvEdgeRatio >= upHvMin &&
+    stepRowPeaks >= 4;
+
+  // Per-box 3D depth cross-checker (converts Vision bottom-left box -> top-down depth coords)
+  function sampleBoxDepth(box) {
+    const topY = Math.max(0, Math.min(1, 1 - box.y2));
+    const botY = Math.max(0, Math.min(1, 1 - box.y1));
+    const midY = (topY + botY) * 0.5;
+    const box50 = sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, box.x1, topY, box.x2, botY, 0.50);
+    const upper50 = sampleRegionQuantile(depth, DEPTH_SIZE, DEPTH_SIZE, box.x1, topY, box.x2, midY, 0.50);
+    return {
+      box50: Number(box50.toFixed(3)),
+      upper50: Number(upper50.toFixed(3)),
+      boxToFloor: Number((box50 / Math.max(0.05, floorNear50)).toFixed(2)),
+      upperToFloor: Number((upper50 / Math.max(0.05, floorNear50)).toFixed(2)),
+    };
+  }
+
+  return {
+    metrics: {
+      p05: Number(p05.toFixed(3)),
+      p50: Number(p50.toFixed(3)),
+      p95: Number(p95.toFixed(3)),
+      torso25: Number(torso25.toFixed(3)),
+      torso50: Number(torso50.toFixed(3)),
+      torso80: Number(torso80.toFixed(3)),
+      torsoNorm: Number(torsoNorm.toFixed(2)),
+      lowMid80: Number(lowMid80.toFixed(3)),
+      floorNear50: Number(floorNear50.toFixed(3)),
+      torsoToFloorRatio: Number(torsoToFloorRatio.toFixed(2)),
+      lowMidToFloorRatio: Number(lowMidToFloorRatio.toFixed(2)),
+      left50: Number(left50.toFixed(3)),
+      right50: Number(right50.toFixed(3)),
+      freeSide,
+      strips: strips.map((v) => Number(v.toFixed(2))),
+      hvEdgeRatio,
+      stepRowPeaks,
+      hasDropOffTrough,
+      hasRisingStepWall,
+    },
+    sampleBoxDepth,
+  };
+}
+
+function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg }) {
+  const m = depth.metrics;
+  const isWalking = walkingSpeedMps >= 0.35;
+
+  // 1. Apply 3D depth floor-rug killer to YOLO detections (catches false "Säng"/"Soffa" on flat rugs!)
+  const filteredDetections = [];
+  const rugRejected = [];
+  for (const det of detections) {
+    const bd = depth.sampleBoxDepth(det.box);
+    const isLowFloorBox = det.box.y2 <= 0.62; // Vision bottom-left: entirely in lower 62% of frame
+    const openAirAbove = m.torsoToFloorRatio < 0.60 && m.lowMidToFloorRatio < 0.85;
+    const flatOnFloor = bd.upperToFloor <= 0.88 && bd.boxToFloor <= 1.08;
+    const isRugProne = det.clsName === "bed" || det.clsName === "sink" || det.clsName === "toilet";
+    if (!det.prof.moving && isRugProne && det.conf < 0.68 && isLowFloorBox && openAirAbove && flatOnFloor) {
+      rugRejected.push({ ...det, bd });
+      continue;
+    }
+    filteredDetections.push({ ...det, bd });
+  }
+
+  // 2. Standing still -> MUST be 100% silent for static obstacles & depth!
+  if (!isWalking) {
+    return { action: "silent (standing)", filteredDetections, rugRejected };
+  }
+
+  // 3. Check YOLO center furniture context (prevents kitchen counter false-firing as stairs)
+  const centerHasFurniture = filteredDetections.some((d) => {
+    if (d.prof.moving) return false;
+    const cx = (d.box.x1 + d.box.x2) * 0.5;
+    const overlap = Math.max(0, Math.min(d.box.x2, 0.72) - Math.max(d.box.x1, 0.28));
+    return overlap >= 0.14 && cx >= 0.24 && cx <= 0.76 && d.box.y1 <= 0.65;
+  });
+  const hasKitchenContext = filteredDetections.some((d) =>
+    ["dining table", "oven", "sink", "refrigerator", "chair", "couch"].includes(d.clsName)
+  );
+
+  // 4. Priority 1A: 3D Depth Stairs DOWN
+  const pitchInStairRange = pitchDeg <= -14 && pitchDeg >= -55;
+  if (
+    !centerHasFurniture &&
+    pitchInStairRange &&
+    m.hasDropOffTrough &&
+    m.stepRowPeaks >= 4 &&
+    (m.hvEdgeRatio >= 1.55 || (m.stepRowPeaks >= 6 && m.hvEdgeRatio >= 1.05))
+  ) {
+    return { action: "ACUTE_STOP: Stanna! Trappa nedåt!", filteredDetections, rugRejected };
+  }
+
+  // 5. Priority 1B: 3D Depth Stairs UP
+  if (!centerHasFurniture && !hasKitchenContext && m.hasRisingStepWall && m.stepRowPeaks >= 4 && m.hvEdgeRatio >= 2.05) {
+    return { action: "ACUTE_STOP: Stanna! Trappa uppåt!", filteredDetections, rugRejected };
+  }
+
+  // 6. Priority 1C: YOLO Acute Stop (center corridor + close distance/TTC)
+  const staticStopMeters = Math.max(1.05, Math.min(1.50, 0.80 + walkingSpeedMps * 0.48));
+  for (const d of filteredDetections) {
+    const cx = (d.box.x1 + d.box.x2) * 0.5;
+    const overlap = Math.max(0, Math.min(d.box.x2, 0.67) - Math.max(d.box.x1, 0.33));
+    const inStopCorridor = d.box.y1 <= 0.60 && ((overlap >= 0.18 && cx >= 0.35 && cx <= 0.65) || overlap >= 0.27);
+    const ttc = d.distM / Math.max(0.45, walkingSpeedMps);
+    if (inStopCorridor && d.distM <= 1.55 && (ttc <= 1.55 || d.distM <= staticStopMeters)) {
+      return {
+        action: `ACUTE_STOP: Stanna! ${d.sv}! (d=${d.distM}m, ttc=${ttc.toFixed(1)}s, conf=${d.conf})`,
+        filteredDetections,
+        rugRejected,
+      };
+    }
+  }
+
+  // 7. Priority 1D: 3D Depth Solid Barrier (closed door, wall, wardrobe, dresser, counter)
+  const looksLikeSideHandReach =
+    m.right50 > m.torso50 * 1.55 ||
+    m.left50 > m.torso50 * 1.55;
+  const looksLikeForwardReachArm =
+    m.torsoToFloorRatio < 0.65 &&
+    m.torso25 < m.floorNear50 * 0.72 &&
+    (m.right50 > m.left50 * 1.65 || m.left50 > m.right50 * 1.65);
+  const looksLikeOpenDoorway =
+    m.torso25 > 0 &&
+    m.torso25 < m.floorNear50 * 0.76 &&
+    m.torso25 < m.torso50 * 0.78;
+  // Flat vertical wall/closed door: strips stay nearly constant from floor (s0) up to chest (s5 >= 0.72*s0)
+  // AND torsoToFloorRatio >= 0.82 && lowMidToFloorRatio >= 0.88 (even when a closer side dresser skews p95!)
+  const flatSolidWallOrDoor =
+    m.torsoToFloorRatio >= 0.82 &&
+    m.lowMidToFloorRatio >= 0.88 &&
+    m.strips[5] >= m.strips[0] * 0.72 &&
+    m.torso25 >= m.torso50 * 0.88;
+  const broadTorsoBarrier =
+    flatSolidWallOrDoor ||
+    (m.torsoToFloorRatio >= 0.90 && m.torso50 >= 0.45 && m.torsoNorm >= 0.42) ||
+    (m.torsoToFloorRatio >= 1.04 && m.lowMidToFloorRatio >= 0.98 && m.torso50 >= 0.40 && m.torsoNorm >= 0.22);
+  const waistKneeBarrier =
+    (m.torsoToFloorRatio >= 0.40 && m.lowMidToFloorRatio >= 1.05 && m.lowMid80 >= 0.56 && m.torsoNorm >= 0.35) ||
+    (m.torsoToFloorRatio >= 0.70 && m.lowMidToFloorRatio >= 0.88 && m.lowMid80 >= 0.58 && m.torsoNorm >= 0.44);
+
+  if (!looksLikeSideHandReach && !looksLikeForwardReachArm && !looksLikeOpenDoorway && (broadTorsoBarrier || waistKneeBarrier)) {
+    const label = flatSolidWallOrDoor ? "Vägg eller dörr" : "Hinder";
+    return {
+      action: `ACUTE_STOP (3D-djup): Stanna! ${label} framför! (t2f=${m.torsoToFloorRatio}, lm2f=${m.lowMidToFloorRatio})`,
+      filteredDetections,
+      rugRejected,
+    };
+  }
+
+  // 8. Priority 2: YOLO Caution
+  for (const d of filteredDetections) {
+    const cx = (d.box.x1 + d.box.x2) * 0.5;
+    const overlap = Math.max(0, Math.min(d.box.x2, 0.70) - Math.max(d.box.x1, 0.30));
+    const inCaut = d.box.y1 <= 0.62 && ((overlap >= 0.15 && cx >= 0.31 && cx <= 0.69) || overlap >= 0.22);
+    if (inCaut && d.distM <= 2.30) {
+      const dir = cx < 0.40 ? "till vänster" : cx > 0.60 ? "till höger" : "framför";
+      return {
+        action: `CAUTION: ${d.sv}, ${dir}, ${d.distM}m (conf=${d.conf})`,
+        filteredDetections,
+        rugRejected,
+      };
+    }
+  }
+
+  return { action: "clear (walking freely)", filteredDetections, rugRejected };
+}
+
+async function main() {
+  if (!fs.existsSync(YOLO_MODEL_PATH) || !fs.existsSync(DEPTH_MODEL_PATH)) {
+    console.error("Missing cached ONNX models in /tmp/model-cache/");
+    process.exit(1);
+  }
+
+  console.log("=== Ledsagare Native v0.4.0 — Real ONNX Vision + 3D Depth Simulator ===");
+  const yoloSession = await ort.InferenceSession.create(YOLO_MODEL_PATH, { executionProviders: ["cpu"] });
+  const depthSession = await ort.InferenceSession.create(DEPTH_MODEL_PATH, { executionProviders: ["cpu"] });
+  console.log("Loaded:", path.basename(YOLO_MODEL_PATH), "+", path.basename(DEPTH_MODEL_PATH));
+
+  const files = fs.readdirSync(FIXTURES_DIR).filter((f) => f.endsWith(".jpg")).sort();
+  const scenarios = [
+    {
+      match: "hallway_door",
+      name: "1. Hallway Closed White Door + Dresser",
+      walkSpeed: 0.9,
+      pitchDeg: -5,
+      expect: (walkRes, standRes) =>
+        walkRes.action.startsWith("ACUTE_STOP") && standRes.action.startsWith("silent"),
+    },
+    {
+      match: "living_room_rug",
+      name: "2. Living Room Floor Rug + Sofa + Foreground Hand",
+      walkSpeed: 0.9,
+      pitchDeg: -8,
+      expect: (walkRes, standRes) => {
+        const hasFurniture = walkRes.filteredDetections.some((d) =>
+          ["couch", "chair", "dining table"].includes(d.clsName)
+        );
+        const noFalsePersonStop = !walkRes.action.includes("Person");
+        const noFalseBedStop = !walkRes.action.includes("Säng");
+        const noFalseStairs = !walkRes.action.includes("Trappa");
+        const noFalseWall = !walkRes.action.startsWith("ACUTE_STOP");
+        return hasFurniture && noFalsePersonStop && noFalseBedStop && noFalseStairs && noFalseWall && standRes.action.startsWith("silent");
+      },
+    },
+    {
+      match: "stairs_down",
+      name: "3. Wooden Indoor Staircase Going Down",
+      walkSpeed: 0.8,
+      pitchDeg: -22,
+      expect: (walkRes, standRes) =>
+        walkRes.action.includes("Trappa nedåt") && standRes.action.startsWith("silent"),
+    },
+    {
+      match: "kitchen_chairs",
+      name: "4. Kitchen Dining Table + Chairs + Counter + Fridge",
+      walkSpeed: 0.9,
+      pitchDeg: -8,
+      expect: (walkRes, standRes) => {
+        const hasKitchenObjs = walkRes.filteredDetections.filter((d) =>
+          ["chair", "dining table", "refrigerator", "sink", "oven"].includes(d.clsName)
+        ).length >= 2;
+        const noFalseStairs = !walkRes.action.includes("Trappa");
+        return hasKitchenObjs && noFalseStairs && standRes.action.startsWith("silent");
+      },
+    },
+  ];
+
+  let allPassed = true;
+  let livingRoomDepth = null;
+  let livingRoomYolo = null;
+
+  for (const sc of scenarios) {
+    const file = files.find((f) => f.includes(sc.match));
+    if (!file) {
+      console.error(`Missing fixture for ${sc.name}`);
+      allPassed = false;
+      continue;
+    }
+    const imgPath = path.join(FIXTURES_DIR, file);
+    const yolo = await runYolo(yoloSession, imgPath);
+    const depth = await runDepth(depthSession, imgPath);
+    if (sc.match === "living_room_rug") {
+      livingRoomDepth = depth;
+      livingRoomYolo = yolo;
+    }
+
+    const walkRes = evaluateSceneControl({
+      detections: yolo.detections,
+      depth,
+      walkingSpeedMps: sc.walkSpeed,
+      pitchDeg: sc.pitchDeg,
+    });
+    const standRes = evaluateSceneControl({
+      detections: yolo.detections,
+      depth,
+      walkingSpeedMps: 0.0,
+      pitchDeg: sc.pitchDeg,
+    });
+
+    const passed = sc.expect(walkRes, standRes, yolo);
+    if (!passed) allPassed = false;
+
+    console.log(`\n--- [${passed ? "PASS" : "FAIL"}] ${sc.name} (${file}) ---`);
+    console.log(
+      "  YOLO detections:",
+      walkRes.filteredDetections.length > 0
+        ? walkRes.filteredDetections
+            .map((d) => `${d.sv}(${d.clsName} conf=${d.conf} d=${d.distM}m boxDepth=${d.bd.boxToFloor})`)
+            .join(", ")
+        : "(none)"
+    );
+    if (yolo.rejectedOwnHands.length > 0) {
+      console.log(`  Anti-own-hand rejected: ${yolo.rejectedOwnHands.length} foreground hand boxes`);
+    }
+    if (walkRes.rugRejected.length > 0) {
+      console.log("  3D-depth rug-guard rejected:", walkRes.rugRejected.map((r) => `${r.sv}(${r.conf})`).join(", "));
+    }
+    const dm = depth.metrics;
+    console.log(
+      `  3D Depth: t2f=${dm.torsoToFloorRatio} lm2f=${dm.lowMidToFloorRatio} tNorm=${dm.torsoNorm} ` +
+        `t25=${dm.torso25} t50=${dm.torso50} fl50=${dm.floorNear50} free=${dm.freeSide} ` +
+        `hv=${dm.hvEdgeRatio} peaks=${dm.stepRowPeaks} drop=${dm.hasDropOffTrough} up=${dm.hasRisingStepWall} strips=[${dm.strips.join(",")}]`
+    );
+    console.log(`  Walking (${sc.walkSpeed} m/s, pitch=${sc.pitchDeg}°): ${walkRes.action}`);
+    console.log(`  Standing (0.0 m/s): ${standRes.action}`);
+  }
+
+  // Scenario 5: Synthetic Floor-Rug "Säng" False-Positive Stress Test (reproduces v0.3.0 bug!)
+  if (livingRoomDepth && livingRoomYolo) {
+    const fakeRugBed = {
+      clsName: "bed",
+      sv: "Säng",
+      prof: CLASS_CATALOG.bed,
+      conf: 0.56,
+      box: { x1: 0.18, y1: 0.04, x2: 0.84, y2: 0.44 },
+      distM: 1.05,
+    };
+    const rugStress = evaluateSceneControl({
+      detections: [fakeRugBed, ...livingRoomYolo.detections],
+      depth: livingRoomDepth,
+      walkingSpeedMps: 0.9,
+      pitchDeg: -8,
+    });
+    const rugPass = rugStress.rugRejected.length === 1 && !rugStress.action.includes("Säng");
+    if (!rugPass) allPassed = false;
+    console.log(`\n--- [${rugPass ? "PASS" : "FAIL"}] 5. Stress Test: Floor Rug Hallucinated as "Säng" (conf=0.56) ---`);
+    console.log(
+      "  3D-depth rug-guard rejected:",
+      rugStress.rugRejected.map((r) => `${r.sv}(conf=${r.conf}, boxToFloor=${r.bd.boxToFloor}, upperToFloor=${r.bd.upperToFloor})`).join(", ") || "(NONE - BUG!)"
+    );
+    console.log(`  Walking decision: ${rugStress.action}`);
+  }
+
+  // Scenario 6: Outstretched Arm Reaching Forward While Walking (3D depth + YOLO arm guard)
+  {
+    const reachingArmDepth = {
+      metrics: {
+        p05: 0.12, p50: 0.42, p95: 1.0,
+        torso25: 0.32, torso50: 0.48, torso80: 0.64, torsoNorm: 0.55,
+        lowMid80: 0.92, floorNear50: 0.82,
+        torsoToFloorRatio: 0.59, lowMidToFloorRatio: 1.12,
+        left50: 0.35, right50: 0.72, freeSide: "left",
+        strips: [0.82, 0.75, 0.62, 0.48, 0.42, 0.36],
+        hvEdgeRatio: 1.1, stepRowPeaks: 2, hasDropOffTrough: false, hasRisingStepWall: false,
+      },
+      sampleBoxDepth: () => ({ box50: 0.8, upper50: 0.7, boxToFloor: 0.98, upperToFloor: 0.85 }),
+    };
+    const armRes = evaluateSceneControl({
+      detections: [],
+      depth: reachingArmDepth,
+      walkingSpeedMps: 0.9,
+      pitchDeg: -6,
+    });
+    const armPass = armRes.action === "clear (walking freely)";
+    if (!armPass) allPassed = false;
+    console.log(`\n--- [${armPass ? "PASS" : "FAIL"}] 6. Outstretched Arm Reaching Forward While Walking ---`);
+    console.log(`  Walking decision (expected clear, zero false wall/hand stop): ${armRes.action}`);
+  }
+
+  // Scenarios 7 & 8: Calm 90° and 180° Turns (exact Swift ObstacleControlLayer yaw-integrator state machine)
+  function simulateTurn({ label, targetDeg, yawDps, durationSec }) {
+    const dt = 0.02;
+    let smoothedYaw = 0;
+    let turnAccum = 0;
+    let turnQuietSince = 0;
+    let lastTurnTime = -99;
+    let postTurnSettleUntil = 0;
+    let turnResetCount = 0;
+    let lastCompletedTurnDeg = 0;
+    let depthBarrierLocked = true; // Pretend user just got a wall stop BEFORE turning!
+    let activeTurningFrames = 0;
+    let falseWalkDuringTurn = 0;
+
+    const totalSec = durationSec + 0.85;
+    for (let t = 0; t <= totalSec; t += dt) {
+      const rawYaw = t <= durationSec ? yawDps : 0;
+      smoothedYaw = 0.30 * rawYaw + 0.70 * smoothedYaw;
+      const absYaw = Math.abs(smoothedYaw);
+
+      if (absYaw >= 22.0 && absYaw <= 280.0) {
+        turnQuietSince = 0;
+        turnAccum = Math.max(-220, Math.min(220, turnAccum + smoothedYaw * dt));
+      } else {
+        if (turnQuietSince === 0) turnQuietSince = t;
+        else if (t - turnQuietSince >= 0.30) {
+          if (Math.abs(turnAccum) >= 60.0) {
+            turnResetCount += 1;
+            lastCompletedTurnDeg = Math.round(turnAccum);
+            postTurnSettleUntil = t + 0.30;
+            depthBarrierLocked = false;
+          }
+          turnAccum = 0;
+          turnQuietSince = 0;
+        }
+      }
+
+      if (absYaw >= 52.0 || (absYaw >= 28.0 && Math.abs(turnAccum) >= 28.0)) {
+        lastTurnTime = t;
+      }
+
+      const turningNow = t - lastTurnTime <= 0.32;
+      const isTurning = turningNow || t < postTurnSettleUntil;
+      if (t >= 0.65 && t <= durationSec) {
+        if (isTurning) activeTurningFrames++;
+        else falseWalkDuringTurn++;
+      }
+    }
+
+    const ok =
+      activeTurningFrames > 20 &&
+      falseWalkDuringTurn === 0 &&
+      turnResetCount === 1 &&
+      Math.abs(lastCompletedTurnDeg - targetDeg) <= 15 &&
+      depthBarrierLocked === false;
+    if (!ok) allPassed = false;
+    console.log(`\n--- [${ok ? "PASS" : "FAIL"}] ${label} ---`);
+    console.log(
+      `  Detected turn: ${lastCompletedTurnDeg}° (resets=${turnResetCount}, turningFrames=${activeTurningFrames}, leaks=${falseWalkDuringTurn}, oldWallLockCleared=${!depthBarrierLocked})`
+    );
+  }
+
+  simulateTurn({ label: "7. Calm 90° Turn (56°/s for 1.6s + pivoting steps)", targetDeg: 90, yawDps: 56, durationSec: 1.6 });
+  simulateTurn({ label: "8. Calm 180° U-Turn (64°/s for 2.8s after wall stop)", targetDeg: 180, yawDps: 64, durationSec: 2.8 });
+
+  console.log(`\n=== SIMULATOR RESULT: ${allPassed ? "ALL 8 SCENARIOS PASSED" : "NEEDS CALIBRATION"} ===`);
+  process.exit(allPassed ? 0 : 1);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

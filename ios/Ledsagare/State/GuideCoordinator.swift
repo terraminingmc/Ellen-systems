@@ -26,6 +26,7 @@ final class GuideCoordinator: ObservableObject {
     private var lastYoloUiUpdate: Date = .distantPast
     private var latestMicRms: Float = 0
     private var latestPitchDeg: Double = 0
+    private var lastHandledTurnResetCount: Int = 0
 
     init() {
         stateCancellable = stateMachine.objectWillChange.sink { [weak self] _ in
@@ -72,13 +73,22 @@ final class GuideCoordinator: ObservableObject {
             }
         }
 
-        // Layer 3: 50 Hz CoreMotion step detection + gyro/compass heading
+        // Layer 3: 50 Hz CoreMotion step detection + gyro/compass heading + 90°/180° turn reset
         cameraSession.onMotionReading = { [weak self] reading in
             guard let self else { return }
             let estimate = self.controlLayer.ingestMotion(reading)
             DispatchQueue.main.async {
                 self.latestPitchDeg = estimate.pitchDeg
                 self.metrics.updateMotion(estimate)
+                if estimate.turnResetCount > self.lastHandledTurnResetCount {
+                    self.lastHandledTurnResetCount = estimate.turnResetCount
+                    self.yoloDetector.clearTracksOnTurn()
+                    let dirWord = estimate.lastCompletedTurnDeg >= 0 ? "vänster" : "höger"
+                    self.metrics.recordEvent(
+                        "turn_completed",
+                        detail: String(format: "%.0f° (%@)", abs(estimate.lastCompletedTurnDeg), dirWord)
+                    )
+                }
                 let now = Date()
                 guard now.timeIntervalSince(self.lastMotionUiUpdate) >= 0.25 else { return }
                 self.lastMotionUiUpdate = now
@@ -95,14 +105,16 @@ final class GuideCoordinator: ObservableObject {
         }
 
         // Layer 2 -> Layer 3 decision -> Layer 3 priority-enforced local voice/haptic
-        yoloDetector.onDetections = { [weak self] obstacles, visualMetrics, stats in
+        yoloDetector.onDetections = { [weak self] obstacles, visualMetrics, depthMetrics, stats in
             guard let self else { return }
             let tDecisionStart = CACurrentMediaTime()
             let decision = self.controlLayer.evaluate(
                 obstacles: obstacles,
                 visualMetrics: visualMetrics,
+                depthMetrics: depthMetrics,
                 now: tDecisionStart
             )
+            let depthSummary = self.controlLayer.latestDepthSummary()
 
             let topSummary: String
             if let label = decision.obstacleLabelSv, let dist = decision.distanceM {
@@ -133,9 +145,9 @@ final class GuideCoordinator: ObservableObject {
                             decision.confidence ?? 0,
                             preemptMs
                         )
-                        self.metrics.updateYoloStats(stats, topObstacle: topSummary)
+                        self.metrics.updateYoloStats(stats, topObstacle: topSummary, depthSummary: depthSummary)
                         self.metrics.recordAutoAlert(level: .acuteStop, detail: detail, preemptMs: preemptMs)
-                        self.flushTelemetry(includeSnapshot: true)
+                        self.flushTelemetry(eventTag: "ios_stop", eventDetail: detail, includeSnapshot: true)
                     }
                 } else if decision.level == .caution {
                     DispatchQueue.main.async {
@@ -154,15 +166,16 @@ final class GuideCoordinator: ObservableObject {
                                 currentWalkSpeed,
                                 decision.confidence ?? 0
                             )
-                            self.metrics.updateYoloStats(stats, topObstacle: topSummary)
+                            self.metrics.updateYoloStats(stats, topObstacle: topSummary, depthSummary: depthSummary)
                             self.metrics.recordAutoAlert(level: .caution, detail: detail)
+                            self.flushTelemetry(eventTag: "ios_caution", eventDetail: detail, includeSnapshot: true)
                         }
                     }
                 }
             }
 
             DispatchQueue.main.async {
-                self.metrics.updateYoloStats(stats, topObstacle: topSummary)
+                self.metrics.updateYoloStats(stats, topObstacle: topSummary, depthSummary: depthSummary)
                 let now = Date()
                 guard now.timeIntervalSince(self.lastYoloUiUpdate) >= 0.35 else { return }
                 self.lastYoloUiUpdate = now
@@ -209,6 +222,7 @@ final class GuideCoordinator: ObservableObject {
         stateMachine.cloudSyncStatus = "Startar..."
         controlLayer.reset()
         yoloDetector.resetTracking()
+        lastHandledTurnResetCount = 0
 
         Task {
             let camOk = await requestCameraPermission()
@@ -244,7 +258,7 @@ final class GuideCoordinator: ObservableObject {
             }
             if let yoloStats {
                 stateMachine.yoloModelName = yoloStats.modelName
-                metrics.updateYoloStats(yoloStats, topObstacle: "Fritt")
+                metrics.updateYoloStats(yoloStats, topObstacle: "Fritt", depthSummary: controlLayer.latestDepthSummary())
             }
 
             do {
@@ -268,6 +282,7 @@ final class GuideCoordinator: ObservableObject {
                     switch result {
                     case .success:
                         self.controlLayer.reset()
+                        self.lastHandledTurnResetCount = 0
                         UIApplication.shared.isIdleTimerDisabled = true
                         self.startLockTimer()
                         self.startMetricsTimer()
@@ -289,7 +304,7 @@ final class GuideCoordinator: ObservableObject {
 
                         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
                             guard let self, self.isActive else { return }
-                            self.flushTelemetry(includeSnapshot: true)
+                            self.flushTelemetry(eventTag: "ios_start", includeSnapshot: true)
                         }
                     case .failure(let error):
                         self.audioEngine.stop()
@@ -318,6 +333,7 @@ final class GuideCoordinator: ObservableObject {
         cameraSession.stop()
         yoloDetector.resetTracking()
         controlLayer.reset()
+        lastHandledTurnResetCount = 0
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             guard let self, !self.isActive else { return }
@@ -325,7 +341,7 @@ final class GuideCoordinator: ObservableObject {
         }
 
         metrics.endSession(reason: "user_stop")
-        flushTelemetry(includeSnapshot: false)
+        flushTelemetry(eventTag: "ios_session_end", includeSnapshot: false)
 
         UIApplication.shared.isIdleTimerDisabled = false
         stateMachine.cameraFps = 0
@@ -380,14 +396,23 @@ final class GuideCoordinator: ObservableObject {
         }
     }
 
-    private func flushTelemetry(includeSnapshot: Bool) {
+    private func flushTelemetry(
+        eventTag: String = "ios_sync",
+        eventDetail: String = "",
+        includeSnapshot: Bool
+    ) {
         guard let summary = metrics.buildSummary() else { return }
 
         if includeSnapshot && isActive {
             cameraSession.requestDebugSnapshot { [weak self] jpegData in
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.uploader.upload(summary: summary, snapshotJpeg: jpegData) { [weak self] status in
+                    self.uploader.upload(
+                        summary: summary,
+                        eventTag: eventTag,
+                        eventDetail: eventDetail,
+                        snapshotJpeg: jpegData
+                    ) { [weak self] status in
                         DispatchQueue.main.async {
                             self?.stateMachine.cloudSyncStatus = status
                         }
@@ -395,7 +420,12 @@ final class GuideCoordinator: ObservableObject {
                 }
             }
         } else {
-            uploader.upload(summary: summary, snapshotJpeg: nil) { [weak self] status in
+            uploader.upload(
+                summary: summary,
+                eventTag: eventTag,
+                eventDetail: eventDetail,
+                snapshotJpeg: nil
+            ) { [weak self] status in
                 DispatchQueue.main.async {
                     self?.stateMachine.cloudSyncStatus = status
                 }
@@ -432,10 +462,11 @@ final class GuideCoordinator: ObservableObject {
 
     private func startUploadTimer() {
         uploadTimer?.invalidate()
-        uploadTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
+        // Stream full photo + raw top-5 YOLO + 3D depth heartbeat every 15s during the walk
+        uploadTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isActive else { return }
-                self.flushTelemetry(includeSnapshot: false)
+                self.flushTelemetry(eventTag: "ios_heartbeat", includeSnapshot: true)
             }
         }
     }

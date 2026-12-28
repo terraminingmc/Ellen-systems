@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   export-coreml:
-    name: Export Dual CoreML Models (YOLO11s + YOLOv8s-OIV7, 416px, Raw)
+    name: Export Dual CoreML Models (YOLO11s-416 + DepthAnythingV2SmallF16)
     runs-on: ubuntu-latest
 
     steps:
@@ -21,7 +21,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: coreml_out
-          key: coreml-dual-yolo11s-oiv7-416-fp16-raw-v1
+          key: coreml-yolo11s-416-depthv2-f16-v1
 
       - name: Set up Python 3.11
         if: steps.cache-pkg.outputs.cache-hit != 'true'
@@ -29,12 +29,12 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Export YOLO11s (COCO-80) and YOLOv8s-OIV7 (601 classes) CoreML packages (416px, FP16, nms=False)
+      - name: Export YOLO11s (COCO-80, 416px, Raw) and download Apple DepthAnythingV2SmallF16
         if: steps.cache-pkg.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch" "torchvision" "coremltools>=9.0" "ultralytics>=8.3.0"
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch" "torchvision" "coremltools>=9.0" "ultralytics>=8.3.0" "huggingface_hub>=0.23.0"
           mkdir -p coreml_work coreml_out
           cd coreml_work
           python - <<'PY'
@@ -42,39 +42,59 @@ jobs:
           import os
           import shutil
           import coremltools as ct
+          from huggingface_hub import snapshot_download
           from ultralytics import YOLO
 
-          specs = [
-              ("yolo11s.pt", "yolo11s.mlpackage", "yolo11s_classes.json"),
-              ("yolov8s-oiv7.pt", "yolov8s_oiv7.mlpackage", "oiv7_classes.json"),
-          ]
+          # 1. Export YOLO11s (COCO-80, 416px, FP16, raw nms=False for true uncorrupted confidences)
+          print("\n=== Exporting yolo11s.pt -> yolo11s.mlpackage (416px, FP16, nms=False) ===")
+          model = YOLO("yolo11s.pt")
+          names_dict = model.names
+          ordered_names = [names_dict[i] for i in range(len(names_dict))]
+          json_path = os.path.abspath("../coreml_out/yolo11s_classes.json")
+          with open(json_path, "w", encoding="utf-8") as f:
+              json.dump(ordered_names, f, ensure_ascii=False)
+          print(f"Saved {len(ordered_names)} COCO class names to yolo11s_classes.json")
 
-          for weights, out_pkg, out_json in specs:
-              print(f"\n=== Exporting {weights} -> {out_pkg} (416px, FP16, nms=False) ===")
-              model = YOLO(weights)
-              # Save exact ordered class names list so Swift indices match 100%
-              names_dict = model.names
-              ordered_names = [names_dict[i] for i in range(len(names_dict))]
-              json_path = os.path.abspath(f"../coreml_out/{out_json}")
-              with open(json_path, "w", encoding="utf-8") as f:
-                  json.dump(ordered_names, f, ensure_ascii=False)
-              print(f"Saved {len(ordered_names)} class names to {out_json}")
+          exported = str(model.export(format="coreml", nms=False, imgsz=416))
+          assert os.path.exists(exported), f"Missing exported model at {exported}"
+          ml = ct.models.MLModel(exported)
+          spec = ml.get_spec()
+          inputs = [(i.name, i.type.WhichOneof("Type")) for i in spec.description.input]
+          outputs = [(o.name, o.type.WhichOneof("Type"), list(o.type.multiArrayType.shape)) for o in spec.description.output]
+          print("YOLO11s Spec type:", spec.WhichOneof("Type"))
+          print("YOLO11s Inputs:", inputs)
+          print("YOLO11s Outputs:", outputs)
+          assert len(outputs) >= 1, "Expected at least 1 output tensor from YOLO11s"
 
-              exported = str(model.export(format="coreml", nms=False, imgsz=416))
-              assert os.path.exists(exported), f"Missing exported model at {exported}"
-              ml = ct.models.MLModel(exported)
-              spec = ml.get_spec()
-              inputs = [(i.name, i.type.WhichOneof("Type")) for i in spec.description.input]
-              outputs = [(o.name, o.type.WhichOneof("Type"), list(o.type.multiArrayType.shape)) for o in spec.description.output]
-              print("Spec type:", spec.WhichOneof("Type"))
-              print("Inputs:", inputs)
-              print("Outputs:", outputs)
-              assert len(outputs) >= 1, "Expected at least 1 output tensor"
+          yolo_dst = os.path.abspath("../coreml_out/yolo11s.mlpackage")
+          if os.path.exists(yolo_dst):
+              shutil.rmtree(yolo_dst)
+          shutil.copytree(exported, yolo_dst)
 
-              dst = os.path.abspath(f"../coreml_out/{out_pkg}")
-              if os.path.exists(dst):
-                  shutil.rmtree(dst)
-              shutil.copytree(exported, dst)
+          # 2. Download Apple's official DepthAnythingV2SmallF16.mlpackage (Apache-2.0, ~49MB, ANE-optimized)
+          print("\n=== Downloading apple/coreml-depth-anything-v2-small (DepthAnythingV2SmallF16.mlpackage) ===")
+          hf_dir = os.path.abspath("hf_depth")
+          snapshot_download(
+              repo_id="apple/coreml-depth-anything-v2-small",
+              allow_patterns=["DepthAnythingV2SmallF16.mlpackage/**"],
+              local_dir=hf_dir,
+          )
+          depth_src = os.path.join(hf_dir, "DepthAnythingV2SmallF16.mlpackage")
+          assert os.path.exists(depth_src), f"Missing downloaded DepthAnythingV2SmallF16.mlpackage at {depth_src}"
+
+          depth_ml = ct.models.MLModel(depth_src)
+          dspec = depth_ml.get_spec()
+          d_inputs = [(i.name, i.type.WhichOneof("Type")) for i in dspec.description.input]
+          d_outputs = [(o.name, o.type.WhichOneof("Type")) for o in dspec.description.output]
+          print("DepthAnythingV2 Spec version:", dspec.specificationVersion)
+          print("DepthAnythingV2 Inputs:", d_inputs)
+          print("DepthAnythingV2 Outputs:", d_outputs)
+          assert len(d_inputs) >= 1 and len(d_outputs) >= 1, "Invalid DepthAnythingV2 spec"
+
+          depth_dst = os.path.abspath("../coreml_out/DepthAnythingV2SmallF16.mlpackage")
+          if os.path.exists(depth_dst):
+              shutil.rmtree(depth_dst)
+          shutil.copytree(depth_src, depth_dst)
           PY
           ls -lh ../coreml_out
 
@@ -134,10 +154,9 @@ jobs:
           mkdir -p Payload
           cp -R build/Ledsagare.app Payload/
           xcrun coremlcompiler compile coreml_pkg/yolo11s.mlpackage Payload/Ledsagare.app/
-          xcrun coremlcompiler compile coreml_pkg/yolov8s_oiv7.mlpackage Payload/Ledsagare.app/
+          xcrun coremlcompiler compile coreml_pkg/DepthAnythingV2SmallF16.mlpackage Payload/Ledsagare.app/
           cp coreml_pkg/yolo11s_classes.json Payload/Ledsagare.app/
-          cp coreml_pkg/oiv7_classes.json Payload/Ledsagare.app/
-          ls -lh Payload/Ledsagare.app/yolo11s.mlmodelc Payload/Ledsagare.app/yolov8s_oiv7.mlmodelc Payload/Ledsagare.app/*_classes.json
+          ls -lh Payload/Ledsagare.app/yolo11s.mlmodelc Payload/Ledsagare.app/DepthAnythingV2SmallF16.mlmodelc Payload/Ledsagare.app/yolo11s_classes.json
           zip -r -y Ledsagare-unsigned.ipa Payload
           ls -lh Ledsagare-unsigned.ipa
 
@@ -169,8 +188,8 @@ jobs:
                 "name": "Ledsagare",
                 "bundleIdentifier": "se.ledsagare.app",
                 "developerName": "Ledsagare",
-                "subtitle": "Navigationsassistent med 30 FPS kamera, lokal YOLO11 och kontrolllager.",
-                "localizedDescription": "Inbyggd iOS-version av Ledsagare med CoreML YOLO11 small, stegdetektering, lokal hindervarning, hårdvaru-ekosläckning och automatisk molntelemetri.",
+                "subtitle": "Navigationsassistent med 25-30 FPS YOLO11s, 3D-djup (DepthAnythingV2) och kontrolllager.",
+                "localizedDescription": "Inbyggd iOS-version av Ledsagare med CoreML YOLO11s + Apple DepthAnythingV2 3D-djup, trapp- och dörrdetektering, stegdetektering, hårdvaru-ekosläckning och full logg/bild-telemetri.",
                 "iconURL": "${ICON_URL}",
                 "tintColor": "#22C55E",
                 "versions": [
@@ -178,7 +197,7 @@ jobs:
                     "version": "${VERSION}",
                     "buildVersion": "${BUILD_VER}",
                     "date": "${RELEASE_DATE}",
-                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — lokal CoreML YOLO11 small + kontrolllager med stegdetektering och tid till kollision.",
+                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — CoreML YOLO11s (25 FPS) + Apple DepthAnythingV2 3D-djup (5 Hz), matt-skydd, dörr/vägg/trapp-detektering och full bildtelemetri.",
                     "downloadURL": "${IPA_URL}",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"

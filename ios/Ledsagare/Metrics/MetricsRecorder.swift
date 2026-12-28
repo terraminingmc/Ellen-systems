@@ -1,9 +1,9 @@
 import Foundation
 import UIKit
 
-/// Offline-first metrics & telemetry recorder for Ledsagare Native.
-/// Captures 1 Hz hardware/thermal/FPS samples and discrete state/safety events
-/// without ever depending on network connectivity.
+/// Offline-first metrics & telemetry recorder for Ledsagare Native v0.4.0.
+/// Captures 1 Hz hardware/thermal/FPS samples, YOLO top-5 raw detections, 3D depth metrics,
+/// gait speed, and discrete safety events without ever depending on network connectivity.
 @MainActor
 final class MetricsRecorder {
     struct Sample: Codable {
@@ -50,8 +50,11 @@ final class MetricsRecorder {
         let yoloFps: Double
         let yoloAvgInferMs: Double
         let yoloWorstInferMs: Double
+        let depthAvgInferMs: Double
         let yoloDroppedFrames: Int
         let topObstacleSummary: String
+        let rawTopDetectionsSummary: String
+        let depthSummary: String
         let walkingSpeedMps: Double
         let totalSteps: Int
         let autoStopCount: Int
@@ -64,7 +67,7 @@ final class MetricsRecorder {
     private static let maxEvents = 500
 
     private(set) var hasData = false
-    private var sessionId = ""
+    private(set) var sessionId = ""
     private var startedAt = Date()
     private var startedAtIso = ""
     private var isRecording = false
@@ -86,8 +89,11 @@ final class MetricsRecorder {
     private var yoloFps: Double = 0
     private var yoloAvgInferMs: Double = 0
     private var yoloWorstInferMs: Double = 0
+    private var depthAvgInferMs: Double = 0
     private var yoloDroppedFrames = 0
     private var topObstacleSummary = "Fritt"
+    private var rawTopDetectionsSummary = "inga"
+    private var depthSummary = "ej-djup"
     private var walkingSpeedMps: Double = 0
     private var totalSteps = 0
     private var autoStopCount = 0
@@ -119,8 +125,11 @@ final class MetricsRecorder {
         yoloFps = 0
         yoloAvgInferMs = 0
         yoloWorstInferMs = 0
+        depthAvgInferMs = 0
         yoloDroppedFrames = 0
         topObstacleSummary = "Fritt"
+        rawTopDetectionsSummary = "inga"
+        depthSummary = "ej-djup"
         walkingSpeedMps = 0
         totalSteps = 0
         autoStopCount = 0
@@ -162,7 +171,7 @@ final class MetricsRecorder {
         recordEvent("acute_stop_test", detail: String(format: "preemptMs=%.2f", preemptMs))
     }
 
-    func updateYoloStats(_ stats: YoloPerformanceStats, topObstacle: String) {
+    func updateYoloStats(_ stats: YoloPerformanceStats, topObstacle: String, depthSummary: String) {
         yoloModelName = stats.modelName
         yoloLoadMs = stats.loadMs
         yoloWarmupMs = stats.warmupMs
@@ -171,8 +180,11 @@ final class MetricsRecorder {
         if stats.worstInferenceMs > yoloWorstInferMs {
             yoloWorstInferMs = stats.worstInferenceMs
         }
+        depthAvgInferMs = stats.depthAvgInferMs
         yoloDroppedFrames = stats.droppedFrames
         topObstacleSummary = topObstacle
+        rawTopDetectionsSummary = stats.rawTopDetectionsSummary
+        self.depthSummary = depthSummary
     }
 
     func updateMotion(_ estimate: MotionEstimate) {
@@ -257,7 +269,7 @@ final class MetricsRecorder {
 
         return Summary(
             sessionId: sessionId,
-            buildVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0",
+            buildVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0",
             deviceModel: Self.deviceIdentifier(),
             iosVersion: UIDevice.current.systemVersion,
             hasLiDAR: hasLiDAR,
@@ -281,8 +293,11 @@ final class MetricsRecorder {
             yoloFps: (yoloFps * 10).rounded() / 10,
             yoloAvgInferMs: (yoloAvgInferMs * 10).rounded() / 10,
             yoloWorstInferMs: (yoloWorstInferMs * 10).rounded() / 10,
+            depthAvgInferMs: (depthAvgInferMs * 10).rounded() / 10,
             yoloDroppedFrames: yoloDroppedFrames,
             topObstacleSummary: topObstacleSummary,
+            rawTopDetectionsSummary: rawTopDetectionsSummary,
+            depthSummary: depthSummary,
             walkingSpeedMps: (walkingSpeedMps * 100).rounded() / 100,
             totalSteps: totalSteps,
             autoStopCount: autoStopCount,

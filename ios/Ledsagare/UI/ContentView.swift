@@ -26,9 +26,9 @@ struct ContentView: View {
                 .cornerRadius(16)
                 .accessibilityElement(children: .combine)
 
-                // Phase 2A live benchmark & obstacle readout (VoiceOver-combined)
+                // Phase 2B live benchmark & obstacle readout (VoiceOver-combined)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Hårdvarukontroll (v0.3.0)")
+                    Text("Hårdvarukontroll (v0.4.0)")
                         .font(.subheadline.bold())
                         .foregroundColor(.yellow)
 

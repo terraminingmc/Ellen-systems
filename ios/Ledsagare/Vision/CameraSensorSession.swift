@@ -28,7 +28,7 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
     private var worstFrameMsWindow: Double = 0
     private var isConfigured = false
     private var isRunning = false
-    private var pendingSnapshotCallback: ((Data?) -> Void)?
+    private var pendingSnapshotCallbacks: [(Data?) -> Void] = []
 
     var onFpsUpdate: ((Double, Double) -> Void)?
     var onMotionUpdate: ((Double) -> Void)?
@@ -46,7 +46,11 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
                 completion(nil)
                 return
             }
-            self.pendingSnapshotCallback = completion
+            if self.pendingSnapshotCallbacks.count >= 4 {
+                completion(nil)
+                return
+            }
+            self.pendingSnapshotCallbacks.append(completion)
         }
     }
 
@@ -84,6 +88,11 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
                 self.captureSession.stopRunning()
                 self.motionManager.stopDeviceMotionUpdates()
                 self.isRunning = false
+            }
+            if !self.pendingSnapshotCallbacks.isEmpty {
+                let waiters = self.pendingSnapshotCallbacks
+                self.pendingSnapshotCallbacks.removeAll(keepingCapacity: true)
+                for cb in waiters { cb(nil) }
             }
         }
     }
@@ -215,10 +224,13 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
             onFrame?(pixelBuffer, now)
         }
 
-        if let callback = pendingSnapshotCallback {
-            pendingSnapshotCallback = nil
+        if !pendingSnapshotCallbacks.isEmpty {
+            let callbacks = pendingSnapshotCallbacks
+            pendingSnapshotCallbacks.removeAll(keepingCapacity: true)
             let jpegData = encodeDebugJpeg(from: sampleBuffer)
-            callback(jpegData)
+            for cb in callbacks {
+                cb(jpegData)
+            }
         }
     }
 

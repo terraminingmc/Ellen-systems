@@ -431,7 +431,11 @@ async function startServer() {
         body.data && typeof body.data === "object"
           ? ({ ...(body.data as Record<string, unknown>) } as Record<string, unknown>)
           : {};
-      if (typeof body.snapshotJpegBase64 === "string" && body.snapshotJpegBase64.length > 200) {
+      if (
+        typeof body.snapshotJpegBase64 === "string" &&
+        body.snapshotJpegBase64.length > 200 &&
+        body.snapshotJpegBase64.length <= 450_000
+      ) {
         const cleanB64 = body.snapshotJpegBase64.replace(/^data:image\/jpeg;base64,/, "");
         const buf = Buffer.from(cleanB64, "base64");
         const snapFile = walkSessionManager.saveSnapshot(sessionId, event, buf);
@@ -446,26 +450,7 @@ async function startServer() {
     }
   });
 
-  app.get("/api/walk-log/latest", (_req, res) => {
-    res.json(walkSessionManager.getLatestSummary());
-  });
-
-  // --- Native iOS Telemetry & Debug Snapshot Endpoints ---
-  const IOS_LOG_DIR = path.resolve(__dirname, "walk_logs");
-  const IOS_SNAPSHOT_DIR = path.resolve(IOS_LOG_DIR, "ios-snapshots");
-  const IOS_LATEST_PATH = path.resolve(IOS_LOG_DIR, "ios-latest.json");
-  const iosSessions: Record<string, unknown>[] = [];
   const iosRateBuckets = new Map<string, { count: number; resetAt: number }>();
-
-  const verifyIosTelemetryToken = (req: express.Request): boolean => {
-    const expected = (process.env.IOS_TELEMETRY_TOKEN || "").trim();
-    if (!expected) return true;
-    const provided = String(req.headers["x-ledsagare-token"] || "").trim();
-    const expectedBuf = Buffer.from(expected, "utf8");
-    const providedBuf = Buffer.from(provided, "utf8");
-    if (expectedBuf.length !== providedBuf.length) return false;
-    return crypto.timingSafeEqual(expectedBuf, providedBuf);
-  };
 
   const allowIosRate = (req: express.Request, maxPerMin: number): boolean => {
     const ip = String(req.ip || req.socket.remoteAddress || "unknown").slice(0, 64);
@@ -481,6 +466,62 @@ async function startServer() {
     if (existing.count >= maxPerMin) return false;
     existing.count += 1;
     return true;
+  };
+
+  app.get("/api/walk-log/latest", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json(walkSessionManager.getLatestSummary());
+  });
+
+  app.get("/api/walk-log/events", (req, res) => {
+    if (!allowIosRate(req, 120)) {
+      res.status(429).json({ error: "rate_limited" });
+      return;
+    }
+    const rawLimit = Number(req.query.limit ?? 250);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.floor(rawLimit))) : 250;
+    const rawSession = typeof req.query.sessionId === "string" ? req.query.sessionId.trim() : undefined;
+    const sessionId = rawSession && /^[A-Za-z0-9_-]{6,64}$/.test(rawSession) ? rawSession : undefined;
+    res.setHeader("Cache-Control", "no-store");
+    res.json(walkSessionManager.getSessionEvents(sessionId, limit));
+  });
+
+  app.get("/api/walk-log/snapshot/:filename", (req, res) => {
+    if (!allowIosRate(req, 120)) {
+      res.status(429).json({ error: "rate_limited" });
+      return;
+    }
+    const filename = String(req.params.filename || "");
+    if (!/^[A-Za-z0-9._-]+\.jpg$/.test(filename)) {
+      res.status(400).json({ error: "invalid_filename" });
+      return;
+    }
+    const rawSession = typeof req.query.sessionId === "string" ? req.query.sessionId.trim() : undefined;
+    const sessionId = rawSession && /^[A-Za-z0-9_-]{6,64}$/.test(rawSession) ? rawSession : undefined;
+    const resolvedPath = walkSessionManager.resolveSnapshotPath(filename, sessionId);
+    if (!resolvedPath) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.type("image/jpeg").sendFile(resolvedPath);
+  });
+
+  // --- Native iOS Telemetry & Debug Snapshot Endpoints ---
+  const IOS_LOG_DIR = path.resolve(__dirname, "walk_logs");
+  const IOS_SNAPSHOT_DIR = path.resolve(IOS_LOG_DIR, "ios-snapshots");
+  const IOS_LATEST_PATH = path.resolve(IOS_LOG_DIR, "ios-latest.json");
+  const iosSessions: Record<string, unknown>[] = [];
+
+  const verifyIosTelemetryToken = (req: express.Request): boolean => {
+    const expected = (process.env.IOS_TELEMETRY_TOKEN || "").trim();
+    if (!expected) return true;
+    const provided = String(req.headers["x-ledsagare-token"] || "").trim();
+    const expectedBuf = Buffer.from(expected, "utf8");
+    const providedBuf = Buffer.from(provided, "utf8");
+    if (expectedBuf.length !== providedBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, providedBuf);
   };
 
   const safeNum = (v: unknown, fallback = 0): number =>

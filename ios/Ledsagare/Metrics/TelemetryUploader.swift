@@ -1,8 +1,8 @@
 import Foundation
 
-/// Background fire-and-forget telemetry uploader for Ledsagare Native.
-/// Streams live metrics to the published Ledsagare Cloud Run backend without
-/// ever blocking camera, sensors, audio, or offline safety alerts.
+/// Background fire-and-forget telemetry & photo uploader for Ledsagare Native v0.4.0.
+/// Streams full walk events, raw top-5 YOLO detections, 3D depth metrics, gait/audio telemetry,
+/// and 480px JPEG snapshots to the published backend without ever blocking local offline safety.
 final class TelemetryUploader {
     static let baseUrl = "https://remix-ledsagare-1-1-2361.ai.studio"
 
@@ -12,8 +12,8 @@ final class TelemetryUploader {
 
     init() {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 6.0
-        config.timeoutIntervalForResource = 10.0
+        config.timeoutIntervalForRequest = 8.0
+        config.timeoutIntervalForResource = 12.0
         config.waitsForConnectivity = false
         self.session = URLSession(configuration: config)
 
@@ -52,6 +52,8 @@ final class TelemetryUploader {
 
     func upload(
         summary: MetricsRecorder.Summary,
+        eventTag: String = "ios_sync",
+        eventDetail: String = "",
         snapshotJpeg: Data? = nil,
         completion: @escaping (String) -> Void
     ) {
@@ -62,17 +64,17 @@ final class TelemetryUploader {
 
         let lastSample = summary.recentSamples.last
         let recentEventTrail = summary.recentEvents
-            .suffix(6)
-            .map { "\($0.type)(\($0.detail.prefix(48)))" }
+            .suffix(10)
+            .map { "\($0.type)(\($0.detail.prefix(56)))" }
             .joined(separator: "; ")
 
         let stageText = "v\(summary.buildVersion) \(summary.yoloModelName) th=\(summary.thermalPeak) bat=\(summary.batteryEndPct)% dur=\(Int(summary.durationSec))s"
-        let topObjectText = "yFps=\(summary.yoloFps) inf=\(summary.yoloAvgInferMs)/\(summary.yoloWorstInferMs)ms drop=\(summary.yoloDroppedFrames) obj=\(summary.topObstacleSummary)"
-        let motionText = "v=\(summary.walkingSpeedMps)m/s st=\(summary.totalSteps) stop=\(summary.autoStopCount)+\(summary.stopTestCount) caut=\(summary.autoCautionCount) aec=\(summary.voiceProcessingActive ? 1 : 0) mic=\(lastSample?.micRms ?? 0)"
+        let topObjectText = "yFps=\(summary.yoloFps) inf=\(summary.yoloAvgInferMs)/\(summary.yoloWorstInferMs)ms dMs=\(summary.depthAvgInferMs) drop=\(summary.yoloDroppedFrames) obj=\(summary.topObstacleSummary)"
+        let motionText = "v=\(summary.walkingSpeedMps)m/s st=\(summary.totalSteps) stop=\(summary.autoStopCount)+\(summary.stopTestCount) caut=\(summary.autoCautionCount) mic=\(lastSample?.micRms ?? 0)"
 
         let payload = TelemetryPost(
             sessionId: summary.sessionId,
-            event: "ios_sync",
+            event: eventTag,
             phase: lastSample?.state ?? "idle",
             stageText: String(stageText.prefix(80)),
             backend: "ios_coreml_ane",
@@ -82,7 +84,7 @@ final class TelemetryUploader {
             avgTotalMs: summary.fpsAvg > 0 ? Int((1000.0 / summary.fpsAvg).rounded()) : 0,
             avgPreprocessMs: 0,
             avgInferenceMs: Int(summary.yoloAvgInferMs.rounded()),
-            avgPostprocessMs: 0,
+            avgPostprocessMs: Int(summary.depthAvgInferMs.rounded()),
             worstTotalMs: Int(max(summary.worstFrameMsPeak, summary.yoloWorstInferMs).rounded()),
             detectionsCount: summary.autoStopCount + summary.autoCautionCount + summary.stopTestCount,
             topObjectText: String(topObjectText.prefix(110)),
@@ -117,21 +119,38 @@ final class TelemetryUploader {
             }
         }.resume()
 
-        // Also send full walk-log event + optional low-res debug snapshot
+        // Stream FULL walk-log event + raw top-5 YOLO detections + 3D depth metrics + 480px JPEG snapshot
         if let eventUrl = walkEventEndpoint {
+            var dataMap: [String: String] = [
+                "build": summary.buildVersion,
+                "device": summary.deviceModel,
+                "model": summary.yoloModelName,
+                "fpsAvg": String(summary.fpsAvg),
+                "yoloFps": String(summary.yoloFps),
+                "yoloInferMs": "\(summary.yoloAvgInferMs)/\(summary.yoloWorstInferMs)",
+                "depthInferMs": String(summary.depthAvgInferMs),
+                "dropped": String(summary.yoloDroppedFrames),
+                "speedMps": String(summary.walkingSpeedMps),
+                "steps": String(summary.totalSteps),
+                "pitchDeg": String(Int(lastSample?.pitchDeg ?? 0)),
+                "micRms": String(lastSample?.micRms ?? 0),
+                "audioRoute": summary.audioRoute,
+                "thermal": summary.thermalPeak,
+                "topObstacle": summary.topObstacleSummary,
+                "rawTop5": summary.rawTopDetectionsSummary,
+                "depth": summary.depthSummary,
+                "stops": "\(summary.autoStopCount)+\(summary.stopTestCount)",
+                "cautions": String(summary.autoCautionCount),
+                "events": String(recentEventTrail.prefix(500))
+            ]
+            if !eventDetail.isEmpty {
+                dataMap["detail"] = String(eventDetail.prefix(260))
+            }
+
             let walkPayload = WalkEventPost(
                 sessionId: summary.sessionId,
-                event: snapshotJpeg != nil ? "ios_snapshot" : "ios_summary",
-                data: [
-                    "build": summary.buildVersion,
-                    "device": summary.deviceModel,
-                    "fpsAvg": String(summary.fpsAvg),
-                    "worstMs": String(summary.worstFrameMsPeak),
-                    "audioRoute": summary.audioRoute,
-                    "thermal": summary.thermalPeak,
-                    "stopTests": String(summary.stopTestCount),
-                    "events": String(recentEventTrail.prefix(260))
-                ],
+                event: eventTag,
+                data: dataMap,
                 snapshotJpegBase64: snapshotJpeg?.base64EncodedString()
             )
             if let walkBody = try? JSONEncoder().encode(walkPayload) {
