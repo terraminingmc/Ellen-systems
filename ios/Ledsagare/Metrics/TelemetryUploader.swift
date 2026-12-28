@@ -66,27 +66,27 @@ final class TelemetryUploader {
             .map { "\($0.type)(\($0.detail.prefix(48)))" }
             .joined(separator: "; ")
 
-        let stageText = "v\(summary.buildVersion) \(summary.deviceModel) th=\(summary.thermalPeak) bat=\(summary.batteryEndPct)% dur=\(Int(summary.durationSec))s"
-        let topObjectText = "fps=\(summary.fpsMin)/\(summary.fpsAvg)/\(summary.fpsMax) aec=\(summary.voiceProcessingActive ? 1 : 0) stop=\(summary.stopTestCount) pre=\(summary.maxStopPreemptMs)ms"
-        let motionText = "route=\(summary.audioRoute.prefix(40)) mic=\(lastSample?.micRms ?? 0) pitch=\(Int(lastSample?.pitchDeg ?? 0))"
+        let stageText = "v\(summary.buildVersion) \(summary.yoloModelName) th=\(summary.thermalPeak) bat=\(summary.batteryEndPct)% dur=\(Int(summary.durationSec))s"
+        let topObjectText = "yFps=\(summary.yoloFps) inf=\(summary.yoloAvgInferMs)/\(summary.yoloWorstInferMs)ms drop=\(summary.yoloDroppedFrames) obj=\(summary.topObstacleSummary)"
+        let motionText = "v=\(summary.walkingSpeedMps)m/s st=\(summary.totalSteps) stop=\(summary.autoStopCount)+\(summary.stopTestCount) caut=\(summary.autoCautionCount) aec=\(summary.voiceProcessingActive ? 1 : 0) mic=\(lastSample?.micRms ?? 0)"
 
         let payload = TelemetryPost(
             sessionId: summary.sessionId,
             event: "ios_sync",
             phase: lastSample?.state ?? "idle",
             stageText: String(stageText.prefix(80)),
-            backend: "ios_native",
-            loadMs: 0,
-            warmupMs: 0,
-            fps: summary.fpsAvg,
+            backend: "ios_coreml_ane",
+            loadMs: summary.yoloLoadMs,
+            warmupMs: summary.yoloWarmupMs,
+            fps: summary.yoloFps > 0 ? summary.yoloFps : summary.fpsAvg,
             avgTotalMs: summary.fpsAvg > 0 ? Int((1000.0 / summary.fpsAvg).rounded()) : 0,
             avgPreprocessMs: 0,
-            avgInferenceMs: 0,
+            avgInferenceMs: Int(summary.yoloAvgInferMs.rounded()),
             avgPostprocessMs: 0,
-            worstTotalMs: Int(summary.worstFrameMsPeak.rounded()),
-            detectionsCount: summary.stopTestCount,
-            topObjectText: String(topObjectText.prefix(100)),
-            motionText: String(motionText.prefix(100)),
+            worstTotalMs: Int(max(summary.worstFrameMsPeak, summary.yoloWorstInferMs).rounded()),
+            detectionsCount: summary.autoStopCount + summary.autoCautionCount + summary.stopTestCount,
+            topObjectText: String(topObjectText.prefix(110)),
+            motionText: String(motionText.prefix(110)),
             errorText: String(recentEventTrail.prefix(380))
         )
 

@@ -44,6 +44,18 @@ final class MetricsRecorder {
         let batteryEndPct: Int
         let stopTestCount: Int
         let maxStopPreemptMs: Double
+        let yoloModelName: String
+        let yoloLoadMs: Int
+        let yoloWarmupMs: Int
+        let yoloFps: Double
+        let yoloAvgInferMs: Double
+        let yoloWorstInferMs: Double
+        let yoloDroppedFrames: Int
+        let topObstacleSummary: String
+        let walkingSpeedMps: Double
+        let totalSteps: Int
+        let autoStopCount: Int
+        let autoCautionCount: Int
         let recentSamples: [Sample]
         let recentEvents: [Event]
     }
@@ -68,6 +80,18 @@ final class MetricsRecorder {
     private var hasLiDAR = false
     private var voiceProcessingSeen = false
     private var latestAudioRoute = "Okänd"
+    private var yoloModelName = "ej laddad"
+    private var yoloLoadMs = 0
+    private var yoloWarmupMs = 0
+    private var yoloFps: Double = 0
+    private var yoloAvgInferMs: Double = 0
+    private var yoloWorstInferMs: Double = 0
+    private var yoloDroppedFrames = 0
+    private var topObstacleSummary = "Fritt"
+    private var walkingSpeedMps: Double = 0
+    private var totalSteps = 0
+    private var autoStopCount = 0
+    private var autoCautionCount = 0
 
     init() {
         UIDevice.current.isBatteryMonitoringEnabled = true
@@ -92,6 +116,15 @@ final class MetricsRecorder {
         stopTestCount = 0
         maxStopPreemptMs = 0
         latestAudioRoute = "Startar"
+        yoloFps = 0
+        yoloAvgInferMs = 0
+        yoloWorstInferMs = 0
+        yoloDroppedFrames = 0
+        topObstacleSummary = "Fritt"
+        walkingSpeedMps = 0
+        totalSteps = 0
+        autoStopCount = 0
+        autoCautionCount = 0
 
         let thermal = Self.thermalCode(ProcessInfo.processInfo.thermalState)
         lastThermalRaw = thermal
@@ -127,6 +160,40 @@ final class MetricsRecorder {
             maxStopPreemptMs = preemptMs
         }
         recordEvent("acute_stop_test", detail: String(format: "preemptMs=%.2f", preemptMs))
+    }
+
+    func updateYoloStats(_ stats: YoloPerformanceStats, topObstacle: String) {
+        yoloModelName = stats.modelName
+        yoloLoadMs = stats.loadMs
+        yoloWarmupMs = stats.warmupMs
+        yoloFps = stats.yoloFps
+        yoloAvgInferMs = stats.avgInferenceMs
+        if stats.worstInferenceMs > yoloWorstInferMs {
+            yoloWorstInferMs = stats.worstInferenceMs
+        }
+        yoloDroppedFrames = stats.droppedFrames
+        topObstacleSummary = topObstacle
+    }
+
+    func updateMotion(_ estimate: MotionEstimate) {
+        walkingSpeedMps = estimate.walkingSpeedMps
+        totalSteps = estimate.totalSteps
+    }
+
+    func recordAutoAlert(level: ControlDecision.Level, detail: String, preemptMs: Double? = nil) {
+        switch level {
+        case .acuteStop:
+            autoStopCount += 1
+            if let preemptMs, preemptMs > maxStopPreemptMs {
+                maxStopPreemptMs = preemptMs
+            }
+            recordEvent("yolo_stop", detail: detail)
+        case .caution:
+            autoCautionCount += 1
+            recordEvent("yolo_caution", detail: detail)
+        default:
+            break
+        }
     }
 
     func recordSample(
@@ -208,6 +275,18 @@ final class MetricsRecorder {
             batteryEndPct: batteryEndPct,
             stopTestCount: stopTestCount,
             maxStopPreemptMs: (maxStopPreemptMs * 100).rounded() / 100,
+            yoloModelName: yoloModelName,
+            yoloLoadMs: yoloLoadMs,
+            yoloWarmupMs: yoloWarmupMs,
+            yoloFps: (yoloFps * 10).rounded() / 10,
+            yoloAvgInferMs: (yoloAvgInferMs * 10).rounded() / 10,
+            yoloWorstInferMs: (yoloWorstInferMs * 10).rounded() / 10,
+            yoloDroppedFrames: yoloDroppedFrames,
+            topObstacleSummary: topObstacleSummary,
+            walkingSpeedMps: (walkingSpeedMps * 100).rounded() / 100,
+            totalSteps: totalSteps,
+            autoStopCount: autoStopCount,
+            autoCautionCount: autoCautionCount,
             recentSamples: Array(samples.suffix(20)),
             recentEvents: Array(events.suffix(40))
         )

@@ -31,6 +31,8 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
     var onFpsUpdate: ((Double, Double) -> Void)?
     var onMotionUpdate: ((Double) -> Void)?
+    var onMotionReading: ((MotionReading) -> Void)?
+    var onFrame: ((CVPixelBuffer, Double) -> Void)?
 
     static func deviceSupportsLiDAR() -> Bool {
         ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
@@ -101,7 +103,7 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
             )
         }
 
-        // Request smooth 30 FPS (upgradable to 60 FPS in Phase 2 once CoreML latency is benchmarked)
+        // Request smooth 30 FPS (upgradable to 60 FPS once CoreML thermal headroom is benchmarked)
         do {
             try camera.lockForConfiguration()
             camera.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
@@ -132,11 +134,43 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
     private func startMotionUpdates() {
         guard motionManager.isDeviceMotionAvailable else { return }
         motionManager.deviceMotionUpdateInterval = 1.0 / 50.0
-        motionManager.startDeviceMotionUpdates(to: motionQueue) { [weak self] motion, _ in
+
+        let availableFrames = CMMotionManager.availableAttitudeReferenceFrames()
+        let frame: CMAttitudeReferenceFrame = availableFrames.contains(.xMagneticNorthZVertical)
+            ? .xMagneticNorthZVertical
+            : .xArbitraryZVertical
+
+        motionManager.startDeviceMotionUpdates(using: frame, to: motionQueue) { [weak self] motion, _ in
             guard let self, let motion else { return }
+            let now = CACurrentMediaTime()
             // Pitch in degrees relative to vertical chest-held orientation
             let pitchDeg = (motion.attitude.pitch * 180.0 / .pi) - 90.0
+
+            // Project userAcceleration along gravity vector to isolate vertical footstep impact (in g)
+            let ua = motion.userAcceleration
+            let g = motion.gravity
+            let verticalAccelG = abs(ua.x * g.x + ua.y * g.y + ua.z * g.z)
+
+            // Yaw rate in deg/s around vertical world axis (approximation using device rotationRate.y in portrait)
+            let yawRateDeg = motion.rotationRate.y * 180.0 / .pi
+
+            let headingDeg: Double
+            if motion.heading >= 0 {
+                headingDeg = motion.heading
+            } else {
+                let yawDeg = motion.attitude.yaw * 180.0 / .pi
+                headingDeg = yawDeg < 0 ? yawDeg + 360.0 : yawDeg
+            }
+
+            let reading = MotionReading(
+                pitchDeg: pitchDeg,
+                verticalAccelG: verticalAccelG,
+                yawRateDegPerSec: yawRateDeg,
+                headingDeg: headingDeg,
+                timestamp: now
+            )
             self.onMotionUpdate?(pitchDeg)
+            self.onMotionReading?(reading)
         }
     }
 
@@ -163,6 +197,10 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
             worstFrameMsWindow = 0
             lastFpsReportTime = now
             onFpsUpdate?(fps, worstMs)
+        }
+
+        if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            onFrame?(pixelBuffer, now)
         }
 
         if let callback = pendingSnapshotCallback {

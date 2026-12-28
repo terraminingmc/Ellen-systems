@@ -45,12 +45,54 @@ jobs:
             CONFIGURATION_BUILD_DIR="$PWD/build" \
             build
 
-      - name: Package unsigned IPA
+      - name: Restore compiled CoreML YOLO11s model cache
+        id: cache-coreml
+        uses: actions/cache@v4
+        with:
+          path: ios/coreml_cache/yolo11s.mlmodelc
+          key: coreml-yolo11s-384-fp16-nms-v1
+
+      - name: Set up Python 3.11 for CoreML YOLO export
+        if: steps.cache-coreml.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Export and compile YOLO11 small CoreML (384px, FP16, NMS)
+        if: steps.cache-coreml.outputs.cache-hit != 'true'
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install "coremltools>=9.0" "ultralytics>=8.3.0"
+          mkdir -p coreml_build coreml_cache
+          cd coreml_build
+          python - <<'PY'
+          import os
+          import coremltools as ct
+          from ultralytics import YOLO
+
+          model = YOLO("yolo11s.pt")
+          exported = model.export(format="coreml", nms=True, imgsz=384)
+          print("Exported CoreML package:", exported)
+          assert os.path.exists(exported), f"Missing exported model at {exported}"
+          ml = ct.models.MLModel(str(exported))
+          spec = ml.get_spec()
+          print("CoreML spec type:", spec.WhichOneof("Type"))
+          print("CoreML outputs:", [o.name for o in spec.description.output])
+          PY
+          cd ..
+          xcrun coremlcompiler compile coreml_build/yolo11s.mlpackage coreml_cache/
+          ls -lh coreml_cache/yolo11s.mlmodelc
+
+      - name: Package unsigned IPA (with CoreML YOLO11s)
         working-directory: ios
         run: |
           rm -rf Payload Ledsagare-unsigned.ipa
           mkdir -p Payload
           cp -R build/Ledsagare.app Payload/
+          cp -R coreml_cache/yolo11s.mlmodelc Payload/Ledsagare.app/
+          ls -lh Payload/Ledsagare.app/yolo11s.mlmodelc
           zip -r -y Ledsagare-unsigned.ipa Payload
           ls -lh Ledsagare-unsigned.ipa
 

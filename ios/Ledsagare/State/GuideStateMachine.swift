@@ -49,6 +49,12 @@ final class GuideStateMachine: ObservableObject {
     @Published var cloudSyncStatus: String = "Väntar"
     @Published var hasLiDAR: Bool = false
     @Published var hasMetricsData: Bool = false
+    @Published var yoloModelName: String = "Laddar..."
+    @Published var yoloFps: Double = 0
+    @Published var yoloInferMs: Double = 0
+    @Published var topObstacleLabel: String = "Fritt"
+    @Published var walkingSpeedMps: Double = 0
+    @Published var stepCount: Int = 0
 
     private var lockUntil: Date = .distantPast
 

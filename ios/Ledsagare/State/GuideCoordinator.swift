@@ -12,6 +12,8 @@ final class GuideCoordinator: ObservableObject {
 
     private let audioEngine = DuplexAudioEngine()
     private let cameraSession = CameraSensorSession()
+    private let yoloDetector = YoloCoreMLDetector()
+    private let controlLayer = ObstacleControlLayer()
     private let metrics = MetricsRecorder()
     private let uploader = TelemetryUploader()
 
@@ -21,6 +23,7 @@ final class GuideCoordinator: ObservableObject {
     private var stateCancellable: AnyCancellable?
     private var lastMicUiUpdate: Date = .distantPast
     private var lastMotionUiUpdate: Date = .distantPast
+    private var lastYoloUiUpdate: Date = .distantPast
     private var latestMicRms: Float = 0
     private var latestPitchDeg: Double = 0
 
@@ -54,6 +57,12 @@ final class GuideCoordinator: ObservableObject {
             }
         }
 
+        yoloDetector.onDiagnostic = { [weak self] eventType, detail in
+            DispatchQueue.main.async {
+                self?.metrics.recordEvent(eventType, detail: detail)
+            }
+        }
+
         cameraSession.onFpsUpdate = { [weak self] fps, worstMs in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -63,15 +72,104 @@ final class GuideCoordinator: ObservableObject {
             }
         }
 
-        cameraSession.onMotionUpdate = { [weak self] pitchDeg in
+        // Layer 3: 50 Hz CoreMotion step detection + gyro/compass heading
+        cameraSession.onMotionReading = { [weak self] reading in
+            guard let self else { return }
+            let estimate = self.controlLayer.ingestMotion(reading)
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.latestPitchDeg = pitchDeg
+                self.latestPitchDeg = estimate.pitchDeg
+                self.metrics.updateMotion(estimate)
                 let now = Date()
                 guard now.timeIntervalSince(self.lastMotionUiUpdate) >= 0.25 else { return }
                 self.lastMotionUiUpdate = now
                 self.stateMachine.motionActive = true
-                self.stateMachine.pitchDegrees = pitchDeg
+                self.stateMachine.pitchDegrees = estimate.pitchDeg
+                self.stateMachine.walkingSpeedMps = estimate.walkingSpeedMps
+                self.stateMachine.stepCount = estimate.totalSteps
+            }
+        }
+
+        // Layer 2: Non-queuing camera frame -> CoreML YOLO11
+        cameraSession.onFrame = { [weak self] pixelBuffer, timestamp in
+            self?.yoloDetector.processFrame(pixelBuffer, timestamp: timestamp)
+        }
+
+        // Layer 2 -> Layer 3 decision -> Layer 3 priority-enforced local voice/haptic
+        yoloDetector.onDetections = { [weak self] obstacles, stats in
+            guard let self else { return }
+            let tDecisionStart = CACurrentMediaTime()
+            let decision = self.controlLayer.evaluate(obstacles: obstacles, now: tDecisionStart)
+
+            let topSummary: String
+            if let label = decision.obstacleLabelSv, let dist = decision.distanceM {
+                let dir = decision.directionSv ?? "framför"
+                topSummary = String(format: "%@ %@ %.1fm", label, dir, dist)
+            } else {
+                topSummary = "Fritt"
+            }
+
+            if decision.shouldSpeakNow, let msg = decision.spokenMessage {
+                if decision.level == .acuteStop {
+                    DispatchQueue.main.async {
+                        guard self.isActive else { return }
+                        self.stateMachine.transition(to: .acuteStop, message: msg, lockSeconds: 2.2)
+                        self.audioEngine.triggerStopHaptic()
+                        self.audioEngine.playStopAlertTone()
+                        self.audioEngine.speakLocal(msg, urgent: true)
+                        let preemptMs = (CACurrentMediaTime() - tDecisionStart) * 1000.0
+                        let detail = String(
+                            format: "%@ d=%.1fm ttc=%.1fs pre=%.2fms",
+                            decision.obstacleLabelSv ?? "Hinder",
+                            decision.distanceM ?? 0,
+                            decision.timeToCollisionSec ?? 0,
+                            preemptMs
+                        )
+                        self.metrics.updateYoloStats(stats, topObstacle: topSummary)
+                        self.metrics.recordAutoAlert(level: .acuteStop, detail: detail, preemptMs: preemptMs)
+                        self.flushTelemetry(includeSnapshot: true)
+                    }
+                } else if decision.level == .caution {
+                    DispatchQueue.main.async {
+                        guard self.isActive else { return }
+                        if self.stateMachine.transition(to: .caution, message: msg, lockSeconds: 1.5) {
+                            self.audioEngine.triggerCautionHaptic()
+                            self.audioEngine.speakLocal(msg, urgent: false)
+                            let detail = String(
+                                format: "%@ %@ d=%.1fm ttc=%.1fs",
+                                decision.obstacleLabelSv ?? "Hinder",
+                                decision.directionSv ?? "framför",
+                                decision.distanceM ?? 0,
+                                decision.timeToCollisionSec ?? 0
+                            )
+                            self.metrics.updateYoloStats(stats, topObstacle: topSummary)
+                            self.metrics.recordAutoAlert(level: .caution, detail: detail)
+                        }
+                    }
+                }
+            }
+
+            DispatchQueue.main.async {
+                self.metrics.updateYoloStats(stats, topObstacle: topSummary)
+                let now = Date()
+                guard now.timeIntervalSince(self.lastYoloUiUpdate) >= 0.35 else { return }
+                self.lastYoloUiUpdate = now
+                self.stateMachine.yoloModelName = stats.modelName
+                self.stateMachine.yoloFps = stats.yoloFps
+                self.stateMachine.yoloInferMs = stats.avgInferenceMs
+                self.stateMachine.topObstacleLabel = topSummary
+            }
+        }
+
+        // Preload CoreML YOLO11 model in background so starting a walk is instant
+        yoloDetector.loadModelAsync { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let stats):
+                    self.stateMachine.yoloModelName = stats.modelName
+                case .failure(let error):
+                    self.stateMachine.yoloModelName = "Saknas (\(error.localizedDescription.prefix(24)))"
+                }
             }
         }
     }
@@ -89,13 +187,15 @@ final class GuideCoordinator: ObservableObject {
     }
 
     func startSession() {
-        guard stateMachine.transition(to: .loading, message: "Begär tillstånd och startar hårdvara...") else {
+        guard stateMachine.transition(to: .loading, message: "Begär tillstånd och startar kamera, YOLO och sensorer...") else {
             return
         }
 
         metrics.beginSession(hasLiDAR: stateMachine.hasLiDAR)
         stateMachine.hasMetricsData = true
         stateMachine.cloudSyncStatus = "Startar..."
+        controlLayer.reset()
+        yoloDetector.resetTracking()
 
         Task {
             let camOk = await requestCameraPermission()
@@ -116,6 +216,22 @@ final class GuideCoordinator: ObservableObject {
                 stateMachine.transition(to: .idle, message: "Mikrofontillstånd saknas. Aktivera mikrofon i Inställningar.")
                 audioEngine.speakLocal("Mikrofontillstånd saknas.", urgent: true)
                 return
+            }
+
+            // Ensure CoreML YOLO11 model is loaded and warmed up
+            let yoloStats: YoloPerformanceStats? = await withCheckedContinuation { continuation in
+                yoloDetector.loadModelAsync { result in
+                    switch result {
+                    case .success(let stats):
+                        continuation.resume(returning: stats)
+                    case .failure:
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+            if let yoloStats {
+                stateMachine.yoloModelName = yoloStats.modelName
+                metrics.updateYoloStats(yoloStats, topObstacle: "Fritt")
             }
 
             do {
@@ -142,20 +258,18 @@ final class GuideCoordinator: ObservableObject {
                         self.startLockTimer()
                         self.startMetricsTimer()
                         self.startUploadTimer()
-                        self.metrics.recordEvent("camera_started", detail: "preset=1280x720_30fps")
+                        self.metrics.recordEvent("camera_started", detail: "preset=1280x720_30fps yolo=\(self.stateMachine.yoloModelName)")
                         self.stateMachine.transition(
                             to: .listening,
-                            message: "Aktiv. Kamera, sensorer och full-duplex ljud är igång."
+                            message: "Aktiv. Lokal hinderdetektering och kontrolllager är igång."
                         )
-                        // Instant audible chime + tactile tap through AVAudioEngine, then Swedish voice after 0.5s
                         self.audioEngine.triggerStartHaptic()
                         self.audioEngine.playStartChime()
-                        self.audioEngine.speakLocal(
-                            "Ledsagare aktiv. Hårdvara och ekosläckning redo.",
-                            urgent: false,
-                            delaySeconds: 0.5
-                        )
-                        // Initial cloud sync after 3s with 1 low-res camera verification frame
+                        let startVoice = yoloStats != nil
+                            ? "Ledsagare aktiv. Lokal hindervarning redo."
+                            : "Ledsagare aktiv. Varning: YOLO-modellen saknas."
+                        self.audioEngine.speakLocal(startVoice, urgent: false, delaySeconds: 0.5)
+
                         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
                             guard let self, self.isActive else { return }
                             self.flushTelemetry(includeSnapshot: true)
@@ -185,6 +299,9 @@ final class GuideCoordinator: ObservableObject {
 
         audioEngine.playShutdownChime()
         cameraSession.stop()
+        yoloDetector.resetTracking()
+        controlLayer.reset()
+
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             guard let self, !self.isActive else { return }
             self.audioEngine.stop()
@@ -196,12 +313,17 @@ final class GuideCoordinator: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
         stateMachine.cameraFps = 0
         stateMachine.worstFrameMs = 0
+        stateMachine.yoloFps = 0
+        stateMachine.yoloInferMs = 0
+        stateMachine.topObstacleLabel = "Fritt"
+        stateMachine.walkingSpeedMps = 0
+        stateMachine.stepCount = 0
         stateMachine.micLevelRms = 0
         stateMachine.motionActive = false
         stateMachine.transition(to: .idle, message: "Avstängd. Loggen är skickad automatiskt.")
     }
 
-    /// Phase 1 safety test: verifies <20 ms local preemption + alert tone + Taptic Engine stop kick + 2.5s lock.
+    /// Manual local safety preemption test (<20 ms preemption + alert tone + Taptic Engine kick).
     func testAcuteStop() {
         guard isActive else { return }
         let t0 = CACurrentMediaTime()
