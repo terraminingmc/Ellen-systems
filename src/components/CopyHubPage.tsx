@@ -1,7 +1,9 @@
 import { useState } from "react";
 
-const APPS_JSON_URL =
-  "https://github.com/terraminingmc/Ellen-systems/releases/download/latest/apps.json";
+const DIRECT_IPA_URL =
+  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.1.4.ipa";
+
+const ALTLOAD_DEEP_LINK = `altload://install?url=${encodeURIComponent(DIRECT_IPA_URL)}`;
 
 function fallbackCopy(text: string): boolean {
   const textarea = document.createElement("textarea");
@@ -34,53 +36,58 @@ async function copyTextReliably(text: string): Promise<boolean> {
   return fallbackCopy(text);
 }
 
+function speakStatus(message: string) {
+  try {
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(message);
+      u.lang = "sv-SE";
+      window.speechSynthesis.speak(u);
+    }
+  } catch {
+    // VoiceOver live region announces state
+  }
+}
+
 export function CopyHubPage() {
   const [copied, setCopied] = useState(false);
 
-  const handleCopy = async () => {
-    const ok = await copyTextReliably(APPS_JSON_URL);
+  const handleCopyDirectIpa = async () => {
+    const ok = await copyTextReliably(DIRECT_IPA_URL);
     if (ok) {
       setCopied(true);
-      try {
-        if ("speechSynthesis" in window) {
-          window.speechSynthesis.cancel();
-          const u = new SpeechSynthesisUtterance(
-            "Klart! Apps punkt json är kopierad. Klistra in i AltLoad."
-          );
-          u.lang = "sv-SE";
-          window.speechSynthesis.speak(u);
-        }
-      } catch {
-        // VoiceOver live region announces state
-      }
+      speakStatus("Klart! IPA-länken för version 0 punkt 1 punkt 4 är kopierad. Öppna AltLoad och välj Länk.");
     }
   };
 
   return (
     <main className="min-h-dvh bg-black text-white px-5 py-8 flex flex-col gap-6 max-w-xl mx-auto justify-center">
-      <h1 className="text-2xl font-bold">Ledsagare — AltLoad</h1>
+      <h1 className="text-2xl font-bold">Ledsagare 0.1.4 — AltLoad</h1>
 
       <p role="status" aria-live="assertive" className="text-lg font-semibold text-amber-300">
         {copied
-          ? "Kopierad! Öppna AltLoad → Källa → klistra in och tryck Lägg till."
-          : "Tryck på knappen nedan för att kopiera apps.json-länken till AltLoad."}
+          ? "Kopierad! Öppna AltLoad → välj Länk → klistra in och installera 0.1.4."
+          : "Tryck på översta knappen för att öppna AltLoad direkt. Knappen under kopierar länken som reserv."}
       </p>
+
+      <a
+        href={ALTLOAD_DEEP_LINK}
+        target="_top"
+        rel="noreferrer"
+        className="w-full min-h-32 px-6 py-5 rounded-2xl bg-emerald-400 text-black text-2xl font-extrabold text-left flex items-center active:scale-[0.98]"
+      >
+        Öppna AltLoad och installera v0.1.4
+      </a>
 
       <button
         type="button"
-        onClick={() => void handleCopy()}
-        className="w-full min-h-32 px-6 py-6 rounded-2xl bg-emerald-400 text-black text-2xl font-extrabold text-left active:scale-[0.98]"
+        onClick={() => void handleCopyDirectIpa()}
+        className="w-full min-h-24 px-6 py-5 rounded-2xl bg-amber-300 text-black text-xl font-extrabold text-left active:scale-[0.98]"
       >
-        {copied ? "Kopierad! (apps.json)" : "Kopiera AltLoad apps.json"}
+        {copied
+          ? "Kopierad! (Ledsagare 0.1.4)"
+          : "Kopiera IPA-länk (v0.1.4) som reserv"}
       </button>
-
-      <a
-        href="/api/ios/apps.json"
-        download="apps.json"
-        className="w-full min-h-20 px-6 py-4 rounded-2xl bg-zinc-800 border-2 border-zinc-600 text-white text-lg font-bold flex items-center"
-      >
-        Ladda ner apps.json som fil
-      </a>
     </main>
   );
 }

@@ -113,6 +113,7 @@ jobs:
           VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" ios/build/Ledsagare.app/Info.plist)
           TMP_DIR=$(mktemp -d)
           cp "ios/Ledsagare-${VERSION}.ipa" "$TMP_DIR/"
+          cp ios/Ledsagare-unsigned.ipa "$TMP_DIR/Ledsagare-latest.ipa"
           cp ios/apps.json "$TMP_DIR/"
           cd "$TMP_DIR"
           git init -b builds

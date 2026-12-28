@@ -28,7 +28,7 @@ struct ContentView: View {
 
                 // Hardware verification summary for Phase 1 benchmark on iPhone 13 mini
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Hårdvarukontroll (v0.1.3)")
+                    Text("Hårdvarukontroll (v0.1.4)")
                         .font(.subheadline.bold())
                         .foregroundColor(.yellow)
 
