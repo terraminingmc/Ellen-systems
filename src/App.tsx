@@ -1,25 +1,32 @@
 import { Camera, Eye, Play, Square } from "lucide-react";
+import { CopyHubPage } from "./components/CopyHubPage";
 import { WalkLogExportPage } from "./components/WalkLogExportPage";
 import { useStepOneGuide } from "./hooks/useStepOneGuide";
 
-function isLogExportRoute(): boolean {
-  if (typeof window === "undefined") return false;
+function getActiveRoute(): "copy" | "logg" | "webb" {
+  if (typeof window === "undefined") return "copy";
   const p = window.location.pathname.replace(/\/+$/, "");
-  if (p === "/logg" || p === "/log") return true;
-  if (window.location.hash === "#logg") return true;
+  if (p === "/logg" || p === "/log" || window.location.hash === "#logg") return "logg";
+  if (p === "/webb" || window.location.hash === "#webb") return "webb";
   try {
-    return new URLSearchParams(window.location.search).get("logg") === "1";
+    if (new URLSearchParams(window.location.search).get("logg") === "1") return "logg";
+    if (new URLSearchParams(window.location.search).get("webb") === "1") return "webb";
   } catch {
-    return false;
+    // ignore malformed query
   }
+  return "copy";
 }
 
 export default function App() {
-  if (isLogExportRoute()) {
+  const route = getActiveRoute();
+  if (route === "logg") {
     return <WalkLogExportPage />;
   }
+  if (route === "webb") {
+    return <GuideScreen />;
+  }
 
-  return <GuideScreen />;
+  return <CopyHubPage />;
 }
 
 function GuideScreen() {

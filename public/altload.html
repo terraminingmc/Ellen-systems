@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="sv">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Ledsagare — Kopiera AltLoad-länk</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 20px;
+        background: #000;
+        color: #fff;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+      h1 {
+        margin: 0;
+        font-size: 24px;
+        line-height: 1.25;
+      }
+      #status {
+        font-size: 20px;
+        font-weight: 700;
+        color: #facc15;
+        min-height: 28px;
+      }
+      button,
+      a.btn {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        width: 100%;
+        min-height: 120px;
+        padding: 20px;
+        border: none;
+        border-radius: 22px;
+        font-size: 26px;
+        font-weight: 800;
+        text-decoration: none;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+      }
+      #copyBtn {
+        background: #22c55e;
+        color: #000;
+      }
+      #openBtn {
+        background: #38bdf8;
+        color: #000;
+        min-height: 96px;
+        font-size: 22px;
+      }
+      .url-box {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 13px;
+        color: #d4d4d8;
+        word-break: break-all;
+        background: #18181b;
+        padding: 12px;
+        border-radius: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Ledsagare till AltLoad</h1>
+    <div id="status" role="status" aria-live="assertive">
+      Tryck på den stora gröna knappen för att kopiera länken rent.
+    </div>
+
+    <button id="copyBtn" type="button">KOPIERA ALTLOAD-LÄNK</button>
+
+    <a
+      id="openBtn"
+      class="btn"
+      href="altstore://source?url=https://github.com/terraminingmc/Ellen-systems/releases/download/latest/apps.json"
+    >
+      ÖPPNA DIREKT I ALTLOAD
+    </a>
+
+    <div class="url-box" aria-hidden="true">
+      https://github.com/terraminingmc/Ellen-systems/releases/download/latest/apps.json
+    </div>
+
+    <script>
+      const SOURCE_URL =
+        "https://github.com/terraminingmc/Ellen-systems/releases/download/latest/apps.json";
+      const statusEl = document.getElementById("status");
+      const copyBtn = document.getElementById("copyBtn");
+
+      function fallbackCopy(text) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        let ok = false;
+        try {
+          ok = document.execCommand("copy");
+        } catch (e) {
+          ok = false;
+        }
+        document.body.removeChild(ta);
+        return ok;
+      }
+
+      copyBtn.addEventListener("click", async () => {
+        let copied = false;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          try {
+            await navigator.clipboard.writeText(SOURCE_URL);
+            copied = true;
+          } catch (e) {
+            copied = fallbackCopy(SOURCE_URL);
+          }
+        } else {
+          copied = fallbackCopy(SOURCE_URL);
+        }
+
+        if (copied) {
+          copyBtn.textContent = "KOPIERAD! KLISTRA IN I ALTLOAD";
+          statusEl.textContent =
+            "Klart! Exakt rätt länk är kopierad. Öppna AltLoad och klistra in.";
+          try {
+            const u = new SpeechSynthesisUtterance(
+              "Kopierad! Öppna AltLoad och klistra in."
+            );
+            u.lang = "sv-SE";
+            window.speechSynthesis.cancel();
+            window.speechSynthesis.speak(u);
+          } catch (e) {}
+        } else {
+          statusEl.textContent =
+            "Kunde inte kopiera automatiskt — prova knappen Öppna direkt i AltLoad nedanför.";
+        }
+      });
+    </script>
+  </body>
+</html>

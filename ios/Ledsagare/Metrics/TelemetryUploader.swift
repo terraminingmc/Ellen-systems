@@ -1,12 +1,14 @@
 import Foundation
 
 /// Background fire-and-forget telemetry uploader for Ledsagare Native.
-/// Never blocks camera, sensors, audio, or offline safety alerts.
+/// Streams live metrics to the published Ledsagare Cloud Run backend without
+/// ever blocking camera, sensors, audio, or offline safety alerts.
 final class TelemetryUploader {
-    static let defaultEndpoint = "https://ais-pre-2apnffzzdicvrkwr4xefxv-1045723129229.europe-west2.run.app/api/ios/telemetry"
+    static let baseUrl = "https://remix-ledsagare-1-1-2361.ai.studio"
 
     private let session: URLSession
-    private var endpointUrl: URL?
+    private let telemetryEndpoint: URL?
+    private let walkEventEndpoint: URL?
 
     init() {
         let config = URLSessionConfiguration.ephemeral
@@ -15,33 +17,36 @@ final class TelemetryUploader {
         config.waitsForConnectivity = false
         self.session = URLSession(configuration: config)
 
-        let saved = UserDefaults.standard.string(forKey: "ledsagare_telemetry_url")?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let urlString = (saved?.isEmpty == false ? saved! : Self.defaultEndpoint)
-        self.endpointUrl = URL(string: urlString)
+        let savedBase = UserDefaults.standard.string(forKey: "ledsagare_server_base")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = (savedBase?.isEmpty == false ? savedBase! : Self.baseUrl)
+        self.telemetryEndpoint = URL(string: "\(base)/api/telemetry/yolo")
+        self.walkEventEndpoint = URL(string: "\(base)/api/walk-log/event")
     }
 
-    struct UploadPayload: Encodable {
+    private struct TelemetryPost: Encodable {
         let sessionId: String
-        let buildVersion: String
-        let deviceModel: String
-        let iosVersion: String
-        let hasLiDAR: Bool
-        let startedAtIso: String
-        let durationSec: Double
-        let sampleCount: Int
-        let fpsMin: Double
-        let fpsAvg: Double
-        let fpsMax: Double
-        let worstFrameMsPeak: Double
-        let voiceProcessingActive: Bool
-        let audioRoute: String
-        let thermalPeak: String
-        let batteryStartPct: Int
-        let batteryEndPct: Int
-        let stopTestCount: Int
-        let maxStopPreemptMs: Double
-        let recentSamples: [MetricsRecorder.Sample]
-        let recentEvents: [MetricsRecorder.Event]
+        let event: String
+        let phase: String
+        let stageText: String
+        let backend: String
+        let loadMs: Int
+        let warmupMs: Int
+        let fps: Double
+        let avgTotalMs: Int
+        let avgPreprocessMs: Int
+        let avgInferenceMs: Int
+        let avgPostprocessMs: Int
+        let worstTotalMs: Int
+        let detectionsCount: Int
+        let topObjectText: String
+        let motionText: String
+        let errorText: String
+    }
+
+    private struct WalkEventPost: Encodable {
+        let sessionId: String
+        let event: String
+        let data: [String: String]
         let snapshotJpegBase64: String?
     }
 
@@ -50,43 +55,44 @@ final class TelemetryUploader {
         snapshotJpeg: Data? = nil,
         completion: @escaping (String) -> Void
     ) {
-        guard let url = endpointUrl else {
+        guard let url = telemetryEndpoint else {
             completion("Ingen serveradress")
             return
         }
 
-        let payload = UploadPayload(
+        let lastSample = summary.recentSamples.last
+        let recentEventTrail = summary.recentEvents
+            .suffix(6)
+            .map { "\($0.type)(\($0.detail.prefix(24)))" }
+            .joined(separator: "; ")
+
+        let stageText = "v\(summary.buildVersion) \(summary.deviceModel) th=\(summary.thermalPeak) bat=\(summary.batteryEndPct)% dur=\(Int(summary.durationSec))s"
+        let topObjectText = "fps=\(summary.fpsMin)/\(summary.fpsAvg)/\(summary.fpsMax) aec=\(summary.voiceProcessingActive ? 1 : 0) stop=\(summary.stopTestCount) pre=\(summary.maxStopPreemptMs)ms"
+        let motionText = "route=\(summary.audioRoute.prefix(40)) mic=\(lastSample?.micRms ?? 0) pitch=\(Int(lastSample?.pitchDeg ?? 0))"
+
+        let payload = TelemetryPost(
             sessionId: summary.sessionId,
-            buildVersion: summary.buildVersion,
-            deviceModel: summary.deviceModel,
-            iosVersion: summary.iosVersion,
-            hasLiDAR: summary.hasLiDAR,
-            startedAtIso: summary.startedAtIso,
-            durationSec: summary.durationSec,
-            sampleCount: summary.sampleCount,
-            fpsMin: summary.fpsMin,
-            fpsAvg: summary.fpsAvg,
-            fpsMax: summary.fpsMax,
-            worstFrameMsPeak: summary.worstFrameMsPeak,
-            voiceProcessingActive: summary.voiceProcessingActive,
-            audioRoute: summary.audioRoute,
-            thermalPeak: summary.thermalPeak,
-            batteryStartPct: summary.batteryStartPct,
-            batteryEndPct: summary.batteryEndPct,
-            stopTestCount: summary.stopTestCount,
-            maxStopPreemptMs: summary.maxStopPreemptMs,
-            recentSamples: summary.recentSamples,
-            recentEvents: summary.recentEvents,
-            snapshotJpegBase64: snapshotJpeg?.base64EncodedString()
+            event: "ios_sync",
+            phase: lastSample?.state ?? "idle",
+            stageText: String(stageText.prefix(80)),
+            backend: "ios_native",
+            loadMs: 0,
+            warmupMs: 0,
+            fps: summary.fpsAvg,
+            avgTotalMs: summary.fpsAvg > 0 ? Int((1000.0 / summary.fpsAvg).rounded()) : 0,
+            avgPreprocessMs: 0,
+            avgInferenceMs: 0,
+            avgPostprocessMs: 0,
+            worstTotalMs: Int(summary.worstFrameMsPeak.rounded()),
+            detectionsCount: summary.stopTestCount,
+            topObjectText: String(topObjectText.prefix(100)),
+            motionText: String(motionText.prefix(100)),
+            errorText: String(recentEventTrail.prefix(300))
         )
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let token = UserDefaults.standard.string(forKey: "ledsagare_telemetry_token"), !token.isEmpty {
-            request.setValue(token, forHTTPHeaderField: "X-Ledsagare-Token")
-        }
-
         guard let body = try? JSONEncoder().encode(payload) else {
             completion("Kodningsfel")
             return
@@ -110,5 +116,31 @@ final class TelemetryUploader {
                 completion("HTTP \(http.statusCode)")
             }
         }.resume()
+
+        // Also send full walk-log event + optional low-res debug snapshot
+        if let eventUrl = walkEventEndpoint {
+            let walkPayload = WalkEventPost(
+                sessionId: summary.sessionId,
+                event: snapshotJpeg != nil ? "ios_snapshot" : "ios_summary",
+                data: [
+                    "build": summary.buildVersion,
+                    "device": summary.deviceModel,
+                    "fpsAvg": String(summary.fpsAvg),
+                    "worstMs": String(summary.worstFrameMsPeak),
+                    "audioRoute": summary.audioRoute,
+                    "thermal": summary.thermalPeak,
+                    "stopTests": String(summary.stopTestCount),
+                    "events": String(recentEventTrail.prefix(260))
+                ],
+                snapshotJpegBase64: snapshotJpeg?.base64EncodedString()
+            )
+            if let walkBody = try? JSONEncoder().encode(walkPayload) {
+                var walkReq = URLRequest(url: eventUrl)
+                walkReq.httpMethod = "POST"
+                walkReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                walkReq.httpBody = walkBody
+                session.dataTask(with: walkReq).resume()
+            }
+        }
     }
 }

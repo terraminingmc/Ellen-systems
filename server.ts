@@ -703,6 +703,73 @@ async function startServer() {
     res.sendFile(promptPath);
   });
 
+  app.get("/altload", (_req, res) => {
+    const helperPath = path.resolve(__dirname, "public", "altload.html");
+    if (!fs.existsSync(helperPath)) {
+      res.status(404).type("text/plain; charset=utf-8").send("altload.html saknas");
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.type("text/html; charset=utf-8").sendFile(helperPath);
+  });
+
+  app.get("/api/ios/apps.json", async (_req, res) => {
+    const fallbackManifest = {
+      name: "Ledsagare Native",
+      identifier: "se.ledsagare.source",
+      subtitle: "Lokal realtidsnavigering för synskadade",
+      description: "Automatiskt uppdaterad källa för Ledsagare Native (iOS).",
+      tintColor: "#22C55E",
+      featuredApps: ["se.ledsagare.app"],
+      apps: [
+        {
+          name: "Ledsagare",
+          bundleIdentifier: "se.ledsagare.app",
+          developerName: "Ledsagare",
+          subtitle: "Navigationsassistent med 30 FPS kamera, lokal säkerhet och full-duplex ljud.",
+          localizedDescription:
+            "Inbyggd iOS-version av Ledsagare med hårdvaru-ekosläckning, 30 FPS kamera, lokala varningar och automatisk molntelemetri.",
+          tintColor: "#22C55E",
+          versions: [
+            {
+              version: "0.1.2",
+              buildVersion: "3",
+              date: new Date().toISOString(),
+              localizedDescription: "Senaste bygget av Ledsagare Native.",
+              downloadURL:
+                "https://github.com/terraminingmc/Ellen-systems/releases/download/latest/Ledsagare-unsigned.ipa",
+              size: 125242,
+              minOSVersion: "16.0",
+            },
+          ],
+          permissions: [],
+          userPermissions: {},
+        },
+      ],
+      news: [],
+    };
+
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="apps.json"');
+    res.setHeader("Cache-Control", "no-store");
+
+    try {
+      const upstream = await fetch(
+        "https://github.com/terraminingmc/Ellen-systems/releases/download/latest/apps.json",
+        { signal: AbortSignal.timeout(4000) }
+      );
+      if (upstream.ok) {
+        const text = await upstream.text();
+        JSON.parse(text);
+        res.send(text);
+        return;
+      }
+    } catch {
+      // Fallback to bundled manifest
+    }
+    res.send(JSON.stringify(fallbackManifest, null, 2));
+  });
+
   // Kept ready for Step 2: version-matched ONNX Runtime Web WASM/MJS binaries
   const ortDistDir = path.resolve(__dirname, "node_modules", "onnxruntime-web", "dist");
   app.get("/api/ort/:filename", (req, res) => {

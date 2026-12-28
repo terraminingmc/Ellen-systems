@@ -62,13 +62,17 @@ jobs:
           IPA_SIZE=$(stat -f%z Ledsagare-unsigned.ipa)
           RELEASE_DATE=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
           REPO="${GITHUB_REPOSITORY}"
-          IPA_URL="https://github.com/${REPO}/releases/download/latest/Ledsagare-unsigned.ipa"
+          VERSIONED_IPA="Ledsagare-${VERSION}.ipa"
+          cp Ledsagare-unsigned.ipa "${VERSIONED_IPA}"
+          IPA_URL="https://raw.githubusercontent.com/${REPO}/builds/${VERSIONED_IPA}"
+          ICON_URL="https://raw.githubusercontent.com/${REPO}/main/public/pwa-512x512.png"
           cat > apps.json <<EOF
           {
             "name": "Ledsagare Native",
             "identifier": "se.ledsagare.source",
             "subtitle": "Lokal realtidsnavigering för synskadade",
             "description": "Automatiskt uppdaterad källa för Ledsagare Native (iOS).",
+            "iconURL": "${ICON_URL}",
             "tintColor": "#22C55E",
             "featuredApps": [
               "se.ledsagare.app"
@@ -80,13 +84,14 @@ jobs:
                 "developerName": "Ledsagare",
                 "subtitle": "Navigationsassistent med 30 FPS kamera, lokal säkerhet och full-duplex ljud.",
                 "localizedDescription": "Inbyggd iOS-version av Ledsagare med hårdvaru-ekosläckning, 30 FPS kamera, lokala varningar och automatisk molntelemetri.",
+                "iconURL": "${ICON_URL}",
                 "tintColor": "#22C55E",
                 "versions": [
                   {
                     "version": "${VERSION}",
                     "buildVersion": "${BUILD_VER}",
                     "date": "${RELEASE_DATE}",
-                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — hörbart start-/stopp-pip, VoiceOver-säkert ljud och automatisk telemetri.",
+                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — hörbart start-/stopp-pip, VoiceOver-säkert ljud och automatiska loggar till servern.",
                     "downloadURL": "${IPA_URL}",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"
@@ -100,6 +105,23 @@ jobs:
           }
           EOF
           cat apps.json
+
+      - name: Publish zero-redirect IPA and apps.json to builds branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" ios/build/Ledsagare.app/Info.plist)
+          TMP_DIR=$(mktemp -d)
+          cp "ios/Ledsagare-${VERSION}.ipa" "$TMP_DIR/"
+          cp ios/apps.json "$TMP_DIR/"
+          cd "$TMP_DIR"
+          git init -b builds
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -m "build: Ledsagare ${VERSION}"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force origin builds
 
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
