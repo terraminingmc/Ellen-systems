@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import QuartzCore
 import UIKit
 
 /// Native iOS full-duplex audio engine using Apple's hardware VoiceProcessingIO (AEC) on BOTH input and output nodes,
@@ -28,6 +29,7 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     private var areNodesAttached = false
     private var observersInstalled = false
     private var speechGeneration: UInt64 = 0
+    private var lastUrgentSpeechTime: Double = 0
     private var directDidStartCurrent = false
     private(set) var voiceProcessingEnabled = false
 
@@ -185,6 +187,7 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     func stop() {
         speechQueue.sync {
             speechGeneration &+= 1
+            lastUrgentSpeechTime = 0
         }
         bufferSynthesizer.stopSpeaking(at: .immediate)
         directSynthesizer.stopSpeaking(at: .immediate)
@@ -222,7 +225,17 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             guard let self else { return }
 
             var gen: UInt64 = 0
+            var blockedByRecentUrgent = false
             self.speechQueue.sync {
+                let now = CACurrentMediaTime()
+                // Strict safety invariant: non-urgent speech may NEVER cut off a recent urgent "Stanna!" alert
+                if !urgent && (now - self.lastUrgentSpeechTime) < 1.5 {
+                    blockedByRecentUrgent = true
+                    return
+                }
+                if urgent {
+                    self.lastUrgentSpeechTime = now
+                }
                 self.speechGeneration &+= 1
                 gen = self.speechGeneration
                 if self.isRunning && (urgent || self.speechPlayerNode.isPlaying) {
@@ -232,6 +245,7 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                     }
                 }
             }
+            if blockedByRecentUrgent { return }
 
             if self.isRunning && !self.audioEngine.isRunning {
                 self.recoverEngineIfNeeded(reason: "speakLocal_stopped")

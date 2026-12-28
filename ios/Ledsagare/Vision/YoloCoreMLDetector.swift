@@ -8,6 +8,7 @@ import Vision
 struct YoloObstacle: Sendable {
     let className: String
     let labelSv: String
+    let isMovingClass: Bool
     let confidence: Float
     /// Normalized portrait bounding box in Vision coordinates (origin bottom-left, 0...1).
     let boundingBox: CGRect
@@ -53,36 +54,37 @@ final class YoloCoreMLDetector {
         let nominalHeightM: Double
         let minConfidence: Float
         let isVehicleOrMoving: Bool
+        let isWideFurniture: Bool
     }
 
-    /// Navigation-relevant COCO classes (Phase 2A). Doors, stairs, curbs & walls follow in Phase 2B.
+    /// Navigation-relevant COCO classes (Phase 2A, calibrated after first real iPhone 13 mini walk).
     private static let obstacleCatalog: [String: ClassProfile] = [
-        "person": ClassProfile(labelSv: "Person", nominalHeightM: 1.70, minConfidence: 0.36, isVehicleOrMoving: true),
-        "bicycle": ClassProfile(labelSv: "Cykel", nominalHeightM: 1.15, minConfidence: 0.34, isVehicleOrMoving: true),
-        "car": ClassProfile(labelSv: "Bil", nominalHeightM: 1.50, minConfidence: 0.35, isVehicleOrMoving: true),
-        "motorcycle": ClassProfile(labelSv: "Motorcykel", nominalHeightM: 1.20, minConfidence: 0.35, isVehicleOrMoving: true),
-        "bus": ClassProfile(labelSv: "Buss", nominalHeightM: 3.00, minConfidence: 0.35, isVehicleOrMoving: true),
-        "truck": ClassProfile(labelSv: "Lastbil", nominalHeightM: 2.80, minConfidence: 0.35, isVehicleOrMoving: true),
-        "dog": ClassProfile(labelSv: "Hund", nominalHeightM: 0.55, minConfidence: 0.36, isVehicleOrMoving: true),
-        "cat": ClassProfile(labelSv: "Katt", nominalHeightM: 0.30, minConfidence: 0.38, isVehicleOrMoving: true),
-        "chair": ClassProfile(labelSv: "Stol", nominalHeightM: 0.85, minConfidence: 0.38, isVehicleOrMoving: false),
-        "couch": ClassProfile(labelSv: "Soffa", nominalHeightM: 0.85, minConfidence: 0.38, isVehicleOrMoving: false),
-        "dining table": ClassProfile(labelSv: "Bord", nominalHeightM: 0.78, minConfidence: 0.38, isVehicleOrMoving: false),
-        "bed": ClassProfile(labelSv: "Säng", nominalHeightM: 0.70, minConfidence: 0.40, isVehicleOrMoving: false),
-        "bench": ClassProfile(labelSv: "Bänk", nominalHeightM: 0.80, minConfidence: 0.38, isVehicleOrMoving: false),
-        "potted plant": ClassProfile(labelSv: "Kruka", nominalHeightM: 0.70, minConfidence: 0.40, isVehicleOrMoving: false),
-        "suitcase": ClassProfile(labelSv: "Väska", nominalHeightM: 0.65, minConfidence: 0.40, isVehicleOrMoving: false),
-        "backpack": ClassProfile(labelSv: "Ryggsäck", nominalHeightM: 0.50, minConfidence: 0.42, isVehicleOrMoving: false),
-        "fire hydrant": ClassProfile(labelSv: "Stolpe", nominalHeightM: 0.85, minConfidence: 0.36, isVehicleOrMoving: false),
-        "stop sign": ClassProfile(labelSv: "Skylt", nominalHeightM: 1.80, minConfidence: 0.38, isVehicleOrMoving: false),
-        "parking meter": ClassProfile(labelSv: "Stolpe", nominalHeightM: 1.30, minConfidence: 0.38, isVehicleOrMoving: false),
-        "traffic light": ClassProfile(labelSv: "Trafikljus", nominalHeightM: 2.50, minConfidence: 0.40, isVehicleOrMoving: false),
-        "tv": ClassProfile(labelSv: "Skärm", nominalHeightM: 0.70, minConfidence: 0.42, isVehicleOrMoving: false),
-        "refrigerator": ClassProfile(labelSv: "Skåp", nominalHeightM: 1.80, minConfidence: 0.40, isVehicleOrMoving: false)
+        "person": ClassProfile(labelSv: "Person", nominalHeightM: 1.70, minConfidence: 0.40, isVehicleOrMoving: true, isWideFurniture: false),
+        "bicycle": ClassProfile(labelSv: "Cykel", nominalHeightM: 1.15, minConfidence: 0.36, isVehicleOrMoving: true, isWideFurniture: false),
+        "car": ClassProfile(labelSv: "Bil", nominalHeightM: 1.50, minConfidence: 0.38, isVehicleOrMoving: true, isWideFurniture: false),
+        "motorcycle": ClassProfile(labelSv: "Motorcykel", nominalHeightM: 1.20, minConfidence: 0.38, isVehicleOrMoving: true, isWideFurniture: false),
+        "bus": ClassProfile(labelSv: "Buss", nominalHeightM: 3.00, minConfidence: 0.38, isVehicleOrMoving: true, isWideFurniture: false),
+        "truck": ClassProfile(labelSv: "Lastbil", nominalHeightM: 2.80, minConfidence: 0.38, isVehicleOrMoving: true, isWideFurniture: false),
+        "dog": ClassProfile(labelSv: "Hund", nominalHeightM: 0.55, minConfidence: 0.40, isVehicleOrMoving: true, isWideFurniture: false),
+        "cat": ClassProfile(labelSv: "Katt", nominalHeightM: 0.30, minConfidence: 0.44, isVehicleOrMoving: true, isWideFurniture: false),
+        "chair": ClassProfile(labelSv: "Stol", nominalHeightM: 0.85, minConfidence: 0.48, isVehicleOrMoving: false, isWideFurniture: false),
+        "couch": ClassProfile(labelSv: "Soffa", nominalHeightM: 0.85, minConfidence: 0.50, isVehicleOrMoving: false, isWideFurniture: true),
+        "dining table": ClassProfile(labelSv: "Bord", nominalHeightM: 0.78, minConfidence: 0.48, isVehicleOrMoving: false, isWideFurniture: true),
+        "bed": ClassProfile(labelSv: "Säng", nominalHeightM: 0.75, minConfidence: 0.52, isVehicleOrMoving: false, isWideFurniture: true),
+        "bench": ClassProfile(labelSv: "Bänk", nominalHeightM: 0.80, minConfidence: 0.46, isVehicleOrMoving: false, isWideFurniture: true),
+        "potted plant": ClassProfile(labelSv: "Kruka", nominalHeightM: 0.70, minConfidence: 0.48, isVehicleOrMoving: false, isWideFurniture: false),
+        "suitcase": ClassProfile(labelSv: "Väska", nominalHeightM: 0.65, minConfidence: 0.48, isVehicleOrMoving: false, isWideFurniture: false),
+        "backpack": ClassProfile(labelSv: "Ryggsäck", nominalHeightM: 0.50, minConfidence: 0.50, isVehicleOrMoving: false, isWideFurniture: false),
+        "fire hydrant": ClassProfile(labelSv: "Stolpe", nominalHeightM: 0.85, minConfidence: 0.40, isVehicleOrMoving: false, isWideFurniture: false),
+        "stop sign": ClassProfile(labelSv: "Skylt", nominalHeightM: 1.80, minConfidence: 0.42, isVehicleOrMoving: false, isWideFurniture: false),
+        "parking meter": ClassProfile(labelSv: "Stolpe", nominalHeightM: 1.30, minConfidence: 0.42, isVehicleOrMoving: false, isWideFurniture: false),
+        "traffic light": ClassProfile(labelSv: "Trafikljus", nominalHeightM: 2.50, minConfidence: 0.45, isVehicleOrMoving: false, isWideFurniture: false),
+        "tv": ClassProfile(labelSv: "Skärm", nominalHeightM: 0.70, minConfidence: 0.55, isVehicleOrMoving: false, isWideFurniture: true),
+        "refrigerator": ClassProfile(labelSv: "Skåp", nominalHeightM: 1.80, minConfidence: 0.48, isVehicleOrMoving: false, isWideFurniture: true)
     ]
 
     /// Approximate normalized vertical focal factor for iPhone 13 mini main wide camera (portrait ~67° vertical FOV).
-    private static let normalizedVerticalFocal: Double = 0.76
+    private static let normalizedVerticalFocal: Double = 0.78
 
     private let inferenceQueue = DispatchQueue(label: "se.ledsagare.yolo.coreml", qos: .userInteractive)
     private let busyLock = NSLock()
@@ -168,6 +170,10 @@ final class YoloCoreMLDetector {
     }
 
     func resetTracking() {
+        busyLock.lock()
+        droppedFramesCount = 0
+        busyLock.unlock()
+
         inferenceQueue.async { [weak self] in
             self?.tracks.removeAll(keepingCapacity: true)
             self?.inferCountWindow = 0
@@ -239,11 +245,16 @@ final class YoloCoreMLDetector {
             guard topLabel.confidence >= profile.minConfidence else { continue }
 
             let box = obs.boundingBox
-            guard box.width >= 0.04, box.height >= 0.05 else { continue }
+            guard box.width >= 0.05, box.height >= 0.06 else { continue }
+
+            // Ignore static indoor items mounted high up out of walking path (e.g. wall TV or high shelf)
+            if !profile.isVehicleOrMoving && box.minY > 0.38 {
+                continue
+            }
 
             let rawDist = Self.estimateDistanceMeters(box: box, profile: profile)
 
-            // Match existing track by class + IoU / proximity
+            // Match existing track by class + IoU
             var bestTrackIdx: Int?
             var bestScore: CGFloat = 0.22
             for (idx, tr) in tracks.enumerated() where tr.className == rawName && !matchedTrackIndices.contains(idx) {
@@ -261,24 +272,28 @@ final class YoloCoreMLDetector {
             if let idx = bestTrackIdx {
                 matchedTrackIndices.insert(idx)
                 var tr = tracks[idx]
-                let dt = max(0.02, timestamp - tr.lastSeenTime)
-                // Exponential smoothing on distance to reduce single-frame jitter
-                let newSmooth = 0.55 * rawDist + 0.45 * tr.smoothedDistanceM
+                let dt = max(0.025, timestamp - tr.lastSeenTime)
+                let newSmooth = 0.30 * rawDist + 0.70 * tr.smoothedDistanceM
                 let rawClosing = (tr.smoothedDistanceM - newSmooth) / dt
                 let clampedClosing = max(-2.5, min(6.0, rawClosing))
-                let smoothClosing = 0.45 * clampedClosing + 0.55 * tr.closingSpeedMps
+                let nextFrames = tr.consecutiveFrames + 1
+                // Require 4 settled frames before trusting box-growth velocity; deadzone tiny jitter (<0.15 m/s)
+                let rawSmoothClosing = nextFrames >= 4
+                    ? (0.20 * clampedClosing + 0.80 * tr.closingSpeedMps)
+                    : 0.0
+                let deadzonedClosing = abs(rawSmoothClosing) < 0.15 ? 0.0 : rawSmoothClosing
 
                 tr.lastBox = box
                 tr.lastDistanceM = rawDist
                 tr.smoothedDistanceM = newSmooth
-                tr.closingSpeedMps = smoothClosing
-                tr.consecutiveFrames += 1
+                tr.closingSpeedMps = deadzonedClosing
+                tr.consecutiveFrames = nextFrames
                 tr.lastSeenTime = timestamp
                 tracks[idx] = tr
 
                 frames = tr.consecutiveFrames
                 smoothedDist = newSmooth
-                closingSpeed = smoothClosing
+                closingSpeed = deadzonedClosing
             } else {
                 let newTrack = TrackState(
                     className: rawName,
@@ -300,6 +315,7 @@ final class YoloCoreMLDetector {
                 YoloObstacle(
                     className: rawName,
                     labelSv: profile.labelSv,
+                    isMovingClass: profile.isVehicleOrMoving,
                     confidence: topLabel.confidence,
                     boundingBox: box,
                     consecutiveFrames: frames,
@@ -310,22 +326,25 @@ final class YoloCoreMLDetector {
             )
         }
 
-        // Keep only multi-frame confirmed obstacles (or very high confidence close obstacles >= 0.72)
+        // Require at least 2 consecutive frames for moving hazards, 3 for static indoor furniture
         return output
-            .filter { $0.consecutiveFrames >= 2 || ($0.confidence >= 0.72 && $0.estimatedDistanceM <= 1.2) }
+            .filter { obs in
+                let minFrames = obs.isMovingClass ? 2 : 3
+                return obs.consecutiveFrames >= minFrames
+            }
             .sorted { $0.estimatedDistanceM < $1.estimatedDistanceM }
     }
 
     private static func estimateDistanceMeters(box: CGRect, profile: ClassProfile) -> Double {
-        let h = max(0.05, Double(box.height))
-        let w = max(0.04, Double(box.width))
+        let h = max(0.06, Double(box.height))
         var dist = (profile.nominalHeightM * normalizedVerticalFocal) / h
 
-        // Guard when object fills most of the frame (user is right up against it)
-        if h >= 0.72 || w >= 0.78 {
-            dist = min(dist, 0.85)
-        } else if h >= 0.58 || w >= 0.65 {
-            dist = min(dist, 1.25)
+        // Only clamp very close when object fills vertical height AND reaches down near ground/bottom edge
+        // (avoids wide sofas/tables at 1.6-2.0m falsely clamping to 0.85m just because they span screen width).
+        if h >= 0.78 && box.minY <= 0.08 {
+            dist = min(dist, 0.70)
+        } else if !profile.isWideFurniture && h >= 0.68 && box.minY <= 0.12 {
+            dist = min(dist, 0.90)
         }
         return max(0.35, min(15.0, dist))
     }

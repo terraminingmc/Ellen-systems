@@ -109,6 +109,7 @@ final class GuideCoordinator: ObservableObject {
             }
 
             if decision.shouldSpeakNow, let msg = decision.spokenMessage {
+                let currentWalkSpeed = self.controlLayer.currentMotionEstimate().walkingSpeedMps
                 if decision.level == .acuteStop {
                     DispatchQueue.main.async {
                         guard self.isActive else { return }
@@ -118,10 +119,11 @@ final class GuideCoordinator: ObservableObject {
                         self.audioEngine.speakLocal(msg, urgent: true)
                         let preemptMs = (CACurrentMediaTime() - tDecisionStart) * 1000.0
                         let detail = String(
-                            format: "%@ d=%.1fm ttc=%.1fs pre=%.2fms",
+                            format: "%@ d=%.1fm ttc=%.1fs v=%.2f pre=%.2fms",
                             decision.obstacleLabelSv ?? "Hinder",
                             decision.distanceM ?? 0,
                             decision.timeToCollisionSec ?? 0,
+                            currentWalkSpeed,
                             preemptMs
                         )
                         self.metrics.updateYoloStats(stats, topObstacle: topSummary)
@@ -135,11 +137,12 @@ final class GuideCoordinator: ObservableObject {
                             self.audioEngine.triggerCautionHaptic()
                             self.audioEngine.speakLocal(msg, urgent: false)
                             let detail = String(
-                                format: "%@ %@ d=%.1fm ttc=%.1fs",
+                                format: "%@ %@ d=%.1fm ttc=%.1fs v=%.2f",
                                 decision.obstacleLabelSv ?? "Hinder",
                                 decision.directionSv ?? "framför",
                                 decision.distanceM ?? 0,
-                                decision.timeToCollisionSec ?? 0
+                                decision.timeToCollisionSec ?? 0,
+                                currentWalkSpeed
                             )
                             self.metrics.updateYoloStats(stats, topObstacle: topSummary)
                             self.metrics.recordAutoAlert(level: .caution, detail: detail)
@@ -254,6 +257,7 @@ final class GuideCoordinator: ObservableObject {
                     guard let self else { return }
                     switch result {
                     case .success:
+                        self.controlLayer.reset()
                         UIApplication.shared.isIdleTimerDisabled = true
                         self.startLockTimer()
                         self.startMetricsTimer()
@@ -268,7 +272,10 @@ final class GuideCoordinator: ObservableObject {
                         let startVoice = yoloStats != nil
                             ? "Ledsagare aktiv. Lokal hindervarning redo."
                             : "Ledsagare aktiv. Varning: YOLO-modellen saknas."
-                        self.audioEngine.speakLocal(startVoice, urgent: false, delaySeconds: 0.5)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                            guard let self, self.stateMachine.state == .listening else { return }
+                            self.audioEngine.speakLocal(startVoice, urgent: false)
+                        }
 
                         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
                             guard let self, self.isActive else { return }

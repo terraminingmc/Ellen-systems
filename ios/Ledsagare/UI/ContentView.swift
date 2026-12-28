@@ -28,7 +28,7 @@ struct ContentView: View {
 
                 // Phase 2A live benchmark & obstacle readout (VoiceOver-combined)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Hårdvarukontroll (v0.2.0)")
+                    Text("Hårdvarukontroll (v0.2.1)")
                         .font(.subheadline.bold())
                         .foregroundColor(.yellow)
 
