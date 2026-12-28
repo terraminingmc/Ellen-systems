@@ -11,13 +11,74 @@ permissions:
   contents: write
 
 jobs:
+  export-coreml:
+    name: Export YOLO11s CoreML Package (Linux)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Restore YOLO11s mlpackage cache
+        id: cache-pkg
+        uses: actions/cache@v4
+        with:
+          path: coreml_out/yolo11s.mlpackage
+          key: coreml-pkg-yolo11s-384-fp16-nms-v1
+
+      - name: Set up Python 3.11
+        if: steps.cache-pkg.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Export YOLO11 small CoreML package (384px, FP16, NMS)
+        if: steps.cache-pkg.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch" "torchvision" "coremltools>=9.0" "ultralytics>=8.3.0"
+          mkdir -p coreml_work coreml_out
+          cd coreml_work
+          python - <<'PY'
+          import os
+          import shutil
+          import coremltools as ct
+          from ultralytics import YOLO
+
+          model = YOLO("yolo11s.pt")
+          exported = str(model.export(format="coreml", nms=True, imgsz=384))
+          print("Exported CoreML package:", exported)
+          assert os.path.exists(exported), f"Missing exported model at {exported}"
+          ml = ct.models.MLModel(exported)
+          spec = ml.get_spec()
+          print("CoreML spec type:", spec.WhichOneof("Type"))
+          print("CoreML outputs:", [o.name for o in spec.description.output])
+          dst = os.path.abspath("../coreml_out/yolo11s.mlpackage")
+          if os.path.exists(dst):
+              shutil.rmtree(dst)
+          shutil.copytree(exported, dst)
+          PY
+          ls -lh ../coreml_out/yolo11s.mlpackage
+
+      - name: Upload YOLO11s mlpackage for macOS build
+        uses: actions/upload-artifact@v4
+        with:
+          name: yolo11s-mlpackage
+          path: coreml_out/yolo11s.mlpackage
+          retention-days: 1
+
   build-ipa:
     name: Build Unsigned Ledsagare IPA
-    runs-on: macos-15
+    needs: export-coreml
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download YOLO11s mlpackage
+        uses: actions/download-artifact@v4
+        with:
+          name: yolo11s-mlpackage
+          path: ios/coreml_pkg/yolo11s.mlpackage
 
       - name: Show Xcode version
         run: xcodebuild -version
@@ -45,53 +106,14 @@ jobs:
             CONFIGURATION_BUILD_DIR="$PWD/build" \
             build
 
-      - name: Restore compiled CoreML YOLO11s model cache
-        id: cache-coreml
-        uses: actions/cache@v4
-        with:
-          path: ios/coreml_cache/yolo11s.mlmodelc
-          key: coreml-yolo11s-384-fp16-nms-v1
-
-      - name: Set up Python 3.11 for CoreML YOLO export
-        if: steps.cache-coreml.outputs.cache-hit != 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Export and compile YOLO11 small CoreML (384px, FP16, NMS)
-        if: steps.cache-coreml.outputs.cache-hit != 'true'
+      - name: Compile CoreML model and package unsigned IPA
         working-directory: ios
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
-          pip install "coremltools>=9.0" "ultralytics>=8.3.0"
-          mkdir -p coreml_build coreml_cache
-          cd coreml_build
-          python - <<'PY'
-          import os
-          import coremltools as ct
-          from ultralytics import YOLO
-
-          model = YOLO("yolo11s.pt")
-          exported = model.export(format="coreml", nms=True, imgsz=384)
-          print("Exported CoreML package:", exported)
-          assert os.path.exists(exported), f"Missing exported model at {exported}"
-          ml = ct.models.MLModel(str(exported))
-          spec = ml.get_spec()
-          print("CoreML spec type:", spec.WhichOneof("Type"))
-          print("CoreML outputs:", [o.name for o in spec.description.output])
-          PY
-          cd ..
-          xcrun coremlcompiler compile coreml_build/yolo11s.mlpackage coreml_cache/
-          ls -lh coreml_cache/yolo11s.mlmodelc
-
-      - name: Package unsigned IPA (with CoreML YOLO11s)
-        working-directory: ios
-        run: |
           rm -rf Payload Ledsagare-unsigned.ipa
           mkdir -p Payload
           cp -R build/Ledsagare.app Payload/
-          cp -R coreml_cache/yolo11s.mlmodelc Payload/Ledsagare.app/
+          xcrun coremlcompiler compile coreml_pkg/yolo11s.mlpackage Payload/Ledsagare.app/
           ls -lh Payload/Ledsagare.app/yolo11s.mlmodelc
           zip -r -y Ledsagare-unsigned.ipa Payload
           ls -lh Ledsagare-unsigned.ipa
@@ -124,8 +146,8 @@ jobs:
                 "name": "Ledsagare",
                 "bundleIdentifier": "se.ledsagare.app",
                 "developerName": "Ledsagare",
-                "subtitle": "Navigationsassistent med 30 FPS kamera, lokal säkerhet och full-duplex ljud.",
-                "localizedDescription": "Inbyggd iOS-version av Ledsagare med hårdvaru-ekosläckning, 30 FPS kamera, lokala varningar och automatisk molntelemetri.",
+                "subtitle": "Navigationsassistent med 30 FPS kamera, lokal YOLO11 och kontrolllager.",
+                "localizedDescription": "Inbyggd iOS-version av Ledsagare med CoreML YOLO11 small, stegdetektering, lokal hindervarning, hårdvaru-ekosläckning och automatisk molntelemetri.",
                 "iconURL": "${ICON_URL}",
                 "tintColor": "#22C55E",
                 "versions": [
@@ -133,7 +155,7 @@ jobs:
                     "version": "${VERSION}",
                     "buildVersion": "${BUILD_VER}",
                     "date": "${RELEASE_DATE}",
-                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — hörbart start-/stopp-pip, VoiceOver-säkert ljud och automatiska loggar till servern.",
+                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — lokal CoreML YOLO11 small + kontrolllager med stegdetektering och tid till kollision.",
                     "downloadURL": "${IPA_URL}",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"
