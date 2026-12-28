@@ -6,8 +6,9 @@ import Foundation
 import QuartzCore
 import UIKit
 
-/// Native 30-60 FPS camera + CoreMotion sensor pipeline.
-/// Drops late video frames immediately instead of building a queue (safety-critical low latency).
+/// Native 30 FPS 4:3 wide-angle camera + 50 Hz CoreMotion sensor pipeline.
+/// Uses native 4:3 sensor preset (.vga640x480) for maximum vertical FOV (floor to ceiling)
+/// and drops late video frames immediately instead of building a queue.
 final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let captureSession = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "se.ledsagare.video", qos: .userInteractive)
@@ -93,7 +94,13 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
         captureSession.beginConfiguration()
         defer { captureSession.commitConfiguration() }
 
-        captureSession.sessionPreset = .hd1280x720
+        // Native 4:3 preset uses the FULL vertical sensor FOV (floor to ceiling, +25% wider than 16:9 crop),
+        // gives 33% more useful pixels inside 384x384 letterbox (288x384 vs 216x384), and cuts thermal load.
+        if captureSession.canSetSessionPreset(.vga640x480) {
+            captureSession.sessionPreset = .vga640x480
+        } else {
+            captureSession.sessionPreset = .hd1280x720
+        }
 
         guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
             throw NSError(
@@ -103,7 +110,6 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
             )
         }
 
-        // Request smooth 30 FPS (upgradable to 60 FPS once CoreML thermal headroom is benchmarked)
         do {
             try camera.lockForConfiguration()
             camera.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
@@ -143,16 +149,21 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
         motionManager.startDeviceMotionUpdates(using: frame, to: motionQueue) { [weak self] motion, _ in
             guard let self, let motion else { return }
             let now = CACurrentMediaTime()
-            // Pitch in degrees relative to vertical chest-held orientation
+            // Pitch in degrees relative to vertical chest-held orientation (0 = horizon, negative = tilted down)
             let pitchDeg = (motion.attitude.pitch * 180.0 / .pi) - 90.0
 
-            // Project userAcceleration along gravity vector to isolate vertical footstep impact (in g)
+            // Signed gravity-projected vertical linear acceleration in m/s² (exact physics from Safari WalkingGaitDetector).
+            // Produces a clean positive/negative sinusoidal wave for EVERY footstep regardless of phone tilt.
             let ua = motion.userAcceleration
             let g = motion.gravity
-            let verticalAccelG = abs(ua.x * g.x + ua.y * g.y + ua.z * g.z)
+            let gNorm = max(0.5, sqrt(g.x * g.x + g.y * g.y + g.z * g.z))
+            let signedVerticalAccelMps2 = ((ua.x * g.x + ua.y * g.y + ua.z * g.z) / gNorm) * 9.81
+            let gravityZRatio = abs(g.z) / gNorm
 
-            // Yaw rate in deg/s around vertical world axis (approximation using device rotationRate.y in portrait)
-            let yawRateDeg = motion.rotationRate.y * 180.0 / .pi
+            // World-vertical yaw rotation rate in deg/s (positive = turning left, negative = turning right).
+            // Gravity points down (-Y when portrait upright), so -(rot · g) gives true left/right turn rate at any tilt.
+            let rot = motion.rotationRate
+            let worldYawRateDeg = -((rot.x * g.x + rot.y * g.y + rot.z * g.z) / gNorm) * 180.0 / .pi
 
             let headingDeg: Double
             if motion.heading >= 0 {
@@ -164,8 +175,9 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
             let reading = MotionReading(
                 pitchDeg: pitchDeg,
-                verticalAccelG: verticalAccelG,
-                yawRateDegPerSec: yawRateDeg,
+                signedVerticalAccelMps2: signedVerticalAccelMps2,
+                gravityZRatio: gravityZRatio,
+                yawRateDegPerSec: worldYawRateDeg,
                 headingDeg: headingDeg,
                 timestamp: now
             )

@@ -95,10 +95,14 @@ final class GuideCoordinator: ObservableObject {
         }
 
         // Layer 2 -> Layer 3 decision -> Layer 3 priority-enforced local voice/haptic
-        yoloDetector.onDetections = { [weak self] obstacles, stats in
+        yoloDetector.onDetections = { [weak self] obstacles, visualMetrics, stats in
             guard let self else { return }
             let tDecisionStart = CACurrentMediaTime()
-            let decision = self.controlLayer.evaluate(obstacles: obstacles, now: tDecisionStart)
+            let decision = self.controlLayer.evaluate(
+                obstacles: obstacles,
+                visualMetrics: visualMetrics,
+                now: tDecisionStart
+            )
 
             let topSummary: String
             if let label = decision.obstacleLabelSv, let dist = decision.distanceM {
@@ -119,11 +123,12 @@ final class GuideCoordinator: ObservableObject {
                         self.audioEngine.speakLocal(msg, urgent: true)
                         let preemptMs = (CACurrentMediaTime() - tDecisionStart) * 1000.0
                         let detail = String(
-                            format: "%@ d=%.1fm ttc=%.1fs v=%.2f pre=%.2fms",
+                            format: "%@ d=%.1fm ttc=%.1fs v=%.2f conf=%.2f pre=%.2fms",
                             decision.obstacleLabelSv ?? "Hinder",
                             decision.distanceM ?? 0,
                             decision.timeToCollisionSec ?? 0,
                             currentWalkSpeed,
+                            decision.confidence ?? 0,
                             preemptMs
                         )
                         self.metrics.updateYoloStats(stats, topObstacle: topSummary)
@@ -137,12 +142,13 @@ final class GuideCoordinator: ObservableObject {
                             self.audioEngine.triggerCautionHaptic()
                             self.audioEngine.speakLocal(msg, urgent: false)
                             let detail = String(
-                                format: "%@ %@ d=%.1fm ttc=%.1fs v=%.2f",
+                                format: "%@ %@ d=%.1fm ttc=%.1fs v=%.2f conf=%.2f",
                                 decision.obstacleLabelSv ?? "Hinder",
                                 decision.directionSv ?? "framför",
                                 decision.distanceM ?? 0,
                                 decision.timeToCollisionSec ?? 0,
-                                currentWalkSpeed
+                                currentWalkSpeed,
+                                decision.confidence ?? 0
                             )
                             self.metrics.updateYoloStats(stats, topObstacle: topSummary)
                             self.metrics.recordAutoAlert(level: .caution, detail: detail)
@@ -262,7 +268,7 @@ final class GuideCoordinator: ObservableObject {
                         self.startLockTimer()
                         self.startMetricsTimer()
                         self.startUploadTimer()
-                        self.metrics.recordEvent("camera_started", detail: "preset=1280x720_30fps yolo=\(self.stateMachine.yoloModelName)")
+                        self.metrics.recordEvent("camera_started", detail: "preset=640x480_4x3_30fps yolo=\(self.stateMachine.yoloModelName)")
                         self.stateMachine.transition(
                             to: .listening,
                             message: "Aktiv. Lokal hinderdetektering och kontrolllager är igång."

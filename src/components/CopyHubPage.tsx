@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 const LATEST_IPA_URL =
-  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.2.1.ipa";
+  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.2.2.ipa";
 
 function fallbackCopy(text: string): boolean {
   const textarea = document.createElement("textarea");
@@ -54,7 +54,7 @@ export function CopyHubPage() {
     const ok = await copyTextReliably(LATEST_IPA_URL);
     if (ok) {
       setCopied(true);
-      speakStatus("Klart! Länken till Ledsagare version 0.2.1 är kopierad till urklipp.");
+      speakStatus("Klart! Länken till Ledsagare version 0.2.2 är kopierad till urklipp.");
     }
   };
 
@@ -64,7 +64,7 @@ export function CopyHubPage() {
 
       <p role="status" aria-live="assertive" className="text-lg font-semibold text-amber-300">
         {copied
-          ? "Länken till Ledsagare 0.2.1 ligger nu i ditt urklipp. Klistra in den manuellt i AltLoad när du själv vill."
+          ? "Länken till Ledsagare 0.2.2 ligger nu i ditt urklipp. Klistra in den manuellt i AltLoad när du själv vill."
           : "Den här knappen kopierar bara textlänken till urklipp. Den öppnar inga appar och startar inga genvägar."}
       </p>
 
@@ -74,8 +74,8 @@ export function CopyHubPage() {
         className="w-full min-h-32 px-6 py-5 rounded-2xl bg-amber-300 text-black text-2xl font-extrabold text-left active:scale-[0.98]"
       >
         {copied
-          ? "Kopierad! (Ledsagare 0.2.1)"
-          : "Kopiera länk till Ledsagare 0.2.1"}
+          ? "Kopierad! (Ledsagare 0.2.2)"
+          : "Kopiera länk till Ledsagare 0.2.2"}
       </button>
     </main>
   );
