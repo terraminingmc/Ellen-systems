@@ -12,16 +12,16 @@ permissions:
 
 jobs:
   export-coreml:
-    name: Export YOLO11s CoreML Package (Linux)
+    name: Export Dual CoreML Models (YOLO11s + YOLOv8s-OIV7, 416px, Raw)
     runs-on: ubuntu-latest
 
     steps:
-      - name: Restore YOLO11s mlpackage cache
+      - name: Restore Dual CoreML mlpackages cache
         id: cache-pkg
         uses: actions/cache@v4
         with:
-          path: coreml_out/yolo11s.mlpackage
-          key: coreml-pkg-yolo11s-384-fp16-nms-v1
+          path: coreml_out
+          key: coreml-dual-yolo11s-oiv7-416-fp16-raw-v1
 
       - name: Set up Python 3.11
         if: steps.cache-pkg.outputs.cache-hit != 'true'
@@ -29,7 +29,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Export YOLO11 small CoreML package (384px, FP16, NMS)
+      - name: Export YOLO11s (COCO-80) and YOLOv8s-OIV7 (601 classes) CoreML packages (416px, FP16, nms=False)
         if: steps.cache-pkg.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -38,31 +38,51 @@ jobs:
           mkdir -p coreml_work coreml_out
           cd coreml_work
           python - <<'PY'
+          import json
           import os
           import shutil
           import coremltools as ct
           from ultralytics import YOLO
 
-          model = YOLO("yolo11s.pt")
-          exported = str(model.export(format="coreml", nms=True, imgsz=384))
-          print("Exported CoreML package:", exported)
-          assert os.path.exists(exported), f"Missing exported model at {exported}"
-          ml = ct.models.MLModel(exported)
-          spec = ml.get_spec()
-          print("CoreML spec type:", spec.WhichOneof("Type"))
-          print("CoreML outputs:", [o.name for o in spec.description.output])
-          dst = os.path.abspath("../coreml_out/yolo11s.mlpackage")
-          if os.path.exists(dst):
-              shutil.rmtree(dst)
-          shutil.copytree(exported, dst)
-          PY
-          ls -lh ../coreml_out/yolo11s.mlpackage
+          specs = [
+              ("yolo11s.pt", "yolo11s.mlpackage", "yolo11s_classes.json"),
+              ("yolov8s-oiv7.pt", "yolov8s_oiv7.mlpackage", "oiv7_classes.json"),
+          ]
 
-      - name: Upload YOLO11s mlpackage for macOS build
+          for weights, out_pkg, out_json in specs:
+              print(f"\n=== Exporting {weights} -> {out_pkg} (416px, FP16, nms=False) ===")
+              model = YOLO(weights)
+              # Save exact ordered class names list so Swift indices match 100%
+              names_dict = model.names
+              ordered_names = [names_dict[i] for i in range(len(names_dict))]
+              json_path = os.path.abspath(f"../coreml_out/{out_json}")
+              with open(json_path, "w", encoding="utf-8") as f:
+                  json.dump(ordered_names, f, ensure_ascii=False)
+              print(f"Saved {len(ordered_names)} class names to {out_json}")
+
+              exported = str(model.export(format="coreml", nms=False, imgsz=416))
+              assert os.path.exists(exported), f"Missing exported model at {exported}"
+              ml = ct.models.MLModel(exported)
+              spec = ml.get_spec()
+              inputs = [(i.name, i.type.WhichOneof("Type")) for i in spec.description.input]
+              outputs = [(o.name, o.type.WhichOneof("Type"), list(o.type.multiArrayType.shape)) for o in spec.description.output]
+              print("Spec type:", spec.WhichOneof("Type"))
+              print("Inputs:", inputs)
+              print("Outputs:", outputs)
+              assert len(outputs) >= 1, "Expected at least 1 output tensor"
+
+              dst = os.path.abspath(f"../coreml_out/{out_pkg}")
+              if os.path.exists(dst):
+                  shutil.rmtree(dst)
+              shutil.copytree(exported, dst)
+          PY
+          ls -lh ../coreml_out
+
+      - name: Upload Dual CoreML mlpackages for macOS build
         uses: actions/upload-artifact@v4
         with:
-          name: yolo11s-mlpackage
-          path: coreml_out/yolo11s.mlpackage
+          name: coreml-dual-models
+          path: coreml_out
           retention-days: 1
 
   build-ipa:
@@ -74,11 +94,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download YOLO11s mlpackage
+      - name: Download Dual CoreML mlpackages
         uses: actions/download-artifact@v4
         with:
-          name: yolo11s-mlpackage
-          path: ios/coreml_pkg/yolo11s.mlpackage
+          name: coreml-dual-models
+          path: ios/coreml_pkg
 
       - name: Show Xcode version
         run: xcodebuild -version
@@ -106,7 +126,7 @@ jobs:
             CONFIGURATION_BUILD_DIR="$PWD/build" \
             build
 
-      - name: Compile CoreML model and package unsigned IPA
+      - name: Compile Dual CoreML models and package unsigned IPA
         working-directory: ios
         run: |
           set -euo pipefail
@@ -114,7 +134,10 @@ jobs:
           mkdir -p Payload
           cp -R build/Ledsagare.app Payload/
           xcrun coremlcompiler compile coreml_pkg/yolo11s.mlpackage Payload/Ledsagare.app/
-          ls -lh Payload/Ledsagare.app/yolo11s.mlmodelc
+          xcrun coremlcompiler compile coreml_pkg/yolov8s_oiv7.mlpackage Payload/Ledsagare.app/
+          cp coreml_pkg/yolo11s_classes.json Payload/Ledsagare.app/
+          cp coreml_pkg/oiv7_classes.json Payload/Ledsagare.app/
+          ls -lh Payload/Ledsagare.app/yolo11s.mlmodelc Payload/Ledsagare.app/yolov8s_oiv7.mlmodelc Payload/Ledsagare.app/*_classes.json
           zip -r -y Ledsagare-unsigned.ipa Payload
           ls -lh Ledsagare-unsigned.ipa
 

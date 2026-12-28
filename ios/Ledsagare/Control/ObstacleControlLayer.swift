@@ -46,6 +46,7 @@ struct ControlDecision: Sendable {
     let level: Level
     let spokenMessage: String?
     let obstacleLabelSv: String?
+    let sourceTag: String?
     let directionSv: String?
     let distanceM: Double?
     let timeToCollisionSec: Double?
@@ -605,6 +606,7 @@ final class ObstacleControlLayer {
                 level: .acuteStop,
                 spokenMessage: "Stanna! \(obs.labelSv)!",
                 obstacleLabelSv: obs.labelSv,
+                sourceTag: obs.sourceTag,
                 directionSv: stop.directionSv,
                 distanceM: (obs.estimatedDistanceM * 10).rounded() / 10,
                 timeToCollisionSec: (min(9.9, max(0.2, stop.ttcSec)) * 10).rounded() / 10,
@@ -650,6 +652,7 @@ final class ObstacleControlLayer {
                     level: .acuteStop,
                     spokenMessage: "Stanna! Vägg eller dörr!",
                     obstacleLabelSv: "Vägg eller dörr",
+                    sourceTag: "v",
                     directionSv: "framför",
                     distanceM: approxM,
                     timeToCollisionSec: (ttc * 10).rounded() / 10,
@@ -677,6 +680,7 @@ final class ObstacleControlLayer {
                 level: .caution,
                 spokenMessage: msg,
                 obstacleLabelSv: obs.labelSv,
+                sourceTag: obs.sourceTag,
                 directionSv: caution.directionSv,
                 distanceM: (obs.estimatedDistanceM * 10).rounded() / 10,
                 timeToCollisionSec: (min(9.9, max(0.2, caution.ttcSec)) * 10).rounded() / 10,
@@ -691,6 +695,7 @@ final class ObstacleControlLayer {
                 level: .info,
                 spokenMessage: nil,
                 obstacleLabelSv: info.obs.labelSv,
+                sourceTag: info.obs.sourceTag,
                 directionSv: info.dir,
                 distanceM: (info.obs.estimatedDistanceM * 10).rounded() / 10,
                 timeToCollisionSec: (min(9.9, max(0.2, info.ttc)) * 10).rounded() / 10,
@@ -720,6 +725,7 @@ final class ObstacleControlLayer {
             level: .none,
             spokenMessage: nil,
             obstacleLabelSv: nil,
+            sourceTag: nil,
             directionSv: nil,
             distanceM: nil,
             timeToCollisionSec: nil,

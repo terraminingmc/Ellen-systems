@@ -7,7 +7,7 @@ struct ContentView: View {
         NavigationView {
             VStack(spacing: 18) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Ledsagare Native — Fas 2A")
+                    Text("Ledsagare Native — Fas 2B")
                         .font(.title2.bold())
                         .foregroundColor(.white)
 
@@ -28,7 +28,7 @@ struct ContentView: View {
 
                 // Phase 2A live benchmark & obstacle readout (VoiceOver-combined)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Hårdvarukontroll (v0.2.2)")
+                    Text("Hårdvarukontroll (v0.3.0)")
                         .font(.subheadline.bold())
                         .foregroundColor(.yellow)
 

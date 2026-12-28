@@ -257,7 +257,7 @@ final class MetricsRecorder {
 
         return Summary(
             sessionId: sessionId,
-            buildVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.2",
+            buildVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0",
             deviceModel: Self.deviceIdentifier(),
             iosVersion: UIDevice.current.systemVersion,
             hasLiDAR: hasLiDAR,

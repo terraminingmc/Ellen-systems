@@ -122,8 +122,10 @@ final class GuideCoordinator: ObservableObject {
                         self.audioEngine.playStopAlertTone()
                         self.audioEngine.speakLocal(msg, urgent: true)
                         let preemptMs = (CACurrentMediaTime() - tDecisionStart) * 1000.0
+                        let tag = decision.sourceTag ?? "?"
                         let detail = String(
-                            format: "%@ d=%.1fm ttc=%.1fs v=%.2f conf=%.2f pre=%.2fms",
+                            format: "%@:%@ d=%.1fm ttc=%.1fs v=%.2f conf=%.2f pre=%.2fms",
+                            tag,
                             decision.obstacleLabelSv ?? "Hinder",
                             decision.distanceM ?? 0,
                             decision.timeToCollisionSec ?? 0,
@@ -141,8 +143,10 @@ final class GuideCoordinator: ObservableObject {
                         if self.stateMachine.transition(to: .caution, message: msg, lockSeconds: 1.5) {
                             self.audioEngine.triggerCautionHaptic()
                             self.audioEngine.speakLocal(msg, urgent: false)
+                            let tag = decision.sourceTag ?? "?"
                             let detail = String(
-                                format: "%@ %@ d=%.1fm ttc=%.1fs v=%.2f conf=%.2f",
+                                format: "%@:%@ %@ d=%.1fm ttc=%.1fs v=%.2f conf=%.2f",
+                                tag,
                                 decision.obstacleLabelSv ?? "Hinder",
                                 decision.directionSv ?? "framför",
                                 decision.distanceM ?? 0,
