@@ -11,6 +11,7 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     private let audioEngine = AVAudioEngine()
     private let tonePlayerNode = AVAudioPlayerNode()
     private let speechPlayerNode = AVAudioPlayerNode()
+    private let cloudPlayerNode = AVAudioPlayerNode()
     private var standalonePlayer: AVAudioPlayer?
     private var standaloneSpeechPlayer: AVAudioPlayer?
 
@@ -20,6 +21,7 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     private let directSynthesizer = AVSpeechSynthesizer()
 
     private let speechQueue = DispatchQueue(label: "se.ledsagare.audio.speech")
+    private let cloudStateLock = NSLock()
     private let stopHaptic = UIImpactFeedbackGenerator(style: .heavy)
     private let startHaptic = UINotificationFeedbackGenerator()
     private let cautionHaptic = UINotificationFeedbackGenerator()
@@ -29,11 +31,19 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     private var areNodesAttached = false
     private var observersInstalled = false
     private var speechGeneration: UInt64 = 0
+    private var cloudPreemptGeneration: UInt64 = 0
+    private var cloudScheduledEndTime: Double = 0
     private var lastUrgentSpeechTime: Double = 0
     private var directDidStartCurrent = false
     private(set) var voiceProcessingEnabled = false
 
+    // 16 kHz Int16 mono mic streaming resampler state (owned exclusively by inputNode tap thread)
+    private var micResampleAccum: [Int16] = []
+    private var micResamplePhase: Double = 0
+
     var onMicLevel: ((Float) -> Void)?
+    /// Emits ~100 ms chunks of 16 kHz signed 16-bit LE mono PCM + chunk RMS for Gemini Live voice input.
+    var onMicPcm16kChunk: ((Data, Float) -> Void)?
     var onAudioDiagnostic: ((String, String) -> Void)?
 
     override init() {
@@ -185,6 +195,7 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func stop() {
+        preemptCloudAudioImmediately()
         speechQueue.sync {
             speechGeneration &+= 1
             lastUrgentSpeechTime = 0
@@ -195,11 +206,69 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         if isRunning {
             tonePlayerNode.stop()
             speechPlayerNode.stop()
+            cloudPlayerNode.stop()
             audioEngine.inputNode.removeTap(onBus: 0)
             audioEngine.stop()
             isRunning = false
         }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    /// True while Gemini Live cloud voice audio is currently playing or draining (for echo tail protection).
+    var isCloudAudioPlaying: Bool {
+        cloudStateLock.lock()
+        defer { cloudStateLock.unlock() }
+        return CACurrentMediaTime() < cloudScheduledEndTime
+    }
+
+    /// Hard <1 ms preemption of Layer 1 (Gemini Live) cloud audio.
+    /// Guarantees local Layer 2/3 stop & caution alerts ALWAYS silence Gemini instantly with zero resume.
+    func preemptCloudAudioImmediately() {
+        cloudStateLock.lock()
+        cloudPreemptGeneration &+= 1
+        cloudScheduledEndTime = 0
+        if isRunning {
+            cloudPlayerNode.stop()
+            if audioEngine.isRunning {
+                cloudPlayerNode.play()
+            }
+        }
+        cloudStateLock.unlock()
+    }
+
+    /// Plays incoming 24 kHz signed 16-bit LE mono PCM from Gemini Live inside our hardware-AEC AVAudioEngine.
+    func playCloudPcm24k(_ pcmData: Data) {
+        guard isRunning, pcmData.count >= 2 else { return }
+
+        cloudStateLock.lock()
+        let gen = cloudPreemptGeneration
+        cloudStateLock.unlock()
+
+        if !audioEngine.isRunning {
+            DispatchQueue.main.async { [weak self] in
+                self?.recoverEngineIfNeeded(reason: "cloud_pcm_stopped")
+            }
+            return
+        }
+
+        let targetFmt = renderFormat
+        guard let buffer = Self.convertInt16Pcm24kToRenderFormat(pcmData, targetFormat: targetFmt, gain: 1.15) else {
+            return
+        }
+        let durationSec = Double(buffer.frameLength) / max(8_000.0, targetFmt.sampleRate)
+
+        cloudStateLock.lock()
+        defer { cloudStateLock.unlock() }
+        guard gen == cloudPreemptGeneration, isRunning, audioEngine.isRunning else {
+            return
+        }
+        let now = CACurrentMediaTime()
+        cloudScheduledEndTime = max(now, cloudScheduledEndTime) + durationSec
+
+        if !cloudPlayerNode.isPlaying {
+            cloudPlayerNode.play()
+        }
+        cloudPlayerNode.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
     }
 
     /// Plays a clear ascending 2-tone chime through AVAudioEngine (always audible + AEC-cancelled).
@@ -209,11 +278,13 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
 
     /// Plays an unmistakable sharp double-beep through AVAudioEngine for acute stop alerts.
     func playStopAlertTone() {
+        preemptCloudAudioImmediately()
         playToneSequence([(1100, 0.10, 0.92), (0, 0.05, 0.0), (1100, 0.14, 0.95)], label: "stop_alert_tone")
     }
 
     /// Plays a short descending tone when stopping the session.
     func playShutdownChime() {
+        preemptCloudAudioImmediately()
         playToneSequence([(660, 0.09, 0.65), (0, 0.03, 0.0), (440, 0.12, 0.65)], label: "shutdown_chime")
     }
 
@@ -221,6 +292,9 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     /// Synchronously extracts & resamples PCM inside AVSpeechSynthesizer.write() so Apple's temporary buffer
     /// is never read after reuse, logs real peak loudness, and falls back cleanly if PCM is silent.
     func speakLocal(_ text: String, urgent: Bool, delaySeconds: TimeInterval = 0) {
+        if urgent {
+            preemptCloudAudioImmediately()
+        }
         let execute: () -> Void = { [weak self] in
             guard let self else { return }
 
@@ -399,12 +473,15 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         if !areNodesAttached {
             audioEngine.attach(tonePlayerNode)
             audioEngine.attach(speechPlayerNode)
+            audioEngine.attach(cloudPlayerNode)
             areNodesAttached = true
         } else {
             tonePlayerNode.stop()
             speechPlayerNode.stop()
+            cloudPlayerNode.stop()
             audioEngine.disconnectNodeOutput(tonePlayerNode)
             audioEngine.disconnectNodeOutput(speechPlayerNode)
+            audioEngine.disconnectNodeOutput(cloudPlayerNode)
         }
 
         // Apple requires enabling Voice Processing on BOTH inputNode and outputNode while stopped, BEFORE connecting!
@@ -442,10 +519,15 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
 
         audioEngine.connect(tonePlayerNode, to: audioEngine.mainMixerNode, format: renderFormat)
         audioEngine.connect(speechPlayerNode, to: audioEngine.mainMixerNode, format: renderFormat)
+        audioEngine.connect(cloudPlayerNode, to: audioEngine.mainMixerNode, format: renderFormat)
         audioEngine.connect(audioEngine.mainMixerNode, to: outputNode, format: nil)
         audioEngine.mainMixerNode.outputVolume = 1.0
         tonePlayerNode.volume = 1.0
         speechPlayerNode.volume = 1.0
+        cloudPlayerNode.volume = 1.0
+
+        micResampleAccum.removeAll(keepingCapacity: true)
+        micResamplePhase = 0
 
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
@@ -453,7 +535,10 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             let frameCount = Int(buffer.frameLength)
             guard frameCount > 0 else { return }
 
+            let srcSR = max(8_000.0, buffer.format.sampleRate)
+            let step = srcSR / 16_000.0
             var rms: Float = 0
+
             if let floatData = buffer.floatChannelData?[0] {
                 var sumSq: Float = 0
                 for i in 0..<frameCount {
@@ -461,6 +546,21 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                     sumSq += s * s
                 }
                 rms = sqrt(sumSq / Float(frameCount))
+
+                if self.onMicPcm16kChunk != nil {
+                    var pos = self.micResamplePhase
+                    let maxIdx = frameCount - 1
+                    while pos < Double(frameCount) {
+                        let idx0 = min(maxIdx, Int(pos))
+                        let idx1 = min(maxIdx, idx0 + 1)
+                        let frac = Float(pos - Double(idx0))
+                        let interp = floatData[idx0] + (floatData[idx1] - floatData[idx0]) * frac
+                        let clamped = max(-0.98, min(0.98, interp))
+                        self.micResampleAccum.append(Int16(clamped * 32767.0))
+                        pos += step
+                    }
+                    self.micResamplePhase = pos - Double(frameCount)
+                }
             } else if let int16Data = buffer.int16ChannelData?[0] {
                 var sumSq: Float = 0
                 for i in 0..<frameCount {
@@ -468,14 +568,35 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                     sumSq += s * s
                 }
                 rms = sqrt(sumSq / Float(frameCount))
+
+                if self.onMicPcm16kChunk != nil {
+                    var pos = self.micResamplePhase
+                    let maxIdx = frameCount - 1
+                    while pos < Double(frameCount) {
+                        let idx0 = min(maxIdx, Int(pos))
+                        self.micResampleAccum.append(int16Data[idx0])
+                        pos += step
+                    }
+                    self.micResamplePhase = pos - Double(frameCount)
+                }
             }
+
             self.onMicLevel?(rms)
+
+            // Emit ~100 ms chunks (1,600 samples = 3,200 bytes) of 16 kHz Int16 LE mono PCM
+            if let chunkHandler = self.onMicPcm16kChunk, self.micResampleAccum.count >= 1600 {
+                let emitSamples = Array(self.micResampleAccum.prefix(1600))
+                self.micResampleAccum.removeFirst(1600)
+                let pcmData = emitSamples.withUnsafeBytes { Data($0) }
+                chunkHandler(pcmData, rms)
+            }
         }
 
         audioEngine.prepare()
         try audioEngine.start()
         tonePlayerNode.play()
         speechPlayerNode.play()
+        cloudPlayerNode.play()
     }
 
     private func installObserversIfNeeded() {
@@ -519,6 +640,7 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             } else {
                 if !tonePlayerNode.isPlaying { tonePlayerNode.play() }
                 if !speechPlayerNode.isPlaying { speechPlayerNode.play() }
+                if !cloudPlayerNode.isPlaying { cloudPlayerNode.play() }
             }
             onAudioDiagnostic?("audio_recovered", "reason=\(reason) eng=\(audioEngine.isRunning)")
         } catch {
@@ -752,6 +874,52 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             outPeak: outPeak,
             fmtTag: extracted.fmtTag
         )
+    }
+
+    /// Converts incoming 24 kHz signed 16-bit LE mono PCM from Gemini Live directly into an AVAudioPCMBuffer
+    /// matching our active AVAudioEngine renderFormat (typically 48 kHz mono Float32).
+    private static func convertInt16Pcm24kToRenderFormat(
+        _ pcmData: Data,
+        targetFormat: AVAudioFormat,
+        gain: Float
+    ) -> AVAudioPCMBuffer? {
+        let inCount = pcmData.count / 2
+        guard inCount > 0 else { return nil }
+
+        let srcSR: Double = 24_000.0
+        let dstSR = max(8_000.0, targetFormat.sampleRate)
+        let outCount = max(1, Int((Double(inCount) * (dstSR / srcSR)).rounded()))
+
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: AVAudioFrameCount(outCount)),
+              let dst = outBuf.floatChannelData?[0]
+        else { return nil }
+
+        outBuf.frameLength = AVAudioFrameCount(outCount)
+
+        pcmData.withUnsafeBytes { rawBuf in
+            guard rawBuf.count >= inCount * 2 else { return }
+            let step = srcSR / dstSR
+            let maxIdx = inCount - 1
+            for i in 0..<outCount {
+                let pos = Double(i) * step
+                let idx0 = min(maxIdx, Int(pos))
+                let idx1 = min(maxIdx, idx0 + 1)
+                let frac = Float(pos - Double(idx0))
+
+                let lo0 = rawBuf[idx0 * 2]
+                let hi0 = rawBuf[idx0 * 2 + 1]
+                let s0 = Float(Int16(bitPattern: UInt16(lo0) | (UInt16(hi0) << 8))) / 32768.0
+
+                let lo1 = rawBuf[idx1 * 2]
+                let hi1 = rawBuf[idx1 * 2 + 1]
+                let s1 = Float(Int16(bitPattern: UInt16(lo1) | (UInt16(hi1) << 8))) / 32768.0
+
+                let interp = s0 + (s1 - s0) * frac
+                dst[i] = max(-0.95, min(0.95, interp * gain))
+            }
+        }
+
+        return outBuf
     }
 
     /// Generates an uncompressed 16-bit mono PCM WAV in memory from sine tone segments.

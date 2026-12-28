@@ -12,8 +12,10 @@ import UIKit
 final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let captureSession = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "se.ledsagare.video", qos: .userInteractive)
+    private let jpegQueue = DispatchQueue(label: "se.ledsagare.live.jpeg", qos: .utility)
     private let motionManager = CMMotionManager()
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let jpegCiContext = CIContext(options: [.useSoftwareRenderer: false])
     private let motionQueue: OperationQueue = {
         let q = OperationQueue()
         q.name = "se.ledsagare.motion"
@@ -29,11 +31,16 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
     private var isConfigured = false
     private var isRunning = false
     private var pendingSnapshotCallbacks: [(Data?) -> Void] = []
+    private var lastLiveJpegDispatchTime: Double = 0
+    private let liveJpegBusyLock = NSLock()
+    private var isEncodingLiveJpeg = false
 
+    var liveStreamingEnabled = false
     var onFpsUpdate: ((Double, Double) -> Void)?
     var onMotionUpdate: ((Double) -> Void)?
     var onMotionReading: ((MotionReading) -> Void)?
     var onFrame: ((CVPixelBuffer, Double) -> Void)?
+    var onLiveJpegFrame: ((Data) -> Void)?
 
     static func deviceSupportsLiDAR() -> Bool {
         ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
@@ -222,6 +229,36 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
         if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
             onFrame?(pixelBuffer, now)
+
+            // Non-blocking ~1.5 Hz background JPEG stream for Layer 1 (Gemini Live)
+            if liveStreamingEnabled,
+               onLiveJpegFrame != nil,
+               (now - lastLiveJpegDispatchTime) >= 0.65 {
+                var shouldDispatch = false
+                liveJpegBusyLock.lock()
+                if !isEncodingLiveJpeg {
+                    isEncodingLiveJpeg = true
+                    shouldDispatch = true
+                }
+                liveJpegBusyLock.unlock()
+
+                if shouldDispatch {
+                    lastLiveJpegDispatchTime = now
+                    // Render CGImage via CIImage on background utility queue using retained pixelBuffer
+                    let pb = pixelBuffer
+                    jpegQueue.async { [weak self] in
+                        defer {
+                            self?.liveJpegBusyLock.lock()
+                            self?.isEncodingLiveJpeg = false
+                            self?.liveJpegBusyLock.unlock()
+                        }
+                        guard let self, self.liveStreamingEnabled else { return }
+                        if let data = self.encodeJpeg(from: pb, context: self.jpegCiContext, maxDim: 480.0, quality: 0.55) {
+                            self.onLiveJpegFrame?(data)
+                        }
+                    }
+                }
+            }
         }
 
         if !pendingSnapshotCallbacks.isEmpty {
@@ -236,13 +273,21 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
     private func encodeDebugJpeg(from sampleBuffer: CMSampleBuffer) -> Data? {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
+        return encodeJpeg(from: pixelBuffer, context: ciContext, maxDim: 480.0, quality: 0.55)
+    }
+
+    private func encodeJpeg(
+        from pixelBuffer: CVPixelBuffer,
+        context: CIContext,
+        maxDim: CGFloat,
+        quality: CGFloat
+    ) -> Data? {
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
         let extent = ciImage.extent
         guard extent.width > 0, extent.height > 0 else { return nil }
-        let maxDim: CGFloat = 480.0
         let scale = min(1.0, maxDim / max(extent.width, extent.height))
         let scaled = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.55)
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage).jpegData(compressionQuality: quality)
     }
 }

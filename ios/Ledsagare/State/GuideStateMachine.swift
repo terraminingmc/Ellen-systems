@@ -55,8 +55,14 @@ final class GuideStateMachine: ObservableObject {
     @Published var topObstacleLabel: String = "Fritt"
     @Published var walkingSpeedMps: Double = 0
     @Published var stepCount: Int = 0
+    @Published var cloudLiveStatus: String = "Ej ansluten"
+    @Published var lastCloudTranscript: String = ""
 
     private var lockUntil: Date = .distantPast
+
+    var isLocalWarningLocked: Bool {
+        (state == .acuteStop || state == .caution) && Date() < lockUntil
+    }
 
     /// Deterministic priority-enforced state transition.
     /// Returns true if the transition was accepted.

@@ -56,6 +56,31 @@ struct ControlDecision: Sendable {
     let timeToCollisionSec: Double?
     let confidence: Double?
     let shouldSpeakNow: Bool
+    let shouldWarnFingerOnLens: Bool
+
+    init(
+        level: Level,
+        spokenMessage: String?,
+        obstacleLabelSv: String?,
+        sourceTag: String?,
+        directionSv: String?,
+        distanceM: Double?,
+        timeToCollisionSec: Double?,
+        confidence: Double?,
+        shouldSpeakNow: Bool,
+        shouldWarnFingerOnLens: Bool = false
+    ) {
+        self.level = level
+        self.spokenMessage = spokenMessage
+        self.obstacleLabelSv = obstacleLabelSv
+        self.sourceTag = sourceTag
+        self.directionSv = directionSv
+        self.distanceM = distanceM
+        self.timeToCollisionSec = timeToCollisionSec
+        self.confidence = confidence
+        self.shouldSpeakNow = shouldSpeakNow
+        self.shouldWarnFingerOnLens = shouldWarnFingerOnLens
+    }
 }
 
 /// Layer 3 ("Beslutsfattaren"): 100% offline motion estimator and Time-to-Collision safety controller.
@@ -85,10 +110,7 @@ final class ObstacleControlLayer {
     }
 
     private static let kitchenContextClasses: Set<String> = [
-        "table", "oven", "sink", "refrigerator", "chair", "couch", "microwave", "toilet"
-    ]
-    private static let rugProneClasses: Set<String> = [
-        "bed", "sink", "toilet"
+        "table", "oven", "refrigerator", "chair", "couch"
     ]
 
     // Signed vertical step-wave thresholds (in m/s², verified on Lars's iPhone 13 mini)
@@ -155,7 +177,8 @@ final class ObstacleControlLayer {
     private var depthBarrierLocked = false
     private var depthBarrierWarnedAt: Double = 0
     private var lastKitchenContextTime: Double = 0
-    private var rugRejectionCount = 0
+    private var fingerOcclusionStreak = 0
+    private var lastFingerWarnedAt: Double = 0
 
     // Per-track hysteresis & anti-repeat state
     private var sessionStartTime: Double = 0
@@ -163,6 +186,9 @@ final class ObstacleControlLayer {
     private var lastStoppedStaticRegion: StoppedStaticRegion?
     private var lastGlobalStopTime: Double = 0
     private var lastGlobalCautionTime: Double = 0
+    private var lastWarningLabelSv: String?
+    private var lastWarningDirectionEn: String = "center"
+    private var lastWarningAt: Double = 0
 
     func reset() {
         lock.lock()
@@ -210,12 +236,16 @@ final class ObstacleControlLayer {
         depthBarrierLocked = false
         depthBarrierWarnedAt = 0
         lastKitchenContextTime = 0
-        rugRejectionCount = 0
+        fingerOcclusionStreak = 0
+        lastFingerWarnedAt = 0
         sessionStartTime = CACurrentMediaTime()
         trackMemory.removeAll(keepingCapacity: true)
         lastStoppedStaticRegion = nil
         lastGlobalStopTime = 0
         lastGlobalCautionTime = 0
+        lastWarningLabelSv = nil
+        lastWarningDirectionEn = "center"
+        lastWarningAt = 0
     }
 
     /// Compact 3D depth telemetry readout for full diagnostic visibility.
@@ -224,7 +254,7 @@ final class ObstacleControlLayer {
         defer { lock.unlock() }
         guard let d = latestDepth else { return "ej-djup" }
         return String(
-            format: "t2f=%.2f lm2f=%.2f tn=%.2f hv=%.2f pk=%d dr=%d up=%d fr=%@ rug=%d ms=%.0f",
+            format: "t2f=%.2f lm2f=%.2f tn=%.2f hv=%.2f pk=%d dr=%d up=%d fr=%@ ms=%.0f",
             d.torsoToFloorRatio,
             d.lowMidToFloorRatio,
             d.torsoNorm,
@@ -233,9 +263,76 @@ final class ObstacleControlLayer {
             d.hasDropOffTrough ? 1 : 0,
             d.hasRisingStepWall ? 1 : 0,
             d.freeSide,
-            rugRejectionCount,
             d.depthInferMs
         )
+    }
+
+    /// Builds a compact JSON-serializable syncContext matching server.ts formatDynamicSyncCue()
+    /// so Layer 1 (Gemini Live) adapts verbosity to walking tempo and avoids repeating local warnings.
+    func buildSyncContext(obstacles: [YoloObstacle], now: Double = CACurrentMediaTime()) -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let tempo: String
+        if currentState != .walking || walkingSpeedMps < 0.30 {
+            tempo = "stationary"
+        } else if walkingSpeedMps < 0.72 {
+            tempo = "slow"
+        } else if walkingSpeedMps >= 1.25 {
+            tempo = "fast"
+        } else {
+            tempo = "normal"
+        }
+
+        var ctx: [String: Any] = [
+            "tempo": tempo,
+            "speedMps": (walkingSpeedMps * 100).rounded() / 100
+        ]
+
+        let sortedObs = obstacles
+            .filter { $0.estimatedDistanceM <= 4.5 }
+            .sorted { $0.estimatedDistanceM < $1.estimatedDistanceM }
+            .prefix(3)
+        if !sortedObs.isEmpty {
+            let obsPayload: [[String: Any]] = sortedObs.map { obs in
+                let dir: String
+                if obs.centerX < 0.38 {
+                    dir = "left"
+                } else if obs.centerX > 0.62 {
+                    dir = "right"
+                } else {
+                    dir = "center"
+                }
+                return [
+                    "labelSv": obs.labelSv,
+                    "direction": dir,
+                    "approxMeters": (obs.estimatedDistanceM * 10).rounded() / 10
+                ]
+            }
+            ctx["obstacles"] = obsPayload
+        }
+
+        if let dm = latestDepth, (now - latestDepthTime) <= 1.8 {
+            if dm.hasDropOffTrough && dm.stepRowPeaks >= 4 {
+                ctx["depthHint"] = "möjlig nivåskillnad eller trappa nedåt nära framför"
+            } else if dm.hasRisingStepWall && dm.stepRowPeaks >= 4 && dm.hvEdgeRatio >= 2.0 {
+                ctx["depthHint"] = "trappa uppåt nära framför"
+            } else if dm.torsoToFloorRatio >= 0.85 && dm.lowMidToFloorRatio >= 0.88 {
+                ctx["depthHint"] = "vägg, dörr eller stort hinder nära rakt fram"
+            } else if dm.torsoToFloorRatio < 0.55 && dm.lowMidToFloorRatio < 0.65 {
+                ctx["depthHint"] = "fritt närmast rakt fram"
+            }
+        }
+
+        if let wLabel = lastWarningLabelSv, lastWarningAt > 0, (now - lastWarningAt) <= 10.0 {
+            ctx["recentLocalWarning"] = [
+                "labelSv": wLabel,
+                "direction": lastWarningDirectionEn,
+                "ageSec": ((now - lastWarningAt) * 10).rounded() / 10
+            ]
+        }
+
+        return ctx
     }
 
     /// Ingests a 50 Hz CoreMotion reading to update signed vertical gait, walking speed, turn state, and tilt guard.
@@ -467,7 +564,6 @@ final class ObstacleControlLayer {
         let isTurning = (currentState == .turning) || inPostTurnSettle
         let isActivelyWalking = !isTurning && (currentState == .walking) && walkingSpeedMps >= 0.35
         let speedMps = isActivelyWalking ? max(0.55, walkingSpeedMps) : 0.0
-        let freshDepth: DepthFrameMetrics? = (latestDepth != nil && (now - latestDepthTime) <= 1.2) ? latestDepth : nil
 
         let canFireStop = (now - lastGlobalStopTime) >= globalStopCooldownSec
         let canFireCaution = !isTurning
@@ -481,28 +577,28 @@ final class ObstacleControlLayer {
         let cautLeft = 0.30 + turnShift
         let cautRight = 0.70 + turnShift
 
-        // Step 1: Cross-check YOLO obstacles against fresh 3D depth (floor-rug false-positive killer!)
-        var verifiedObstacles: [YoloObstacle] = []
-        verifiedObstacles.reserveCapacity(obstacles.count)
+        // Track persistent finger-on-bottom-of-lens occlusion (calm non-urgent alert, 45s cooldown)
+        var triggerFingerAlert = false
+        if let vm = visualMetrics, !inStartupGrace, !isTurning {
+            if vm.bottomLensOccludedByFinger {
+                fingerOcclusionStreak += 1
+                if fingerOcclusionStreak >= 6 && (now - lastFingerWarnedAt) >= 45.0 {
+                    lastFingerWarnedAt = now
+                    fingerOcclusionStreak = 0
+                    triggerFingerAlert = true
+                }
+            } else {
+                fingerOcclusionStreak = max(0, fingerOcclusionStreak - 2)
+            }
+        } else {
+            fingerOcclusionStreak = 0
+        }
+
+        // Step 1: Collect verified YOLO obstacles & kitchen context
+        let verifiedObstacles = obstacles
         var centerHasFurniture = false
 
-        for obs in obstacles {
-            if let fd = freshDepth,
-               !obs.isMovingClass,
-               Self.rugProneClasses.contains(obs.className),
-               obs.confidence < 0.68,
-               obs.boundingBox.maxY <= 0.62,
-               fd.torsoToFloorRatio < 0.60,
-               fd.lowMidToFloorRatio < 0.85 {
-                let ratios = fd.sampleBoxDepthRatios(visionBox: obs.boundingBox)
-                if ratios.upperToFloor <= 0.88 && ratios.boxToFloor <= 1.08 {
-                    rugRejectionCount += 1
-                    continue
-                }
-            }
-
-            verifiedObstacles.append(obs)
-
+        for obs in verifiedObstacles {
             if !obs.isMovingClass {
                 let cx = obs.centerX
                 let ov = max(0.0, min(Double(obs.boundingBox.maxX), 0.72) - max(Double(obs.boundingBox.minX), 0.28))
@@ -766,6 +862,10 @@ final class ObstacleControlLayer {
                 lastStoppedStaticRegion = StoppedStaticRegion(box: obs.boundingBox, minMeters: minM, at: now)
             }
 
+            lastWarningLabelSv = obs.labelSv
+            lastWarningDirectionEn = stop.directionSv == "till vänster" ? "left" : (stop.directionSv == "till höger" ? "right" : "center")
+            lastWarningAt = now
+
             return ControlDecision(
                 level: .acuteStop,
                 spokenMessage: "Stanna! \(obs.labelSv)!",
@@ -847,6 +947,9 @@ final class ObstacleControlLayer {
 
             let distText = Self.spokenMetersSv(obs.estimatedDistanceM)
             let msg = "\(obs.labelSv), \(caution.directionSv), \(distText)."
+            lastWarningLabelSv = obs.labelSv
+            lastWarningDirectionEn = caution.directionSv == "till vänster" ? "left" : (caution.directionSv == "till höger" ? "right" : "center")
+            lastWarningAt = now
             return ControlDecision(
                 level: .caution,
                 spokenMessage: msg,
@@ -860,7 +963,7 @@ final class ObstacleControlLayer {
             )
         }
 
-        // Priority 3: Quiet UI / telemetry info
+        // Priority 3: Quiet UI / telemetry info (plus optional calm finger-on-lens flag)
         if let info = closestInfo {
             return ControlDecision(
                 level: .info,
@@ -871,7 +974,23 @@ final class ObstacleControlLayer {
                 distanceM: (info.obs.estimatedDistanceM * 10).rounded() / 10,
                 timeToCollisionSec: (min(9.9, max(0.2, info.ttc)) * 10).rounded() / 10,
                 confidence: (Double(info.obs.confidence) * 100).rounded() / 100,
-                shouldSpeakNow: false
+                shouldSpeakNow: false,
+                shouldWarnFingerOnLens: triggerFingerAlert
+            )
+        }
+
+        if triggerFingerAlert {
+            return ControlDecision(
+                level: .none,
+                spokenMessage: nil,
+                obstacleLabelSv: nil,
+                sourceTag: nil,
+                directionSv: nil,
+                distanceM: nil,
+                timeToCollisionSec: nil,
+                confidence: nil,
+                shouldSpeakNow: false,
+                shouldWarnFingerOnLens: true
             )
         }
 
@@ -922,6 +1041,9 @@ final class ObstacleControlLayer {
             lastGlobalCautionTime = now
             let approxM = 1.0
             let ttc = max(0.4, approxM / max(0.55, speedMps))
+            lastWarningLabelSv = "Trappa nedåt"
+            lastWarningDirectionEn = "center"
+            lastWarningAt = now
             return ControlDecision(
                 level: .acuteStop,
                 spokenMessage: "Stanna! Trappa nedåt!",
@@ -1047,6 +1169,9 @@ final class ObstacleControlLayer {
             let ttc = max(0.4, approxM / max(0.55, speedMps))
             let label = flatSolidWallOrDoor ? "Vägg eller dörr" : "Hinder framför"
             let spoken = flatSolidWallOrDoor ? "Stanna! Vägg eller dörr!" : "Stanna! Hinder framför!"
+            lastWarningLabelSv = label
+            lastWarningDirectionEn = "center"
+            lastWarningAt = now
             return ControlDecision(
                 level: .acuteStop,
                 spokenMessage: spoken,

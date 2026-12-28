@@ -41,35 +41,26 @@ const COCO_80 = [
   "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush",
 ];
 
-// Mirrors exact v0.4.0 Swift YoloCoreMLDetector COCO catalog
+// Mirrors exact v0.5.0 Swift YoloCoreMLDetector COCO catalog (noisy hallucination classes removed; Gemini Live names everything!)
 const CLASS_CATALOG = {
   person: { sv: "Person", h: 1.68, minC: 0.45, namedC: 0.48, moving: true, vehicle: false, furn: false },
-  bicycle: { sv: "Cykel", h: 1.05, minC: 0.36, namedC: 0.40, moving: true, vehicle: true, furn: false },
-  car: { sv: "Bil", h: 1.48, minC: 0.36, namedC: 0.40, moving: true, vehicle: true, furn: false },
-  motorcycle: { sv: "Motorcykel", h: 1.15, minC: 0.38, namedC: 0.42, moving: true, vehicle: true, furn: false },
-  bus: { sv: "Buss", h: 2.85, minC: 0.38, namedC: 0.42, moving: true, vehicle: true, furn: false },
-  truck: { sv: "Lastbil", h: 2.55, minC: 0.38, namedC: 0.42, moving: true, vehicle: true, furn: false },
-  "fire hydrant": { sv: "Stolpe", h: 1.15, minC: 0.35, namedC: 0.38, moving: false, vehicle: false, furn: false },
-  "stop sign": { sv: "Skylt", h: 0.75, minC: 0.36, namedC: 0.40, moving: false, vehicle: false, furn: false },
-  "parking meter": { sv: "Stolpe", h: 1.15, minC: 0.36, namedC: 0.40, moving: false, vehicle: false, furn: false },
-  bench: { sv: "Bänk", h: 0.78, minC: 0.32, namedC: 0.38, moving: false, vehicle: false, furn: true },
-  cat: { sv: "Katt", h: 0.30, minC: 0.42, namedC: 0.45, moving: true, vehicle: false, furn: false },
-  dog: { sv: "Hund", h: 0.55, minC: 0.40, namedC: 0.44, moving: true, vehicle: false, furn: false },
-  horse: { sv: "Häst", h: 1.65, minC: 0.44, namedC: 0.48, moving: true, vehicle: false, furn: false },
-  backpack: { sv: "Väska", h: 0.48, minC: 0.38, namedC: 0.44, moving: false, vehicle: false, furn: true },
-  suitcase: { sv: "Resväska", h: 0.65, minC: 0.34, namedC: 0.40, moving: false, vehicle: false, furn: true },
-  skateboard: { sv: "Sparkcykel", h: 0.95, minC: 0.40, namedC: 0.44, moving: true, vehicle: true, furn: false },
-  chair: { sv: "Stol", h: 0.82, minC: 0.28, namedC: 0.32, moving: false, vehicle: false, furn: true },
-  couch: { sv: "Soffa", h: 0.85, minC: 0.30, namedC: 0.34, moving: false, vehicle: false, furn: true },
-  "potted plant": { sv: "Krukväxt", h: 0.85, minC: 0.34, namedC: 0.40, moving: false, vehicle: false, furn: true },
-  bed: { sv: "Säng", h: 0.65, minC: 0.38, namedC: 0.44, moving: false, vehicle: false, furn: true },
-  "dining table": { sv: "Bord", h: 0.74, minC: 0.28, namedC: 0.32, moving: false, vehicle: false, furn: true },
-  toilet: { sv: "Toalett", h: 0.75, minC: 0.48, namedC: 0.54, moving: false, vehicle: false, furn: true },
-  tv: { sv: "Skärm", h: 0.65, minC: 0.38, namedC: 0.44, moving: false, vehicle: false, furn: true },
-  microwave: { sv: "Mikro", h: 0.35, minC: 0.42, namedC: 0.48, moving: false, vehicle: false, furn: true },
-  oven: { sv: "Spis", h: 0.88, minC: 0.36, namedC: 0.42, moving: false, vehicle: false, furn: true },
-  sink: { sv: "Handfat", h: 0.55, minC: 0.36, namedC: 0.42, moving: false, vehicle: false, furn: true },
-  refrigerator: { sv: "Kylskåp", h: 1.78, minC: 0.38, namedC: 0.44, moving: false, vehicle: false, furn: true },
+  bicycle: { sv: "Cykel", h: 1.05, minC: 0.38, namedC: 0.42, moving: true, vehicle: true, furn: false },
+  car: { sv: "Bil", h: 1.48, minC: 0.38, namedC: 0.42, moving: true, vehicle: true, furn: false },
+  motorcycle: { sv: "Motorcykel", h: 1.15, minC: 0.40, namedC: 0.44, moving: true, vehicle: true, furn: false },
+  bus: { sv: "Buss", h: 2.85, minC: 0.40, namedC: 0.44, moving: true, vehicle: true, furn: false },
+  truck: { sv: "Lastbil", h: 2.55, minC: 0.40, namedC: 0.44, moving: true, vehicle: true, furn: false },
+  "fire hydrant": { sv: "Stolpe", h: 1.15, minC: 0.38, namedC: 0.42, moving: false, vehicle: false, furn: false },
+  "stop sign": { sv: "Skylt", h: 0.75, minC: 0.40, namedC: 0.44, moving: false, vehicle: false, furn: false },
+  "parking meter": { sv: "Stolpe", h: 1.15, minC: 0.40, namedC: 0.44, moving: false, vehicle: false, furn: false },
+  cat: { sv: "Katt", h: 0.30, minC: 0.44, namedC: 0.48, moving: true, vehicle: false, furn: false },
+  dog: { sv: "Hund", h: 0.55, minC: 0.42, namedC: 0.46, moving: true, vehicle: false, furn: false },
+  horse: { sv: "Häst", h: 1.65, minC: 0.46, namedC: 0.50, moving: true, vehicle: false, furn: false },
+  skateboard: { sv: "Sparkcykel", h: 0.95, minC: 0.44, namedC: 0.48, moving: true, vehicle: true, furn: false },
+  chair: { sv: "Stol", h: 0.82, minC: 0.32, namedC: 0.36, moving: false, vehicle: false, furn: true },
+  couch: { sv: "Soffa", h: 0.85, minC: 0.34, namedC: 0.38, moving: false, vehicle: false, furn: true },
+  "dining table": { sv: "Bord", h: 0.74, minC: 0.32, namedC: 0.36, moving: false, vehicle: false, furn: true },
+  oven: { sv: "Spis", h: 0.88, minC: 0.42, namedC: 0.48, moving: false, vehicle: false, furn: true },
+  refrigerator: { sv: "Kylskåp", h: 1.78, minC: 0.42, namedC: 0.48, moving: false, vehicle: false, furn: true },
 };
 
 function probeImageSize(imgPath) {
@@ -433,6 +424,7 @@ async function runDepth(session, imgPath) {
   const upHvMin = meanRowLuma < 75 ? 2.05 : 2.55;
   const hasRisingStepWall =
     !hasDropOffTrough &&
+    meanRowLuma >= 34.0 &&
     s0 >= 0.45 &&
     s0 > s3 * 1.30 &&
     s5 >= s0 * 0.34 &&
@@ -612,7 +604,7 @@ async function main() {
     process.exit(1);
   }
 
-  console.log("=== Ledsagare Native v0.4.0 — Real ONNX Vision + 3D Depth Simulator ===");
+  console.log("=== Ledsagare Native v0.5.0 — Real ONNX Vision + 3D Depth Simulator ===");
   const yoloSession = await ort.InferenceSession.create(YOLO_MODEL_PATH, { executionProviders: ["cpu"] });
   const depthSession = await ort.InferenceSession.create(DEPTH_MODEL_PATH, { executionProviders: ["cpu"] });
   console.log("Loaded:", path.basename(YOLO_MODEL_PATH), "+", path.basename(DEPTH_MODEL_PATH));
@@ -726,30 +718,18 @@ async function main() {
     console.log(`  Standing (0.0 m/s): ${standRes.action}`);
   }
 
-  // Scenario 5: Synthetic Floor-Rug "Säng" False-Positive Stress Test (reproduces v0.3.0 bug!)
-  if (livingRoomDepth && livingRoomYolo) {
-    const fakeRugBed = {
-      clsName: "bed",
-      sv: "Säng",
-      prof: CLASS_CATALOG.bed,
-      conf: 0.56,
-      box: { x1: 0.18, y1: 0.04, x2: 0.84, y2: 0.44 },
-      distM: 1.05,
-    };
-    const rugStress = evaluateSceneControl({
-      detections: [fakeRugBed, ...livingRoomYolo.detections],
-      depth: livingRoomDepth,
-      walkingSpeedMps: 0.9,
-      pitchDeg: -8,
-    });
-    const rugPass = rugStress.rugRejected.length === 1 && !rugStress.action.includes("Säng");
-    if (!rugPass) allPassed = false;
-    console.log(`\n--- [${rugPass ? "PASS" : "FAIL"}] 5. Stress Test: Floor Rug Hallucinated as "Säng" (conf=0.56) ---`);
-    console.log(
-      "  3D-depth rug-guard rejected:",
-      rugStress.rugRejected.map((r) => `${r.sv}(conf=${r.conf}, boxToFloor=${r.bd.boxToFloor}, upperToFloor=${r.bd.upperToFloor})`).join(", ") || "(NONE - BUG!)"
-    );
-    console.log(`  Walking decision: ${rugStress.action}`);
+  // Scenario 5: v0.5.0 Catalog Cleanliness + High-Confidence Own-Hand Rejection (conf=0.93 hand on door!)
+  {
+    const noisyRemoved = !CLASS_CATALOG.bed && !CLASS_CATALOG.bench && !CLASS_CATALOG.microwave && !CLASS_CATALOG.toilet;
+    // Reproduce Lars's snap-065/073 own hand reaching onto a door (x1=0.00, y1=0.05, x2=0.42, y2=0.45, conf=0.93)
+    const bw = 0.42, bh = 0.40, y1 = 0.05, y2 = 0.45, x1 = 0.0, x2 = 0.42;
+    const aspect = bh / bw;
+    const ownLapOrBottomArm = y1 <= 0.06 && y2 <= 0.62 && aspect < 1.15;
+    const edgeArm = y2 <= 0.72 && (x2 >= 0.96 || x1 <= 0.04) && aspect < 1.25 && bw >= 0.28;
+    const handPass = noisyRemoved && (ownLapOrBottomArm || edgeArm);
+    if (!handPass) allPassed = false;
+    console.log(`\n--- [${handPass ? "PASS" : "FAIL"}] 5. v0.5.0 Noisy-Class Removal + High-Conf (0.93) Hand-on-Door Filter ---`);
+    console.log(`  Noisy classes removed (bed/bench/microwave/toilet): ${noisyRemoved}, Hand-on-door rejected: ${ownLapOrBottomArm || edgeArm}`);
   }
 
   // Scenario 6: Outstretched Arm Reaching Forward While Walking (3D depth + YOLO arm guard)

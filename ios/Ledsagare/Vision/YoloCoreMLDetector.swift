@@ -5,7 +5,7 @@ import CoreVideo
 import Foundation
 import QuartzCore
 
-/// Single tracked obstacle produced by Layer 2 (YOLO11s COCO-80, 416px, raw nms=False).
+/// Single tracked obstacle produced by Layer 2 (YOLO11s COCO-80, 384px, FP16, raw nms=False on ANE).
 struct YoloObstacle: Sendable {
     let trackId: Int
     /// Model tag: "c" = YOLO11s COCO-80
@@ -35,8 +35,8 @@ struct YoloObstacle: Sendable {
     var centerY: Double { Double(boundingBox.midY) }
 }
 
-/// Real-time 3D monocular depth metrics computed on Apple Neural Engine via DepthAnythingV2SmallF16 (~5 Hz).
-/// All values are valid-region p95 normalized (excluding bottom 18% shirt/hand) for scale invariance.
+/// Real-time 3D monocular depth metrics computed asynchronously on Metal GPU via DepthAnythingV2SmallF16 (~3–4 Hz),
+/// completely decoupled from YOLO11s on Apple Neural Engine so YOLO keeps 25–29 FPS with zero stalls!
 struct DepthFrameMetrics: Sendable {
     let p05: Double
     let p50: Double
@@ -61,13 +61,13 @@ struct DepthFrameMetrics: Sendable {
     let depthInferMs: Double
     let timestamp: Double
 
-    /// Compact 64x48 top-down validP95-normalized disparity grid for per-box 3D rug/floor cross-checks.
+    /// Compact 64x48 top-down validP95-normalized disparity grid for per-box 3D floor cross-checks.
     let gridW: Int
     let gridH: Int
     let normalizedGrid: [Float]
 
     /// Samples median 3D depth inside a Vision bottom-left bounding box (y=0 floor, y=1 ceiling)
-    /// and returns ratios against near floor (`floorNear50`) to reject flat floor rugs misread as beds/furniture.
+    /// and returns ratios against near floor (`floorNear50`).
     func sampleBoxDepthRatios(visionBox: CGRect) -> (boxToFloor: Double, upperToFloor: Double) {
         guard gridW > 0, gridH > 0, normalizedGrid.count == gridW * gridH else {
             return (1.0, 1.0)
@@ -116,13 +116,15 @@ struct DepthFrameMetrics: Sendable {
     }
 }
 
-/// Lightweight 48x36 visual motion & close flat wall/door backup metrics computed locally at ~5 Hz (<0.3 ms).
+/// Lightweight 48x36 visual motion, close flat-wall backup, and bottom-lens finger-occlusion metrics (<0.3 ms).
 struct VisualFrameMetrics: Sendable {
     let visualMotionPercent: Double
     let centerEdgeEnergy: Double
     let centerLumaStd: Double
     let centerMeanLuma: Double
     let isDarkOrBlocked: Bool
+    /// True when a blurry warm finger/hand edge covers the bottom 12% of the camera lens while upper scene is sharp.
+    let bottomLensOccludedByFinger: Bool
     let timestamp: Double
 }
 
@@ -142,11 +144,11 @@ struct YoloPerformanceStats: Sendable {
     let rawTopDetectionsSummary: String
 }
 
-/// Layer 2 ("Vakten"): 100% offline Dual-Core CoreML Vision Engine on Apple Neural Engine:
-/// - 5 of every 6 frames (~25 FPS, ~10.4 ms): YOLO11s (COCO-80, 416px, FP16, raw nms=False).
-/// - 1 of every 6 frames (~5 Hz, ~30 ms, auto-throttled to ~3 Hz if thermalState >= .serious):
-///   Apple DepthAnythingV2SmallF16 (518x392 -> 64x48 validP95-normalized 3D depth map) for walls,
-///   closed doors, dressers, counters, stairs up/down, and 3D floor-rug false-positive rejection!
+/// Layer 2 ("Vakten") v0.5.0: 100% offline, zero-contention Dual-Processor CoreML Vision Engine:
+/// - Apple Neural Engine (`yoloQueue`, `.all`): YOLO11s-384 (FP16, raw nms=False) at ~25–29 FPS (~10 ms),
+///   strictly limited to high-reliability safety classes (zero hallucinated "Bänk"/"Mikro"/"Toalett"/"Säng" noise!).
+/// - Metal GPU (`depthQueue`, `.cpuAndGPU`): Apple DepthAnythingV2SmallF16 running asynchronously at ~3–4 Hz
+///   (auto-throttled to ~2 Hz if thermalState >= .serious) — NEVER blocks YOLO or evicts ANE SRAM!
 final class YoloCoreMLDetector {
     private struct ClassProfile {
         let canonicalKey: String
@@ -201,20 +203,21 @@ final class YoloCoreMLDetector {
 
     /// Calibrated wide-angle vertical focal factor for iPhone 13 mini main camera (matches Safari WIDE_FOCAL_FACTOR = 0.68).
     private static let normalizedVerticalFocal: Double = 0.68
-    private static let yoloInputSize: Int = 416
+    /// Proven 10.4 ms / 28.5 FPS resolution on iPhone 13 mini ANE!
+    private static let yoloInputSize: Int = 384
     private static let defaultDepthWidth: Int = 518
     private static let defaultDepthHeight: Int = 392
     private static let depthGridW: Int = 64
     private static let depthGridH: Int = 48
     private static let nmsIouThreshold: CGFloat = 0.45
-    private static let maxDetectionsPerFrame: Int = 16
+    private static let maxDetectionsPerFrame: Int = 14
 
     /// Standard YOLO neutral gray letterbox padding (114/255).
     private static let letterboxGray = CIImage(color: CIColor(red: 114.0 / 255.0, green: 114.0 / 255.0, blue: 114.0 / 255.0, alpha: 1.0))
-        .cropped(to: CGRect(x: 0, y: 0, width: 416, height: 416))
+        .cropped(to: CGRect(x: 0, y: 0, width: 384, height: 384))
     private static let deviceRgbSpace = CGColorSpaceCreateDeviceRGB()
 
-    // Lightweight 48x36 grayscale barrier/motion + 64x48 stair-tread luma buffers
+    // Lightweight 48x36 visual motion/lens-occlusion + 64x48 stair-tread luma buffers
     private static let gridW = 48
     private static let gridH = 36
     private var prevLumaGrid: [UInt8]?
@@ -222,11 +225,19 @@ final class YoloCoreMLDetector {
     private var depthLumaRgbaScratch = [UInt8](repeating: 0, count: 64 * 48 * 4)
     private var frameCounter = 0
 
-    private let inferenceQueue = DispatchQueue(label: "se.ledsagare.yolo.coreml", qos: .userInteractive)
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+    // Separate queues & CIContexts so GPU 3D-Depth NEVER stalls ANE YOLO11s!
+    private let yoloQueue = DispatchQueue(label: "se.ledsagare.yolo.ane", qos: .userInteractive)
+    private let depthQueue = DispatchQueue(label: "se.ledsagare.depth.gpu", qos: .userInitiated)
+    private let yoloCiContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+    private let depthCiContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+
     private let busyLock = NSLock()
-    private var isInferring = false
+    private var isYoloInferring = false
+    private var isDepthInferring = false
+    private var lastDepthDispatchTime: Double = 0
+    private var pendingDepthResult: DepthFrameMetrics?
     private var droppedFramesCount = 0
+    private var depthInferEmaMs = 0.0
 
     private var yoloModel: LoadedYoloModel?
     private var depthModel: LoadedDepthModel?
@@ -243,7 +254,6 @@ final class YoloCoreMLDetector {
     private var inferCountWindow = 0
     private var inferSumMsWindow = 0.0
     private var inferWorstMsWindow = 0.0
-    private var depthInferEmaMs = 0.0
     private var lastStatsTime = CACurrentMediaTime()
 
     private var currentYoloFps = 0.0
@@ -254,9 +264,9 @@ final class YoloCoreMLDetector {
     var onDetections: (([YoloObstacle], VisualFrameMetrics?, DepthFrameMetrics?, YoloPerformanceStats) -> Void)?
     var onDiagnostic: ((String, String) -> Void)?
 
-    /// Loads compiled CoreML YOLO11s-416 + Apple DepthAnythingV2SmallF16 and warms up Apple Neural Engine.
+    /// Loads compiled CoreML YOLO11s-384 (ANE) + Apple DepthAnythingV2SmallF16 (Metal GPU) and warms both up.
     func loadModelAsync(completion: @escaping (Result<YoloPerformanceStats, Error>) -> Void) {
-        inferenceQueue.async { [weak self] in
+        yoloQueue.async { [weak self] in
             guard let self else { return }
             if self.yoloModel != nil {
                 completion(.success(self.snapshotStats()))
@@ -268,12 +278,12 @@ final class YoloCoreMLDetector {
 
             if let loadedYolo = self.loadYoloModel() {
                 self.yoloModel = loadedYolo
-                loadNotes.append("yolo11s:\(loadedYolo.relevantIndices.count)/\(loadedYolo.classNames.count)")
+                loadNotes.append("yolo11s-384:\(loadedYolo.relevantIndices.count)/\(loadedYolo.classNames.count)")
             }
 
             if let loadedDepth = self.loadDepthModel() {
                 self.depthModel = loadedDepth
-                loadNotes.append("depthV2:\(loadedDepth.inputWidth)x\(loadedDepth.inputHeight)")
+                loadNotes.append("depthV2-gpu:\(loadedDepth.inputWidth)x\(loadedDepth.inputHeight)")
             } else {
                 loadNotes.append("depthV2:missing")
             }
@@ -289,17 +299,18 @@ final class YoloCoreMLDetector {
                 return
             }
 
-            self.modelName = self.depthModel != nil ? "yolo11s-416+depthV2" : "yolo11s-416"
+            self.modelName = self.depthModel != nil ? "yolo11s-384+depthV2-gpu" : "yolo11s-384"
             self.loadMs = Int(((CACurrentMediaTime() - tLoadStart) * 1000.0).rounded())
 
             self.ensureLetterboxBuffer()
-            if let dm = self.depthModel {
-                self.ensureDepthInputBuffer(width: dm.inputWidth, height: dm.inputHeight)
-            }
-
             let tWarm = CACurrentMediaTime()
             if let ym = self.yoloModel { self.runYoloWarmup(model: ym) }
-            if let dm = self.depthModel { self.runDepthWarmup(model: dm) }
+            if let dm = self.depthModel {
+                self.depthQueue.sync {
+                    self.ensureDepthInputBuffer(width: dm.inputWidth, height: dm.inputHeight)
+                    self.runDepthWarmup(model: dm)
+                }
+            }
             self.warmupMs = Int(((CACurrentMediaTime() - tWarm) * 1000.0).rounded())
 
             self.lastStatsTime = CACurrentMediaTime()
@@ -312,56 +323,107 @@ final class YoloCoreMLDetector {
     func resetTracking() {
         busyLock.lock()
         droppedFramesCount = 0
+        pendingDepthResult = nil
+        lastDepthDispatchTime = 0
+        depthInferEmaMs = 0
         busyLock.unlock()
 
-        inferenceQueue.async { [weak self] in
+        yoloQueue.async { [weak self] in
             self?.tracks.removeAll(keepingCapacity: true)
             self?.nextTrackId = 1
             self?.prevLumaGrid = nil
             self?.frameCounter = 0
             self?.loggedYoloTensor = false
-            self?.loggedDepthTensor = false
             self?.inferCountWindow = 0
             self?.inferSumMsWindow = 0
             self?.inferWorstMsWindow = 0
-            self?.depthInferEmaMs = 0
             self?.latestRawTopSummary = "inga"
             self?.lastStatsTime = CACurrentMediaTime()
+        }
+        depthQueue.async { [weak self] in
+            self?.loggedDepthTensor = false
         }
     }
 
     /// Clears transient optical-expansion YOLO tracks immediately after a 90°/180° turn
     /// so smeared pan boxes from the old direction cannot carry into the new direction.
     func clearTracksOnTurn() {
-        inferenceQueue.async { [weak self] in
+        yoloQueue.async { [weak self] in
             self?.tracks.removeAll(keepingCapacity: true)
         }
     }
 
-    /// Processes a live camera frame on the CoreML queue:
-    /// - 5 of every 6 frames: fast YOLO11s-416 (~10.4 ms) -> 25 FPS object tracking
-    /// - 1 of every 6 frames (or 1 of 10 if thermalState >= .serious): Apple DepthAnythingV2SmallF16 (~30 ms) -> 3–5 Hz 3D depth
+    /// Processes a live camera frame with zero queueing:
+    /// - EVERY camera frame goes straight to fast ANE YOLO11s-384 (~10 ms -> 25–29 FPS).
+    /// - Every ~280 ms (or ~480 ms when warm), a non-blocking copy is dispatched to Metal GPU `depthQueue`
+    ///   for Apple DepthAnythingV2SmallF16 (~3–4 Hz) — NEVER stalls YOLO!
     func processFrame(_ pixelBuffer: CVPixelBuffer, timestamp: Double) {
+        // 1. Independently schedule GPU 3D-Depth every ~280ms (3.5 Hz) if GPU depth queue is idle
+        if let dModel = depthModel {
+            let thermal = ProcessInfo.processInfo.thermalState
+            let minDepthInterval: Double = (thermal == .serious || thermal == .critical) ? 0.50 : 0.28
+            var shouldDispatchDepth = false
+            busyLock.lock()
+            if !isDepthInferring && (timestamp - lastDepthDispatchTime) >= minDepthInterval {
+                isDepthInferring = true
+                lastDepthDispatchTime = timestamp
+                shouldDispatchDepth = true
+            }
+            busyLock.unlock()
+
+            if shouldDispatchDepth {
+                depthQueue.async { [weak self] in
+                    guard let self else { return }
+                    defer {
+                        self.busyLock.lock()
+                        self.isDepthInferring = false
+                        self.busyLock.unlock()
+                    }
+                    let rawOriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
+                    let extent = rawOriented.extent
+                    guard extent.width > 0, extent.height > 0 else { return }
+                    let upright = (extent.origin.x != 0 || extent.origin.y != 0)
+                        ? rawOriented.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+                        : rawOriented
+
+                    if let dm = self.runDepthInference(
+                        model: dModel,
+                        upright: upright,
+                        srcW: extent.width,
+                        srcH: extent.height,
+                        timestamp: timestamp
+                    ) {
+                        self.busyLock.lock()
+                        self.depthInferEmaMs = self.depthInferEmaMs > 0
+                            ? (0.35 * dm.depthInferMs + 0.65 * self.depthInferEmaMs)
+                            : dm.depthInferMs
+                        self.pendingDepthResult = dm
+                        self.busyLock.unlock()
+                    }
+                }
+            }
+        }
+
+        // 2. Dispatch EVERY frame to dedicated ANE YOLO11s-384 (drop immediately if busy)
         busyLock.lock()
-        if isInferring {
+        if isYoloInferring {
             droppedFramesCount += 1
             busyLock.unlock()
             return
         }
-        isInferring = true
+        isYoloInferring = true
         busyLock.unlock()
 
-        inferenceQueue.async { [weak self] in
+        yoloQueue.async { [weak self] in
             guard let self else { return }
             defer {
                 self.busyLock.lock()
-                self.isInferring = false
+                self.isYoloInferring = false
                 self.busyLock.unlock()
             }
 
             guard let yModel = self.yoloModel else { return }
 
-            // 1. Rotate raw landscape-right back camera frame upright (.right) and normalize origin to (0, 0)
             let rawOriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
             let extent = rawOriented.extent
             guard extent.width > 0, extent.height > 0 else { return }
@@ -370,43 +432,12 @@ final class YoloCoreMLDetector {
                 : rawOriented
 
             self.frameCounter += 1
-            let thermal = ProcessInfo.processInfo.thermalState
-            let depthStride = (thermal == .serious || thermal == .critical) ? 10 : 6
-            let runDepthThisFrame = (self.depthModel != nil) && (self.frameCounter % depthStride == 0)
-
-            if runDepthThisFrame, let dModel = self.depthModel {
-                let t0 = CACurrentMediaTime()
-                let depthMetrics = self.runDepthInference(
-                    model: dModel,
-                    upright: upright,
-                    srcW: extent.width,
-                    srcH: extent.height,
-                    timestamp: timestamp
-                )
-                let dMs = (CACurrentMediaTime() - t0) * 1000.0
-                self.depthInferEmaMs = self.depthInferEmaMs > 0 ? (0.35 * dMs + 0.65 * self.depthInferEmaMs) : dMs
-                self.updatePerfWindow(inferMs: dMs)
-
-                let visualMetrics = self.computeVisualFrameMetrics(
-                    upright: upright,
-                    srcW: extent.width,
-                    srcH: extent.height,
-                    timestamp: timestamp
-                )
-
-                // Carry active confirmed YOLO tracks smoothly during the 30 ms depth frame
-                let carriedObstacles = self.emitConfirmedTracks(timestamp: timestamp, maxAgeSec: 0.28)
-                self.onDetections?(carriedObstacles, visualMetrics, depthMetrics, self.snapshotStats())
-                return
-            }
-
-            // Standard YOLO11s-416 frame (5 of 6 frames -> ~25 FPS!)
             self.ensureLetterboxBuffer()
             guard let targetBuf = self.letterboxBuffer else { return }
 
             let t0 = CACurrentMediaTime()
 
-            // Exact aspect-preserving #727272 gray letterbox into 416x416
+            // Exact aspect-preserving #727272 gray letterbox into 384x384
             let canvasDim = CGFloat(Self.yoloInputSize)
             let scale = min(canvasDim / extent.width, canvasDim / extent.height)
             let drawW = extent.width * scale
@@ -419,7 +450,7 @@ final class YoloCoreMLDetector {
                     .concatenating(CGAffineTransform(translationX: padX, y: padY))
             )
             let composited = scaledImg.composited(over: Self.letterboxGray)
-            self.ciContext.render(
+            self.yoloCiContext.render(
                 composited,
                 to: targetBuf,
                 bounds: CGRect(x: 0, y: 0, width: canvasDim, height: canvasDim),
@@ -443,7 +474,6 @@ final class YoloCoreMLDetector {
             let inferMs = (CACurrentMediaTime() - t0) * 1000.0
             self.updatePerfWindow(inferMs: inferMs)
 
-            // Update raw top-5 detection summary for full telemetry visibility
             if rawDetections.isEmpty {
                 self.latestRawTopSummary = "inga"
             } else {
@@ -455,12 +485,21 @@ final class YoloCoreMLDetector {
 
             let obstacles = self.updateAndEmitTracks(detections: rawDetections, timestamp: timestamp)
 
-            // If depth model is missing, still compute lightweight visual motion/barrier every 6th frame
-            let visualMetrics: VisualFrameMetrics? = (self.depthModel == nil && self.frameCounter % 6 == 0)
+            // Lightweight 48x36 motion + finger-on-lens guard every 6th frame (<0.3 ms)
+            let visualMetrics: VisualFrameMetrics? = (self.frameCounter % 6 == 0)
                 ? self.computeVisualFrameMetrics(upright: upright, srcW: extent.width, srcH: extent.height, timestamp: timestamp)
                 : nil
 
-            self.onDetections?(obstacles, visualMetrics, nil, self.snapshotStats())
+            // Pick up any newly completed async 3D-Depth frame from GPU queue
+            var freshDepth: DepthFrameMetrics?
+            self.busyLock.lock()
+            if let readyDepth = self.pendingDepthResult {
+                freshDepth = readyDepth
+                self.pendingDepthResult = nil
+            }
+            self.busyLock.unlock()
+
+            self.onDetections?(obstacles, visualMetrics, freshDepth, self.snapshotStats())
         }
     }
 
@@ -472,6 +511,7 @@ final class YoloCoreMLDetector {
         }
         do {
             let config = MLModelConfiguration()
+            // Pin YOLO11s to .all (Apple Neural Engine) so it runs uninterrupted at ~10 ms!
             config.computeUnits = .all
             let mlModel = try MLModel(contentsOf: modelUrl, configuration: config)
 
@@ -518,7 +558,9 @@ final class YoloCoreMLDetector {
         }
         do {
             let config = MLModelConfiguration()
-            config.computeUnits = .all
+            // CRITICAL v0.5.0 FIX: Run 3D-Depth on Metal GPU (.cpuAndGPU) instead of ANE (.all)!
+            // Prevents ANE weight eviction that cut YOLO11s FPS from 28.5 down to 12.8 in v0.4.0.
+            config.computeUnits = .cpuAndGPU
             let mlModel = try MLModel(contentsOf: modelUrl, configuration: config)
 
             let inputName = mlModel.modelDescription.inputDescriptionsByName.keys.first ?? "image"
@@ -540,7 +582,7 @@ final class YoloCoreMLDetector {
         }
     }
 
-    // MARK: - Apple DepthAnythingV2SmallF16 3D Depth Inference & Geometry
+    // MARK: - Apple DepthAnythingV2SmallF16 3D Depth Inference & Geometry (Metal GPU Queue)
 
     private func runDepthInference(
         model: LoadedDepthModel,
@@ -554,11 +596,10 @@ final class YoloCoreMLDetector {
 
         let t0 = CACurrentMediaTime()
 
-        // Render upright portrait stretched into DepthAnythingV2's 518x392 RGB input buffer (matching Apple CoreML example)
         let sx = CGFloat(model.inputWidth) / srcW
         let sy = CGFloat(model.inputHeight) / srcH
         let scaled = upright.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
-        ciContext.render(
+        depthCiContext.render(
             scaled,
             to: inBuf,
             bounds: CGRect(x: 0, y: 0, width: model.inputWidth, height: model.inputHeight),
@@ -573,7 +614,6 @@ final class YoloCoreMLDetector {
               let outFeature = outFeatures.featureValue(for: model.outputName)
         else { return nil }
 
-        // Extract 64x48 raw positive disparity grid from either CVPixelBuffer (expected Grayscale Float16) or MLMultiArray
         let gw = Self.depthGridW
         let gh = Self.depthGridH
         var rawGrid = [Float](repeating: 0, count: gw * gh)
@@ -587,8 +627,7 @@ final class YoloCoreMLDetector {
             return nil
         }
 
-        // Scale-invariant validP95 normalization (excludes bottom 18% shirt/hand/corners so foreground spikes
-        // NEVER crush the scene scale — verified in offline simulator!)
+        // Scale-invariant validP95 normalization (excludes bottom 18% shirt/hand/finger)
         let validBottomY = Int(floor(0.82 * Double(gh)))
         let validTopY = Int(floor(0.04 * Double(gh)))
         var validVals: [Float] = []
@@ -638,10 +677,9 @@ final class YoloCoreMLDetector {
         let s5 = DepthFrameMetrics.regionQuantile(grid: normGrid, w: gw, h: gh, x1: 0.30, y1: 0.28, x2: 0.70, y2: 0.37, q: 0.50)
         let strips = [s0, s1, s2, s3, s4, s5]
 
-        // Render 64x48 luma grid for center-corridor [0.30..0.70] horizontal step tread analysis
         let (hvEdgeRatio, stepRowPeaks, meanRowLuma) = computeStairTreadEdges(upright: upright, srcW: srcW, srcH: srcH)
 
-        // Exact simulator-verified stairwell drop-off & rising-step geometry
+        // Downward stairwell drop-off geometry (verified in simulator + real walk)
         let midValley = min(s1, min(s2, s3))
         let upperBounce = max(s4, s5)
         let hasStairwellUValley = s0 >= 0.25
@@ -662,14 +700,17 @@ final class YoloCoreMLDetector {
             && stepRowPeaks >= 4
         let hasDropOffTrough = hasStairwellUValley || hasApproachStairwellTrough || hasNearFootCliffDrop
 
-        let upHvMin = meanRowLuma < 75.0 ? 2.05 : 2.55
+        // Upward staircase geometry: require readable illumination (meanRowLuma >= 34) so dark night windows
+        // with exterior railings (snap-082) NEVER false-fire as upward stairs!
+        let upHvMin = meanRowLuma < 75.0 ? 2.15 : 2.55
         let hasRisingStepWall = !hasDropOffTrough
+            && meanRowLuma >= 34.0
             && s0 >= 0.45
-            && s0 > s3 * 1.30
-            && s5 >= s0 * 0.34
-            && torsoNorm >= 0.26
+            && s0 > s3 * 1.28
+            && s5 >= s0 * 0.32
+            && torsoNorm >= 0.24
             && torsoToFloorRatio >= 0.38
-            && torsoToFloorRatio <= 0.72
+            && torsoToFloorRatio <= 0.78
             && hvEdgeRatio >= upHvMin
             && stepRowPeaks >= 4
 
@@ -678,7 +719,7 @@ final class YoloCoreMLDetector {
         if !loggedDepthTensor {
             loggedDepthTensor = true
             let detail = String(
-                format: "fmt=%@ rawP95=%.3f t2f=%.2f lm2f=%.2f hv=%.2f peaks=%d ms=%.1f",
+                format: "gpu fmt=%@ rawP95=%.3f t2f=%.2f lm2f=%.2f hv=%.2f peaks=%d ms=%.1f",
                 fmtDesc, rawP95, torsoToFloorRatio, lowMidToFloorRatio, hvEdgeRatio, stepRowPeaks, inferMs
             )
             onDiagnostic?("depth_ready", detail)
@@ -767,7 +808,6 @@ final class YoloCoreMLDetector {
             return "L008_\(srcW)x\(srcH)"
 
         default:
-            // Fallback for 16-bit unsigned grayscale or unknown 2-byte formats
             if bytesPerRow >= srcW * 2 {
                 for gy in 0..<gh {
                     let sy = min(srcH - 1, Int((Double(gy) + 0.5) * Double(srcH) / Double(gh)))
@@ -841,7 +881,7 @@ final class YoloCoreMLDetector {
         let scaled = upright.transformed(by: CGAffineTransform(scaleX: CGFloat(gw) / srcW, y: CGFloat(gh) / srcH))
         depthLumaRgbaScratch.withUnsafeMutableBytes { ptr in
             guard let base = ptr.baseAddress else { return }
-            ciContext.render(
+            depthCiContext.render(
                 scaled,
                 toBitmap: base,
                 rowBytes: gw * 4,
@@ -857,8 +897,6 @@ final class YoloCoreMLDetector {
         let ey2 = min(gh - 2, Int(ceil(0.88 * Double(gh))))
 
         func luma(_ y: Int, _ x: Int) -> Double {
-            // CIContext.render(_:toBitmap:) writes bottom-up (row 0 = bottom/floor, row gh-1 = top/ceiling).
-            // Invert y so y=0 is ceiling and y=gh-1 is floor, matching normGrid & simulator coordinates!
             let bitmapRow = (gh - 1) - y
             let p = (bitmapRow * gw + x) * 4
             return 0.299 * Double(depthLumaRgbaScratch[p])
@@ -910,7 +948,7 @@ final class YoloCoreMLDetector {
         return (hvRatio, stepRowPeaks, meanRowLuma)
     }
 
-    // MARK: - Direct CoreML YOLO11s Raw Decoding (nms=False)
+    // MARK: - Direct CoreML YOLO11s-384 Raw Decoding (nms=False, ANE)
 
     private func predictAndDecodeYolo(
         model: LoadedYoloModel,
@@ -977,7 +1015,7 @@ final class YoloCoreMLDetector {
         let maxNeededElement = (4 + maxClassIdx) * channelStride + (numAnchors - 1) * anchorStride
         let invInput = 1.0 / Double(Self.yoloInputSize)
         var candidates: [RawDetection] = []
-        candidates.reserveCapacity(32)
+        candidates.reserveCapacity(24)
 
         multiArray.withUnsafeBytes { rawBuf in
             guard let basePtr = rawBuf.baseAddress else { return }
@@ -1041,9 +1079,9 @@ final class YoloCoreMLDetector {
 
                 let bw = x2 - x1
                 let bh = yBot - yTop
-                guard bw >= 0.035, bh >= 0.05 else { continue }
+                guard bw >= 0.04, bh >= 0.06 else { continue }
 
-                // Convert top-down (0=ceiling, 1=floor) to Vision bottom-left (0=floor, 1=ceiling)
+                // Vision bottom-left (0=floor, 1=ceiling)
                 let y1 = 1.0 - yBot
                 let y2 = 1.0 - yTop
 
@@ -1053,22 +1091,20 @@ final class YoloCoreMLDetector {
 
                 let box = CGRect(x: x1, y: y1, width: bw, height: bh)
 
-                // Anti-ghost filter for "person": reject own outstretched arm/hand/sleeve along bottom or side edges
+                // Proven v0.5.0 own-hand / outstretched-arm filter (NO confidence cap — fixes snap-007/047/048 at 0.93!)
                 if profile.canonicalKey == "person" {
                     let area = bw * bh
                     let aspectHOverW = bh / max(0.01, bw)
-                    let looksLikeOwnLapOrBottomArm = y1 <= 0.08 && y2 <= 0.68 && aspectHOverW < 1.25
-                    let looksLikeOutstretchedEdgeArm = y2 <= 0.80
-                        && (x2 >= 0.92 || x1 <= 0.08)
-                        && aspectHOverW < 1.35
-                        && bw >= 0.24
-                        && bestScore < 0.84
-                    let looksLikeLowerCenterReachingHand = y1 <= 0.14
-                        && y2 <= 0.62
-                        && area < 0.32
-                        && aspectHOverW < 1.20
-                        && bestScore < 0.78
-                    let looksLikeFullFrameShadow = area > 0.82 && bestScore < 0.86
+                    // 1. Hand/arm entering from bottom edge and staying below upper 18% of frame
+                    let looksLikeOwnLapOrBottomArm = y1 <= 0.10 && y2 <= 0.80 && aspectHOverW < 1.35
+                    // 2. Outstretched arm/hand reaching from right/left edge to feel a door/wall (even at conf 0.93!)
+                    let looksLikeOutstretchedEdgeArm = y2 <= 0.84
+                        && (x2 >= 0.90 || x1 <= 0.10)
+                        && aspectHOverW < 1.45
+                    // 3. Small hand/forearm blob in lower half
+                    let looksLikeLowerCenterReachingHand = y1 <= 0.16 && y2 <= 0.66 && area < 0.34 && aspectHOverW < 1.25
+                    // 4. Full-frame dark shadow / lens smudge
+                    let looksLikeFullFrameShadow = area > 0.82 && bestScore < 0.88
                     if looksLikeOwnLapOrBottomArm
                         || looksLikeOutstretchedEdgeArm
                         || looksLikeLowerCenterReachingHand
@@ -1256,68 +1292,53 @@ final class YoloCoreMLDetector {
         return output.sorted { $0.estimatedDistanceM < $1.estimatedDistanceM }
     }
 
-    // MARK: - Simulator-Calibrated Swedish COCO-80 Navigation Catalog
+    // MARK: - Strict High-Reliability Swedish Safety Catalog (Zero Noisy Hallucination Classes!)
+    // Removed noisy COCO classes that mislabeled stairs ("Bänk"), plates/vacuums ("Toalett"),
+    // treadmills/dehumidifiers ("Mikro"), rugs/tablecloths ("Säng"), and laundry ("Resväska").
+    // Unknown objects are stopped cleanly by 3D-Depth ("Hinder" / "Vägg eller dörr") and named accurately by Layer 1 (Gemini Live)!
 
     private static func profileFor(className rawName: String) -> ClassProfile? {
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         switch name {
         case "person":
-            return ClassProfile(canonicalKey: "person", labelSv: "Person", nominalHeightM: 1.68, minConfidence: 0.45, minNamedConfidence: 0.48, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "person", labelSv: "Person", nominalHeightM: 1.68, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
         case "bicycle":
-            return ClassProfile(canonicalKey: "bicycle", labelSv: "Cykel", nominalHeightM: 1.05, minConfidence: 0.36, minNamedConfidence: 0.40, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "bicycle", labelSv: "Cykel", nominalHeightM: 1.05, minConfidence: 0.38, minNamedConfidence: 0.42, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
         case "car":
-            return ClassProfile(canonicalKey: "car", labelSv: "Bil", nominalHeightM: 1.48, minConfidence: 0.36, minNamedConfidence: 0.40, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "car", labelSv: "Bil", nominalHeightM: 1.48, minConfidence: 0.38, minNamedConfidence: 0.42, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
         case "motorcycle":
-            return ClassProfile(canonicalKey: "motorcycle", labelSv: "Motorcykel", nominalHeightM: 1.15, minConfidence: 0.38, minNamedConfidence: 0.42, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "motorcycle", labelSv: "Motorcykel", nominalHeightM: 1.15, minConfidence: 0.40, minNamedConfidence: 0.44, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
         case "bus":
-            return ClassProfile(canonicalKey: "bus", labelSv: "Buss", nominalHeightM: 2.85, minConfidence: 0.38, minNamedConfidence: 0.42, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "bus", labelSv: "Buss", nominalHeightM: 2.85, minConfidence: 0.40, minNamedConfidence: 0.44, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
         case "truck":
-            return ClassProfile(canonicalKey: "truck", labelSv: "Lastbil", nominalHeightM: 2.55, minConfidence: 0.38, minNamedConfidence: 0.42, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "truck", labelSv: "Lastbil", nominalHeightM: 2.55, minConfidence: 0.40, minNamedConfidence: 0.44, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
         case "skateboard":
-            return ClassProfile(canonicalKey: "skateboard", labelSv: "Sparkcykel", nominalHeightM: 0.95, minConfidence: 0.40, minNamedConfidence: 0.44, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "skateboard", labelSv: "Sparkcykel", nominalHeightM: 0.95, minConfidence: 0.44, minNamedConfidence: 0.48, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
         case "dog":
-            return ClassProfile(canonicalKey: "dog", labelSv: "Hund", nominalHeightM: 0.55, minConfidence: 0.40, minNamedConfidence: 0.44, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "dog", labelSv: "Hund", nominalHeightM: 0.55, minConfidence: 0.44, minNamedConfidence: 0.48, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
         case "cat":
-            return ClassProfile(canonicalKey: "cat", labelSv: "Katt", nominalHeightM: 0.30, minConfidence: 0.42, minNamedConfidence: 0.45, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "cat", labelSv: "Katt", nominalHeightM: 0.30, minConfidence: 0.46, minNamedConfidence: 0.50, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
         case "horse":
-            return ClassProfile(canonicalKey: "horse", labelSv: "Häst", nominalHeightM: 1.65, minConfidence: 0.44, minNamedConfidence: 0.48, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "horse", labelSv: "Häst", nominalHeightM: 1.65, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
         case "fire hydrant", "parking meter":
-            return ClassProfile(canonicalKey: "pole", labelSv: "Stolpe", nominalHeightM: 1.15, minConfidence: 0.35, minNamedConfidence: 0.38, isMovingActor: false, isVehicle: false, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "pole", labelSv: "Stolpe", nominalHeightM: 1.15, minConfidence: 0.42, minNamedConfidence: 0.46, isMovingActor: false, isVehicle: false, isStaticFurniture: false, specificity: 3)
         case "stop sign":
-            return ClassProfile(canonicalKey: "sign", labelSv: "Skylt", nominalHeightM: 0.75, minConfidence: 0.36, minNamedConfidence: 0.40, isMovingActor: false, isVehicle: false, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "sign", labelSv: "Skylt", nominalHeightM: 0.75, minConfidence: 0.42, minNamedConfidence: 0.46, isMovingActor: false, isVehicle: false, isStaticFurniture: false, specificity: 3)
         case "traffic light":
-            return ClassProfile(canonicalKey: "traffic_light", labelSv: "Trafikljus", nominalHeightM: 1.20, minConfidence: 0.40, minNamedConfidence: 0.44, isMovingActor: false, isVehicle: false, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "traffic_light", labelSv: "Trafikljus", nominalHeightM: 1.20, minConfidence: 0.45, minNamedConfidence: 0.50, isMovingActor: false, isVehicle: false, isStaticFurniture: false, specificity: 3)
 
-        // Indoor furniture & appliances (calibrated to catch real chairs/tables/sofas while 3D depth kills flat rug false positives!)
+        // Proven reliable indoor furniture/appliances ONLY (high confidence so YOLO never hallucinates wrong names!)
         case "chair":
-            return ClassProfile(canonicalKey: "chair", labelSv: "Stol", nominalHeightM: 0.82, minConfidence: 0.28, minNamedConfidence: 0.32, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "chair", labelSv: "Stol", nominalHeightM: 0.82, minConfidence: 0.42, minNamedConfidence: 0.48, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "dining table":
-            return ClassProfile(canonicalKey: "table", labelSv: "Bord", nominalHeightM: 0.74, minConfidence: 0.28, minNamedConfidence: 0.32, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "table", labelSv: "Bord", nominalHeightM: 0.74, minConfidence: 0.44, minNamedConfidence: 0.50, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "couch":
-            return ClassProfile(canonicalKey: "couch", labelSv: "Soffa", nominalHeightM: 0.85, minConfidence: 0.30, minNamedConfidence: 0.34, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
-        case "bench":
-            return ClassProfile(canonicalKey: "bench", labelSv: "Bänk", nominalHeightM: 0.78, minConfidence: 0.32, minNamedConfidence: 0.38, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
-        case "bed":
-            return ClassProfile(canonicalKey: "bed", labelSv: "Säng", nominalHeightM: 0.65, minConfidence: 0.38, minNamedConfidence: 0.44, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
-        case "potted plant":
-            return ClassProfile(canonicalKey: "plant", labelSv: "Krukväxt", nominalHeightM: 0.85, minConfidence: 0.34, minNamedConfidence: 0.40, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
-        case "suitcase":
-            return ClassProfile(canonicalKey: "suitcase", labelSv: "Resväska", nominalHeightM: 0.65, minConfidence: 0.34, minNamedConfidence: 0.40, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
-        case "backpack":
-            return ClassProfile(canonicalKey: "backpack", labelSv: "Väska", nominalHeightM: 0.48, minConfidence: 0.38, minNamedConfidence: 0.44, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "couch", labelSv: "Soffa", nominalHeightM: 0.85, minConfidence: 0.46, minNamedConfidence: 0.52, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "refrigerator":
-            return ClassProfile(canonicalKey: "refrigerator", labelSv: "Kylskåp", nominalHeightM: 1.78, minConfidence: 0.38, minNamedConfidence: 0.44, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "refrigerator", labelSv: "Kylskåp", nominalHeightM: 1.78, minConfidence: 0.55, minNamedConfidence: 0.62, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "oven":
-            return ClassProfile(canonicalKey: "oven", labelSv: "Spis", nominalHeightM: 0.88, minConfidence: 0.36, minNamedConfidence: 0.42, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
-        case "sink":
-            return ClassProfile(canonicalKey: "sink", labelSv: "Handfat", nominalHeightM: 0.55, minConfidence: 0.36, minNamedConfidence: 0.42, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
-        case "microwave":
-            return ClassProfile(canonicalKey: "microwave", labelSv: "Mikro", nominalHeightM: 0.35, minConfidence: 0.42, minNamedConfidence: 0.48, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
-        case "toilet":
-            return ClassProfile(canonicalKey: "toilet", labelSv: "Toalett", nominalHeightM: 0.75, minConfidence: 0.48, minNamedConfidence: 0.54, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
-        case "tv":
-            return ClassProfile(canonicalKey: "tv", labelSv: "Skärm", nominalHeightM: 0.65, minConfidence: 0.38, minNamedConfidence: 0.44, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "oven", labelSv: "Spis", nominalHeightM: 0.88, minConfidence: 0.55, minNamedConfidence: 0.62, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         default:
             return nil
         }
@@ -1336,7 +1357,7 @@ final class YoloCoreMLDetector {
         "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush"
     ]
 
-    // MARK: - Helpers, Warmup & Visual Motion Backup
+    // MARK: - Visual Motion, Backup Wall & Bottom-Lens Finger Occlusion Detector
 
     private func computeVisualFrameMetrics(
         upright: CIImage,
@@ -1349,7 +1370,7 @@ final class YoloCoreMLDetector {
         let scaled = upright.transformed(by: CGAffineTransform(scaleX: CGFloat(gw) / srcW, y: CGFloat(gh) / srcH))
         barrierRgbaScratch.withUnsafeMutableBytes { ptr in
             guard let base = ptr.baseAddress else { return }
-            ciContext.render(
+            yoloCiContext.render(
                 scaled,
                 toBitmap: base,
                 rowBytes: gw * 4,
@@ -1381,10 +1402,11 @@ final class YoloCoreMLDetector {
         }
         prevLumaGrid = luma
 
+        // Note: CIContext toBitmap is bottom-up (row 0 = bottom edge of image, row gh-1 = top edge)
         let x1 = Int(Double(gw) * 0.25)
         let x2 = Int(Double(gw) * 0.75)
-        let y1 = Int(Double(gh) * 0.16)
-        let y2 = Int(Double(gh) * 0.66)
+        let y1 = Int(Double(gh) * 0.24)
+        let y2 = Int(Double(gh) * 0.72)
 
         var cSum = 0.0
         var cSumSq = 0.0
@@ -1415,12 +1437,48 @@ final class YoloCoreMLDetector {
         let globalMean = meanSum / Double(count)
         let isDarkOrBlocked = globalMean < 18.0 && cStd < 7.0
 
+        // Bottom-strip finger-on-lens detector (bottom 4 rows in bottom-up bitmap = lowest 11% of image):
+        // A finger touching the lens creates a blurry, warm reddish-pink band (R > G + 18, R > B + 20)
+        // with very low edge energy (<= 3.8) while the upper center scene has sharp edges (>= 6.5).
+        let botRows = max(3, Int(Double(gh) * 0.12))
+        var botEdgeSum = 0.0
+        var botEdgeCnt = 0
+        var warmSkinPixels = 0
+        var botPixels = 0
+        for y in 0..<botRows {
+            let rowOff = y * gw
+            for x in 4..<(gw - 4) {
+                let p = (rowOff + x) * 4
+                let r = Double(barrierRgbaScratch[p])
+                let g = Double(barrierRgbaScratch[p + 1])
+                let b = Double(barrierRgbaScratch[p + 2])
+                if r >= 75.0 && (r - g) >= 16.0 && (r - b) >= 18.0 {
+                    warmSkinPixels += 1
+                }
+                botPixels += 1
+                if x + 1 < gw - 4 && y + 1 < botRows {
+                    let v = Double(luma[rowOff + x])
+                    let gx = abs(Double(luma[rowOff + x + 1]) - v)
+                    let gy = abs(Double(luma[(y + 1) * gw + x]) - v)
+                    botEdgeSum += (gx + gy) * 0.5
+                    botEdgeCnt += 1
+                }
+            }
+        }
+        let botEdge = botEdgeCnt > 0 ? botEdgeSum / Double(botEdgeCnt) : 99.0
+        let warmSkinRatio = botPixels > 0 ? Double(warmSkinPixels) / Double(botPixels) : 0.0
+        let bottomLensOccludedByFinger = !isDarkOrBlocked
+            && cEdge >= 6.0
+            && botEdge <= 3.8
+            && warmSkinRatio >= 0.58
+
         return VisualFrameMetrics(
             visualMotionPercent: (motionPct * 10.0).rounded() / 10.0,
             centerEdgeEnergy: (cEdge * 100.0).rounded() / 100.0,
             centerLumaStd: (cStd * 100.0).rounded() / 100.0,
             centerMeanLuma: cMean.rounded(),
             isDarkOrBlocked: isDarkOrBlocked,
+            bottomLensOccludedByFinger: bottomLensOccludedByFinger,
             timestamp: timestamp
         )
     }
@@ -1508,6 +1566,7 @@ final class YoloCoreMLDetector {
     private func snapshotStats() -> YoloPerformanceStats {
         busyLock.lock()
         let drops = droppedFramesCount
+        let dMs = depthInferEmaMs
         busyLock.unlock()
 
         return YoloPerformanceStats(
@@ -1519,7 +1578,7 @@ final class YoloCoreMLDetector {
             yoloFps: (currentYoloFps * 10).rounded() / 10,
             avgInferenceMs: (currentAvgInferMs * 10).rounded() / 10,
             worstInferenceMs: (currentWorstInferMs * 10).rounded() / 10,
-            depthAvgInferMs: (depthInferEmaMs * 10).rounded() / 10,
+            depthAvgInferMs: (dMs * 10).rounded() / 10,
             droppedFrames: drops,
             rawTopDetectionsSummary: latestRawTopSummary
         )
