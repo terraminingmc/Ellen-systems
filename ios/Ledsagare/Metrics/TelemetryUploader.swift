@@ -63,7 +63,7 @@ final class TelemetryUploader {
         let lastSample = summary.recentSamples.last
         let recentEventTrail = summary.recentEvents
             .suffix(6)
-            .map { "\($0.type)(\($0.detail.prefix(24)))" }
+            .map { "\($0.type)(\($0.detail.prefix(48)))" }
             .joined(separator: "; ")
 
         let stageText = "v\(summary.buildVersion) \(summary.deviceModel) th=\(summary.thermalPeak) bat=\(summary.batteryEndPct)% dur=\(Int(summary.durationSec))s"
@@ -87,7 +87,7 @@ final class TelemetryUploader {
             detectionsCount: summary.stopTestCount,
             topObjectText: String(topObjectText.prefix(100)),
             motionText: String(motionText.prefix(100)),
-            errorText: String(recentEventTrail.prefix(300))
+            errorText: String(recentEventTrail.prefix(380))
         )
 
         var request = URLRequest(url: url)

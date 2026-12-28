@@ -217,8 +217,15 @@ final class GuideCoordinator: ObservableObject {
 
     /// Standalone speaker diagnostic test without camera or VoiceProcessingIO.
     func testStandaloneSpeaker() {
+        if !isActive && metrics.buildSummary() == nil {
+            metrics.beginSession(hasLiDAR: stateMachine.hasLiDAR)
+            stateMachine.hasMetricsData = true
+        }
         audioEngine.triggerStartHaptic()
         audioEngine.playStandaloneSpeakerTest()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak self] in
+            self?.flushTelemetry(includeSnapshot: false)
+        }
     }
 
     func copyMetricsToClipboard() {

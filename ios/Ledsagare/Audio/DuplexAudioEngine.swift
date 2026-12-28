@@ -4,16 +4,18 @@ import UIKit
 
 /// Native iOS full-duplex audio engine using Apple's hardware VoiceProcessingIO (AEC) on BOTH input and output nodes,
 /// AVAudioSession .videoChat mode (built for camera + loudspeaker), config/interruption auto-recovery,
-/// PCM-rendered Swedish speech played inside AVAudioEngine, and an independent standalone speaker test.
+/// synchronous PCM extraction + linear resampling from AVSpeechSynthesizer.write() into AVAudioEngine,
+/// loudness peak verification, and automatic fallback to direct synthesizer / VoiceOver if PCM is silent.
 final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     private let audioEngine = AVAudioEngine()
     private let tonePlayerNode = AVAudioPlayerNode()
     private let speechPlayerNode = AVAudioPlayerNode()
     private var standalonePlayer: AVAudioPlayer?
+    private var standaloneSpeechPlayer: AVAudioPlayer?
 
     /// Synthesizer used to render Swedish speech into PCM buffers played directly inside AVAudioEngine (AEC-aware).
-    private let bufferSynthesizer = AVSpeechSynthesizer()
-    /// Fallback synthesizer that does NOT hijack our AVAudioSession if write() yields zero frames.
+    private var bufferSynthesizer = AVSpeechSynthesizer()
+    /// Fallback synthesizer sharing our active loudspeaker AVAudioSession (ignores hardware silent switch).
     private let directSynthesizer = AVSpeechSynthesizer()
 
     private let speechQueue = DispatchQueue(label: "se.ledsagare.audio.speech")
@@ -26,6 +28,7 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     private var areNodesAttached = false
     private var observersInstalled = false
     private var speechGeneration: UInt64 = 0
+    private var directDidStartCurrent = false
     private(set) var voiceProcessingEnabled = false
 
     var onMicLevel: ((Float) -> Void)?
@@ -34,7 +37,9 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     override init() {
         super.init()
         directSynthesizer.delegate = self
-        directSynthesizer.usesApplicationAudioSession = false
+        // Share our active .playAndRecord / .playback session so speech plays through loudspeaker
+        // and is NEVER muted by the physical Ring/Silent switch on iPhone 13 mini.
+        directSynthesizer.usesApplicationAudioSession = true
         stopHaptic.prepare()
         startHaptic.prepare()
         cautionHaptic.prepare()
@@ -72,7 +77,7 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             onAudioDiagnostic?("standalone_session_err", error.localizedDescription)
         }
 
-        if let wavData = Self.makeWavData(segments: [(523.25, 0.14, 0.80), (659.25, 0.14, 0.85), (783.99, 0.22, 0.90)], sampleRate: 44_100) {
+        if let wavData = Self.makeToneWavData(segments: [(523.25, 0.14, 0.80), (659.25, 0.14, 0.85), (783.99, 0.22, 0.90)], sampleRate: 44_100) {
             do {
                 let player = try AVAudioPlayer(data: wavData)
                 player.volume = 1.0
@@ -85,10 +90,77 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             }
         }
 
+        // Synthesize Swedish voice synchronously to WAV and play on the exact same AVAudioPlayer path as the chime.
+        let phrase = "Högtalartest utan kamera fungerar."
+        let (utterance, voiceLabel) = makeSwedishUtterance(text: phrase, urgent: true)
+        var collectedSamples: [Float] = []
+        var srcSampleRate: Int = 22_050
+        var maxPeak: Float = 0
+        var didComplete = false
+
+        if bufferSynthesizer.isSpeaking {
+            bufferSynthesizer.stopSpeaking(at: .immediate)
+            bufferSynthesizer = AVSpeechSynthesizer()
+        }
+        if directSynthesizer.isSpeaking {
+            directSynthesizer.stopSpeaking(at: .immediate)
+        }
+
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
             guard let self, !self.isRunning else { return }
-            self.directSynthesizer.stopSpeaking(at: .immediate)
-            self.directSynthesizer.speak(self.makeSwedishUtterance(text: "Högtalartest utan kamera fungerar.", urgent: true))
+            self.bufferSynthesizer.write(utterance) { [weak self] buffer in
+                guard let self, let pcm = buffer as? AVAudioPCMBuffer else { return }
+                if pcm.frameLength == 0 {
+                    self.speechQueue.async {
+                        guard !didComplete else { return }
+                        didComplete = true
+                        let samplesSnapshot = collectedSamples
+                        let srSnapshot = srcSampleRate
+                        let pkSnapshot = maxPeak
+                        DispatchQueue.main.async {
+                            guard !self.isRunning else { return }
+                            if pkSnapshot >= 0.002,
+                               let wav = Self.makePcmWavData(samples: samplesSnapshot, sampleRate: srSnapshot, gain: 1.65) {
+                                do {
+                                    let sp = try AVAudioPlayer(data: wav)
+                                    sp.volume = 1.0
+                                    sp.prepareToPlay()
+                                    let ok = sp.play()
+                                    self.standaloneSpeechPlayer = sp
+                                    self.onAudioDiagnostic?("standalone_voice_wav", "ok=\(ok) pk=\(String(format: "%.3f", pkSnapshot)) v=\(voiceLabel)")
+                                    return
+                                } catch {
+                                    self.onAudioDiagnostic?("standalone_voice_err", error.localizedDescription)
+                                }
+                            }
+                            self.onAudioDiagnostic?("standalone_voice_fallback", "pk=\(String(format: "%.4f", pkSnapshot)) v=\(voiceLabel)")
+                            self.speakDirectFallback(text: phrase, urgent: true)
+                        }
+                    }
+                    return
+                }
+
+                // Extract synchronously inside callback before Apple reuses buffer memory
+                let extracted = Self.extractMonoFloatSamplesSynchronously(from: pcm)
+                let chunkSR = max(8_000, Int(pcm.format.sampleRate.rounded()))
+                self.speechQueue.async {
+                    guard !didComplete, !extracted.samples.isEmpty else { return }
+                    srcSampleRate = chunkSR
+                    maxPeak = max(maxPeak, extracted.peak)
+                    collectedSamples.append(contentsOf: extracted.samples)
+                }
+            }
+
+            // Guard if write() never returns chunks within 1.5s
+            self.speechQueue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, !didComplete else { return }
+                didComplete = true
+                DispatchQueue.main.async {
+                    guard !self.isRunning else { return }
+                    self.onAudioDiagnostic?("standalone_voice_timeout", "v=\(voiceLabel)")
+                    self.speakDirectFallback(text: phrase, urgent: true)
+                }
+            }
         }
     }
 
@@ -96,6 +168,8 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         if isRunning { return }
         standalonePlayer?.stop()
         standalonePlayer = nil
+        standaloneSpeechPlayer?.stop()
+        standaloneSpeechPlayer = nil
 
         try configureAudioSession()
         try buildAndStartGraph()
@@ -103,7 +177,8 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
 
         let hwInFormat = audioEngine.inputNode.outputFormat(forBus: 0)
         let session = AVAudioSession.sharedInstance()
-        let routeDetail = "\(currentAudioRouteDescription()) inSR=\(Int(hwInFormat.sampleRate)) outSR=\(Int(renderFormat.sampleRate)) mode=\(session.mode.rawValue) eng=\(audioEngine.isRunning)"
+        let (_, voiceLabel) = selectBestSwedishVoice()
+        let routeDetail = "\(currentAudioRouteDescription()) inSR=\(Int(hwInFormat.sampleRate)) outSR=\(Int(renderFormat.sampleRate)) mode=\(session.mode.rawValue) eng=\(audioEngine.isRunning) v=\(voiceLabel)"
         onAudioDiagnostic?("audio_route", routeDetail)
     }
 
@@ -140,6 +215,8 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     /// Instant local Swedish voice feedback (100% offline).
+    /// Synchronously extracts & resamples PCM inside AVSpeechSynthesizer.write() so Apple's temporary buffer
+    /// is never read after reuse, logs real peak loudness, and falls back cleanly if PCM is silent.
     func speakLocal(_ text: String, urgent: Bool, delaySeconds: TimeInterval = 0) {
         let execute: () -> Void = { [weak self] in
             guard let self else { return }
@@ -148,38 +225,48 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             self.speechQueue.sync {
                 self.speechGeneration &+= 1
                 gen = self.speechGeneration
+                if self.isRunning && (urgent || self.speechPlayerNode.isPlaying) {
+                    self.speechPlayerNode.stop()
+                    if self.audioEngine.isRunning {
+                        self.speechPlayerNode.play()
+                    }
+                }
             }
 
             if self.isRunning && !self.audioEngine.isRunning {
                 self.recoverEngineIfNeeded(reason: "speakLocal_stopped")
             }
 
-            if urgent || self.speechPlayerNode.isPlaying {
-                self.speechPlayerNode.stop()
-                if self.isRunning && self.audioEngine.isRunning {
-                    self.speechPlayerNode.play()
-                }
+            if self.bufferSynthesizer.isSpeaking {
+                self.bufferSynthesizer.stopSpeaking(at: .immediate)
+                self.bufferSynthesizer = AVSpeechSynthesizer()
             }
-            self.bufferSynthesizer.stopSpeaking(at: .immediate)
-            self.directSynthesizer.stopSpeaking(at: .immediate)
+            if self.directSynthesizer.isSpeaking {
+                self.directSynthesizer.stopSpeaking(at: .immediate)
+            }
 
-            self.onAudioDiagnostic?("speech_queued", "urgent=\(urgent) eng=\(self.audioEngine.isRunning) text=\(text.prefix(36))")
+            let (utterance, voiceLabel) = self.makeSwedishUtterance(text: text, urgent: urgent)
+            self.onAudioDiagnostic?("speech_queued", "urg=\(urgent) eng=\(self.audioEngine.isRunning) v=\(voiceLabel) txt=\(text.prefix(24))")
 
             guard self.isRunning else {
                 self.speakDirectFallback(text: text, urgent: urgent)
                 return
             }
 
-            let utterance = self.makeSwedishUtterance(text: text, urgent: urgent)
             let targetFmt = self.renderFormat
+            let timeoutSec: TimeInterval = urgent ? 0.85 : 1.35
+
+            // State protected by speechQueue
             var totalFramesScheduled: Int = 0
+            var maxSrcPeak: Float = 0
+            var maxOutPeak: Float = 0
             var didReportStart = false
             var didFallback = false
 
-            self.speechQueue.asyncAfter(deadline: .now() + 0.65) { [weak self] in
+            self.speechQueue.asyncAfter(deadline: .now() + timeoutSec) { [weak self] in
                 guard let self, self.speechGeneration == gen, totalFramesScheduled == 0, !didFallback else { return }
                 didFallback = true
-                self.onAudioDiagnostic?("speech_fallback_direct", String(text.prefix(32)))
+                self.onAudioDiagnostic?("speech_fallback_timeout", "v=\(voiceLabel) txt=\(text.prefix(24))")
                 DispatchQueue.main.async {
                     self.speakDirectFallback(text: text, urgent: urgent)
                 }
@@ -187,34 +274,55 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
 
             self.bufferSynthesizer.write(utterance) { [weak self] buffer in
                 guard let self else { return }
+                guard let pcm = buffer as? AVAudioPCMBuffer else { return }
+
+                // CRITICAL: Read & resample samples SYNCHRONOUSLY right here inside the write() callback
+                // BEFORE returning, because AVSpeechSynthesizer reuses/clears `buffer` immediately after return!
+                if pcm.frameLength == 0 {
+                    self.speechQueue.async {
+                        guard self.speechGeneration == gen, self.isRunning, !didFallback else { return }
+                        self.onAudioDiagnostic?(
+                            "speech_pcm_done",
+                            "fr=\(totalFramesScheduled) sPk=\(String(format: "%.3f", maxSrcPeak)) oPk=\(String(format: "%.3f", maxOutPeak)) eng=\(self.audioEngine.isRunning) pl=\(self.speechPlayerNode.isPlaying)"
+                        )
+                        if totalFramesScheduled == 0 || maxSrcPeak < 0.002 {
+                            didFallback = true
+                            self.onAudioDiagnostic?("speech_pcm_silent", "sPk=\(String(format: "%.4f", maxSrcPeak)) v=\(voiceLabel)")
+                            DispatchQueue.main.async {
+                                self.speakDirectFallback(text: text, urgent: urgent)
+                            }
+                        }
+                    }
+                    return
+                }
+
+                let resampled = Self.convertSynchronouslyToRenderFormat(pcm, targetFormat: targetFmt, gain: 1.65)
+                let srcSR = Int(pcm.format.sampleRate.rounded())
+
                 self.speechQueue.async {
                     guard self.speechGeneration == gen, self.isRunning, !didFallback else { return }
-                    guard let pcm = buffer as? AVAudioPCMBuffer else { return }
+                    guard let resampled else { return }
 
-                    if pcm.frameLength == 0 {
-                        if totalFramesScheduled > 0 {
-                            self.onAudioDiagnostic?("speech_pcm_done", "frames=\(totalFramesScheduled) eng=\(self.audioEngine.isRunning)")
-                        }
-                        return
-                    }
+                    totalFramesScheduled += Int(resampled.buffer.frameLength)
+                    maxSrcPeak = max(maxSrcPeak, resampled.srcPeak)
+                    maxOutPeak = max(maxOutPeak, resampled.outPeak)
 
-                    guard let converted = Self.convertToRenderFormat(pcm, targetFormat: targetFmt) else {
-                        return
-                    }
-
-                    totalFramesScheduled += Int(converted.frameLength)
                     if !didReportStart {
                         didReportStart = true
-                        self.onAudioDiagnostic?("speech_pcm_started", "srcSR=\(Int(pcm.format.sampleRate)) eng=\(self.audioEngine.isRunning) text=\(text.prefix(20))")
+                        self.onAudioDiagnostic?(
+                            "speech_pcm_started",
+                            "sr=\(srcSR) fmt=\(resampled.fmtTag) sPk=\(String(format: "%.3f", resampled.srcPeak)) oPk=\(String(format: "%.3f", resampled.outPeak)) eng=\(self.audioEngine.isRunning)"
+                        )
                     }
 
+                    guard resampled.buffer.format == self.renderFormat else { return }
                     if !self.audioEngine.isRunning {
                         try? self.audioEngine.start()
                     }
                     if !self.speechPlayerNode.isPlaying {
                         self.speechPlayerNode.play()
                     }
-                    self.speechPlayerNode.scheduleBuffer(converted, at: nil, options: [], completionHandler: nil)
+                    self.speechPlayerNode.scheduleBuffer(resampled.buffer, at: nil, options: [], completionHandler: nil)
                 }
             }
         }
@@ -394,6 +502,9 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             try configureAudioSession()
             if !audioEngine.isRunning {
                 try buildAndStartGraph()
+            } else {
+                if !tonePlayerNode.isPlaying { tonePlayerNode.play() }
+                if !speechPlayerNode.isPlaying { speechPlayerNode.play() }
             }
             onAudioDiagnostic?("audio_recovered", "reason=\(reason) eng=\(audioEngine.isRunning)")
         } catch {
@@ -401,18 +512,52 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    private func makeSwedishUtterance(text: String, urgent: Bool) -> AVSpeechUtterance {
+    /// Selects a guaranteed local Swedish voice (prefers bundled compact/default sv-SE such as Alva).
+    private func selectBestSwedishVoice() -> (voice: AVSpeechSynthesisVoice?, label: String) {
+        let allSv = AVSpeechSynthesisVoice.speechVoices().filter {
+            $0.language.lowercased().hasPrefix("sv")
+        }
+        let chosen =
+            allSv.first(where: { $0.language.lowercased() == "sv-se" && $0.quality == .default })
+            ?? allSv.first(where: { $0.language.lowercased() == "sv-se" })
+            ?? allSv.first
+            ?? AVSpeechSynthesisVoice(language: "sv-SE")
+
+        if let chosen {
+            return (chosen, "\(chosen.name)(q\(chosen.quality.rawValue),n\(allSv.count))")
+        }
+        return (nil, "nil(n\(allSv.count))")
+    }
+
+    private func makeSwedishUtterance(text: String, urgent: Bool) -> (AVSpeechUtterance, String) {
         let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(language: "sv-SE")
+        let (voice, label) = selectBestSwedishVoice()
+        utterance.voice = voice
         utterance.rate = urgent ? 0.54 : 0.49
         utterance.pitchMultiplier = urgent ? 1.04 : 1.0
         utterance.volume = 1.0
-        return utterance
+        utterance.prefersAssistiveTechnologySettings = false
+        return (utterance, label)
     }
 
     private func speakDirectFallback(text: String, urgent: Bool) {
-        let utterance = makeSwedishUtterance(text: text, urgent: urgent)
+        let (utterance, _) = makeSwedishUtterance(text: text, urgent: urgent)
+        directDidStartCurrent = false
+        if directSynthesizer.isSpeaking {
+            directSynthesizer.stopSpeaking(at: .immediate)
+        }
         directSynthesizer.speak(utterance)
+
+        // Last-resort VoiceOver safety announcement ONLY if directSynthesizer also fails to start within 0.6s
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, !self.directDidStartCurrent, UIAccessibility.isVoiceOverRunning else { return }
+            self.onAudioDiagnostic?("speech_vo_fallback", String(text.prefix(24)))
+            let attr = NSAttributedString(
+                string: text,
+                attributes: [.accessibilitySpeechQueueAnnouncement: false]
+            )
+            UIAccessibility.post(notification: .announcement, argument: attr)
+        }
     }
 
     private func playToneSequence(_ segments: [(freqHz: Double, durationSec: Double, gain: Float)], label: String) {
@@ -456,39 +601,148 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         onAudioDiagnostic?("tone_played", "\(label) sr=\(Int(sampleRate)) eng=\(audioEngine.isRunning) pl=\(tonePlayerNode.isPlaying)")
     }
 
-    private static func convertToRenderFormat(_ source: AVAudioPCMBuffer, targetFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
-        if source.format == targetFormat {
-            return source
-        }
-        guard let converter = AVAudioConverter(from: source.format, to: targetFormat) else {
-            return nil
-        }
-        let ratio = targetFormat.sampleRate / max(1.0, source.format.sampleRate)
-        let capacity = AVAudioFrameCount(ceil(Double(source.frameLength) * ratio)) + 64
-        guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
-            return nil
-        }
+    // MARK: - Synchronous PCM Extraction & Resampling (Zero Buffer-Reuse Races)
 
-        var didProvide = false
-        var convError: NSError?
-        let status = converter.convert(to: output, error: &convError) { _, outStatus in
-            if didProvide {
-                outStatus.pointee = .endOfStream
-                return nil
-            }
-            didProvide = true
-            outStatus.pointee = .haveData
-            return source
-        }
-        if status == .error || output.frameLength == 0 {
-            return nil
-        }
-        return output
+    private struct ExtractedMonoSamples {
+        let samples: [Float]
+        let peak: Float
+        let fmtTag: String
     }
 
-    /// Generates an uncompressed 16-bit mono PCM WAV in memory for standalone AVAudioPlayer testing.
-    private static func makeWavData(segments: [(freqHz: Double, durationSec: Double, gain: Float)], sampleRate: Int) -> Data? {
-        var samples: [Int16] = []
+    private static func extractMonoFloatSamplesSynchronously(from source: AVAudioPCMBuffer) -> ExtractedMonoSamples {
+        let frameCount = Int(source.frameLength)
+        guard frameCount > 0 else {
+            return ExtractedMonoSamples(samples: [], peak: 0, fmtTag: "empty")
+        }
+        let stride = source.format.isInterleaved ? max(1, Int(source.format.channelCount)) : 1
+        var samples = [Float](repeating: 0, count: frameCount)
+        var peak: Float = 0
+
+        if let fData = source.floatChannelData?[0] {
+            for i in 0..<frameCount {
+                let v = fData[i * stride]
+                samples[i] = v
+                let a = abs(v)
+                if a > peak { peak = a }
+            }
+            return ExtractedMonoSamples(samples: samples, peak: peak, fmtTag: "f32")
+        }
+
+        if let i16Data = source.int16ChannelData?[0] {
+            for i in 0..<frameCount {
+                let v = Float(i16Data[i * stride]) / 32768.0
+                samples[i] = v
+                let a = abs(v)
+                if a > peak { peak = a }
+            }
+            return ExtractedMonoSamples(samples: samples, peak: peak, fmtTag: "i16")
+        }
+
+        if let i32Data = source.int32ChannelData?[0] {
+            for i in 0..<frameCount {
+                let v = Float(i32Data[i * stride]) / 2147483648.0
+                samples[i] = v
+                let a = abs(v)
+                if a > peak { peak = a }
+            }
+            return ExtractedMonoSamples(samples: samples, peak: peak, fmtTag: "i32")
+        }
+
+        // Exotic format (e.g. Float16): synchronous AVAudioConverter fallback inside callback
+        if let floatFmt = AVAudioFormat(standardFormatWithSampleRate: source.format.sampleRate, channels: 1),
+           let converter = AVAudioConverter(from: source.format, to: floatFmt),
+           let converted = AVAudioPCMBuffer(pcmFormat: floatFmt, frameCapacity: source.frameLength + 32) {
+            var provided = false
+            var convErr: NSError?
+            let status = converter.convert(to: converted, error: &convErr) { _, outStatus in
+                if provided {
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                provided = true
+                outStatus.pointee = .haveData
+                return source
+            }
+            if status != .error, let fData = converted.floatChannelData?[0] {
+                let n = Int(converted.frameLength)
+                var convSamples = [Float](repeating: 0, count: n)
+                for i in 0..<n {
+                    let v = fData[i]
+                    convSamples[i] = v
+                    let a = abs(v)
+                    if a > peak { peak = a }
+                }
+                return ExtractedMonoSamples(samples: convSamples, peak: peak, fmtTag: "conv")
+            }
+        }
+
+        return ExtractedMonoSamples(samples: [], peak: 0, fmtTag: "unk\(source.format.commonFormat.rawValue)")
+    }
+
+    private struct ResampledBufferResult {
+        let buffer: AVAudioPCMBuffer
+        let srcPeak: Float
+        let outPeak: Float
+        let fmtTag: String
+    }
+
+    private static func convertSynchronouslyToRenderFormat(
+        _ source: AVAudioPCMBuffer,
+        targetFormat: AVAudioFormat,
+        gain: Float
+    ) -> ResampledBufferResult? {
+        let extracted = extractMonoFloatSamplesSynchronously(from: source)
+        let inCount = extracted.samples.count
+        guard inCount > 0 else { return nil }
+
+        let srcSR = max(8_000.0, source.format.sampleRate)
+        let dstSR = max(8_000.0, targetFormat.sampleRate)
+        let ratio = dstSR / srcSR
+        let outCount = max(1, Int((Double(inCount) * ratio).rounded()))
+
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: AVAudioFrameCount(outCount)),
+              let dst = outBuf.floatChannelData?[0]
+        else { return nil }
+
+        outBuf.frameLength = AVAudioFrameCount(outCount)
+        let src = extracted.samples
+        var outPeak: Float = 0
+
+        if abs(dstSR - srcSR) < 1.0 {
+            let n = min(inCount, outCount)
+            for i in 0..<n {
+                let v = max(-0.95, min(0.95, src[i] * gain))
+                dst[i] = v
+                let a = abs(v)
+                if a > outPeak { outPeak = a }
+            }
+        } else {
+            let step = srcSR / dstSR
+            let maxIdx = inCount - 1
+            for i in 0..<outCount {
+                let pos = Double(i) * step
+                let idx0 = min(maxIdx, Int(pos))
+                let idx1 = min(maxIdx, idx0 + 1)
+                let frac = Float(pos - Double(idx0))
+                let interp = src[idx0] + (src[idx1] - src[idx0]) * frac
+                let v = max(-0.95, min(0.95, interp * gain))
+                dst[i] = v
+                let a = abs(v)
+                if a > outPeak { outPeak = a }
+            }
+        }
+
+        return ResampledBufferResult(
+            buffer: outBuf,
+            srcPeak: extracted.peak,
+            outPeak: outPeak,
+            fmtTag: extracted.fmtTag
+        )
+    }
+
+    /// Generates an uncompressed 16-bit mono PCM WAV in memory from sine tone segments.
+    private static func makeToneWavData(segments: [(freqHz: Double, durationSec: Double, gain: Float)], sampleRate: Int) -> Data? {
+        var samples: [Float] = []
         for seg in segments {
             let count = Int(Double(sampleRate) * seg.durationSec)
             let fadeFrames = min(sampleRate / 200, count / 4)
@@ -502,13 +756,22 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                 let val: Float = seg.freqHz > 0
                     ? Float(sin(2.0 * Double.pi * seg.freqHz * Double(i) / Double(sampleRate))) * seg.gain * env
                     : 0
-                let clamped = max(-1.0, min(1.0, val))
-                samples.append(Int16(clamped * 32767.0))
+                samples.append(val)
             }
         }
-        guard !samples.isEmpty else { return nil }
+        return makePcmWavData(samples: samples, sampleRate: sampleRate, gain: 1.0)
+    }
 
-        let dataSize = UInt32(samples.count * 2)
+    /// Wraps mono Float32 samples into an uncompressed 16-bit PCM WAV Data for AVAudioPlayer.
+    private static func makePcmWavData(samples: [Float], sampleRate: Int, gain: Float) -> Data? {
+        guard !samples.isEmpty else { return nil }
+        var intSamples = [Int16](repeating: 0, count: samples.count)
+        for i in 0..<samples.count {
+            let clamped = max(-0.98, min(0.98, samples[i] * gain))
+            intSamples[i] = Int16(clamped * 32767.0)
+        }
+
+        let dataSize = UInt32(intSamples.count * 2)
         let riffSize = UInt32(36) + dataSize
         var data = Data()
         data.append(contentsOf: "RIFF".utf8)
@@ -533,7 +796,7 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         data.append(contentsOf: "data".utf8)
         var dSize = dataSize.littleEndian
         data.append(Data(bytes: &dSize, count: 4))
-        samples.withUnsafeBytes { rawBuf in
+        intSamples.withUnsafeBytes { rawBuf in
             data.append(contentsOf: rawBuf)
         }
         return data
@@ -542,6 +805,7 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     // MARK: - AVSpeechSynthesizerDelegate (fallback path)
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        directDidStartCurrent = true
         onAudioDiagnostic?("speech_direct_started", String(utterance.speechString.prefix(36)))
     }
 
