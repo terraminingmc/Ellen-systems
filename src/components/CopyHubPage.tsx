@@ -1,9 +1,9 @@
 import { useState } from "react";
 
-const DIRECT_IPA_URL =
-  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.1.4.ipa";
+const LATEST_IPA_URL =
+  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-latest.ipa";
 
-const ALTLOAD_DEEP_LINK = `altload://install?url=${encodeURIComponent(DIRECT_IPA_URL)}`;
+const ALTLOAD_DEEP_LINK = `altload://install?url=${encodeURIComponent(LATEST_IPA_URL)}`;
 
 function fallbackCopy(text: string): boolean {
   const textarea = document.createElement("textarea");
@@ -52,22 +52,22 @@ function speakStatus(message: string) {
 export function CopyHubPage() {
   const [copied, setCopied] = useState(false);
 
-  const handleCopyDirectIpa = async () => {
-    const ok = await copyTextReliably(DIRECT_IPA_URL);
+  const handleCopyLatestIpa = async () => {
+    const ok = await copyTextReliably(LATEST_IPA_URL);
     if (ok) {
       setCopied(true);
-      speakStatus("Klart! IPA-länken för version 0 punkt 1 punkt 4 är kopierad. Öppna AltLoad och välj Länk.");
+      speakStatus("Klart! Den fasta länken Ledsagare latest är kopierad. Klistra in en gång i Apple Genvägar.");
     }
   };
 
   return (
     <main className="min-h-dvh bg-black text-white px-5 py-8 flex flex-col gap-6 max-w-xl mx-auto justify-center">
-      <h1 className="text-2xl font-bold">Ledsagare 0.1.4 — AltLoad</h1>
+      <h1 className="text-2xl font-bold">Ledsagare — Fast uppdatering</h1>
 
       <p role="status" aria-live="assertive" className="text-lg font-semibold text-amber-300">
         {copied
-          ? "Kopierad! Öppna AltLoad → välj Länk → klistra in och installera 0.1.4."
-          : "Tryck på översta knappen för att öppna AltLoad direkt. Knappen under kopierar länken som reserv."}
+          ? "Kopierad! Klistra in den här fasta länken EN gång i din Siri-genväg i Apple Genvägar."
+          : "Samma fasta länk gäller alla framtida versioner. Översta knappen öppnar AltLoad direkt; knappen under kopierar länken till din Siri-genväg."}
       </p>
 
       <a
@@ -76,17 +76,17 @@ export function CopyHubPage() {
         rel="noreferrer"
         className="w-full min-h-32 px-6 py-5 rounded-2xl bg-emerald-400 text-black text-2xl font-extrabold text-left flex items-center active:scale-[0.98]"
       >
-        Öppna AltLoad och installera v0.1.4
+        Öppna AltLoad och uppdatera Ledsagare
       </a>
 
       <button
         type="button"
-        onClick={() => void handleCopyDirectIpa()}
+        onClick={() => void handleCopyLatestIpa()}
         className="w-full min-h-24 px-6 py-5 rounded-2xl bg-amber-300 text-black text-xl font-extrabold text-left active:scale-[0.98]"
       >
         {copied
-          ? "Kopierad! (Ledsagare 0.1.4)"
-          : "Kopiera IPA-länk (v0.1.4) som reserv"}
+          ? "Kopierad! (Fast Siri-genvägslänk)"
+          : "Kopiera fast länk till Siri-genväg (en gång)"}
       </button>
     </main>
   );

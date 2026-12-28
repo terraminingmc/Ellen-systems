@@ -86,6 +86,8 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
     }
 
     private func configureCaptureSession() throws {
+        // CRITICAL: Never let AVCaptureSession hijack AVAudioSession underneath AVAudioEngine VoiceProcessingIO!
+        captureSession.automaticallyConfiguresApplicationAudioSession = false
         captureSession.beginConfiguration()
         defer { captureSession.commitConfiguration() }
 

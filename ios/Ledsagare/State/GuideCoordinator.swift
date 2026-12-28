@@ -215,6 +215,12 @@ final class GuideCoordinator: ObservableObject {
         }
     }
 
+    /// Standalone speaker diagnostic test without camera or VoiceProcessingIO.
+    func testStandaloneSpeaker() {
+        audioEngine.triggerStartHaptic()
+        audioEngine.playStandaloneSpeakerTest()
+    }
+
     func copyMetricsToClipboard() {
         let report = metrics.buildClipboardReport()
         UIPasteboard.general.string = report

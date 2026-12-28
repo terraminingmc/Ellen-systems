@@ -28,7 +28,7 @@ struct ContentView: View {
 
                 // Hardware verification summary for Phase 1 benchmark on iPhone 13 mini
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Hårdvarukontroll (v0.1.4)")
+                    Text("Hårdvarukontroll (v0.1.5)")
                         .font(.subheadline.bold())
                         .foregroundColor(.yellow)
 
@@ -55,7 +55,7 @@ struct ContentView: View {
                     Text(coordinator.isActive ? "Stoppa Ledsagare" : "Starta Ledsagare")
                         .font(.title.bold())
                         .foregroundColor(.black)
-                        .frame(maxWidth: .infinity, minHeight: 100)
+                        .frame(maxWidth: .infinity, minHeight: 96)
                         .background(coordinator.isActive ? Color.orange : Color.green)
                         .cornerRadius(22)
                 }
@@ -69,7 +69,7 @@ struct ContentView: View {
                     Text("Testa lokalt stopp och vibration")
                         .font(.headline.bold())
                         .foregroundColor(.white)
-                        .frame(maxWidth: .infinity, minHeight: 60)
+                        .frame(maxWidth: .infinity, minHeight: 58)
                         .background(coordinator.isActive ? Color.red : Color.gray.opacity(0.4))
                         .cornerRadius(16)
                 }
@@ -77,20 +77,19 @@ struct ContentView: View {
                 .accessibilityLabel("Testa lokalt stopp och vibration")
                 .accessibilityHint("Spelar upp Stanna lokalt med dubbel vibration")
 
-                // Copy offline metrics summary for pasting into chat
+                // Standalone plain speaker test (without camera or VoiceProcessingIO)
                 Button(action: {
-                    coordinator.copyMetricsToClipboard()
+                    coordinator.testStandaloneSpeaker()
                 }) {
-                    Text(coordinator.metricsCopiedRecently ? "Metrics kopierad!" : "Kopiera metrics")
+                    Text("Testa högtalare (utan kamera)")
                         .font(.headline.bold())
                         .foregroundColor(.black)
                         .frame(maxWidth: .infinity, minHeight: 56)
-                        .background(coordinator.stateMachine.hasMetricsData ? Color.yellow : Color.gray.opacity(0.4))
+                        .background(Color.yellow)
                         .cornerRadius(16)
                 }
-                .disabled(!coordinator.stateMachine.hasMetricsData)
-                .accessibilityLabel(coordinator.metricsCopiedRecently ? "Metrics kopierad" : "Kopiera metrics")
-                .accessibilityHint("Kopierar mätdata från kameran, ekosläckning, värme och stopptester till urklipp")
+                .accessibilityLabel("Testa högtalare utan kamera")
+                .accessibilityHint("Spelar en enkel melodi och röst utan ekosläckning för att testa högtalaren")
             }
             .padding(20)
             .background(Color.black.ignoresSafeArea())
