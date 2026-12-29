@@ -108,7 +108,7 @@ jobs:
   build-ipa:
     name: Build Unsigned Ledsagare IPA
     needs: export-coreml
-    runs-on: macos-15
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout repository
@@ -123,8 +123,15 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen (fast prebuilt binary)
+        run: |
+          if curl -fsSL -L "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o "$RUNNER_TEMP/xcodegen.zip"; then
+            unzip -q -o "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+            chmod +x "$RUNNER_TEMP/xcodegen/bin/xcodegen"
+            echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          else
+            brew install xcodegen
+          fi
 
       - name: Generate Xcode project
         working-directory: ios
