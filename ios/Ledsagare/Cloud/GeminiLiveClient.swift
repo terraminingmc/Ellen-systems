@@ -27,9 +27,23 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var pingTimer: DispatchSourceTimer?
     private var reconnectWorkItem: DispatchWorkItem?
 
+    private let stateLock = NSLock()
+    private var _isReady = false
+
     private var desiredConnected = false
     private var activeSessionId = ""
-    private var isReady = false
+    private var isReady: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _isReady
+        }
+        set {
+            stateLock.lock()
+            _isReady = newValue
+            stateLock.unlock()
+        }
+    }
     private var isReconnectAttempt = false
     private var reconnectBackoffStep = 0
     private var audioStreamOpen = false
@@ -45,7 +59,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     var onTurnComplete: (() -> Void)?
     var onInterrupted: (() -> Void)?
     var onStairsDownAlert: ((String) -> Void)?
-    var onToolCall: ((String, String) -> Void)?
+    var onBookmarkCaptured: ((String) -> Void)?
+    var onGoAway: (() -> Void)?
+    var onToolCall: ((String, String, [String: Any]) -> Void)?
     var onDiagnostic: ((String, String) -> Void)?
 
     init(baseWsUrl: String = "wss://remix-ledsagare-1-1-2361.ai.studio/live") {
@@ -53,8 +69,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         super.init()
     }
 
+    /// Lock-protected non-blocking read (<0.001 ms) — never blocks MainActor or micEmitQueue on `queue.sync`!
     var isLiveReady: Bool {
-        queue.sync { isReady }
+        isReady
     }
 
     func connect(sessionId: String) {
@@ -66,6 +83,15 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             self.reconnectBackoffStep = 0
             self.turnsCompletedCount = 0
             self.openSocketLocked(isReconnect: false)
+        }
+    }
+
+    /// Proactively rotates the WebSocket session before Gemini Live's 10-minute goAway deadline expires.
+    func rotateSessionCleanly() {
+        queue.async { [weak self] in
+            guard let self, self.desiredConnected else { return }
+            self.reconnectBackoffStep = 0
+            self.openSocketLocked(isReconnect: true)
         }
     }
 
@@ -195,7 +221,11 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         isReconnectAttempt = isReconnect
 
         var comps = URLComponents(string: baseWsUrl)
-        var queryItems = [URLQueryItem(name: "sid", value: activeSessionId)]
+        var queryItems = [
+            URLQueryItem(name: "sid", value: activeSessionId),
+            URLQueryItem(name: "client", value: "ios"),
+            URLQueryItem(name: "duplex", value: "1")
+        ]
         if isReconnect {
             queryItems.append(URLQueryItem(name: "reconnect", value: "1"))
         }
@@ -293,9 +323,19 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
         case "tool_call":
             if let callId = json["callId"] as? String, let name = json["name"] as? String {
+                let args = (json["args"] as? [String: Any]) ?? [:]
                 onDiagnostic?("live_tool_call", name)
-                onToolCall?(callId, name)
+                onToolCall?(callId, name, args)
             }
+
+        case "bookmark_captured":
+            let note = (json["note"] as? String) ?? "Markering"
+            onDiagnostic?("live_bookmark", String(note.prefix(48)))
+            onBookmarkCaptured?(note)
+
+        case "session_go_away":
+            onDiagnostic?("live_go_away", "proactive_rotate")
+            onGoAway?()
 
         case "session_closed":
             let recoverable = (json["recoverable"] as? Bool) ?? true

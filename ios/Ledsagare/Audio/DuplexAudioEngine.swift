@@ -3,15 +3,127 @@ import Foundation
 import QuartzCore
 import UIKit
 
+/// Lock-protected circular Float32 PCM ring buffer for crash-proof, gapless, <1 ms-preemptible
+/// Layer 1 (Gemini Live) audio playback inside AVAudioEngine via AVAudioSourceNode.
+/// Never calls AVAudioPlayerNode.stop()/play()/scheduleBuffer(), completely eliminating iOS AVAudioEngine
+/// graph/disconnected-node NSExceptions and IO-thread deadlocks!
+private final class CloudPcmRingBuffer {
+    private let lock = NSLock()
+    private var storage: [Float]
+    private let capacity: Int
+    private var readIdx = 0
+    private var writeIdx = 0
+    private var count = 0
+    private var lastNonEmptyAt: Double = 0
+
+    init(capacitySamples: Int = 48_000 * 16) {
+        self.capacity = max(48_000, capacitySamples)
+        self.storage = [Float](repeating: 0, count: self.capacity)
+    }
+
+    var isPlayingOrDraining: Bool {
+        lock.lock()
+        let active = count > 0 || (lastNonEmptyAt > 0 && (CACurrentMediaTime() - lastNonEmptyAt) < 0.18)
+        lock.unlock()
+        return active
+    }
+
+    /// Hard <0.01 ms silence clear — safe to call from ANY thread (YOLO, main, WebSocket, or audio).
+    func clear() {
+        lock.lock()
+        readIdx = 0
+        writeIdx = 0
+        count = 0
+        lastNonEmptyAt = 0
+        lock.unlock()
+    }
+
+    /// Resamples incoming 24 kHz signed 16-bit LE mono PCM directly into the ring buffer at `targetSampleRate`.
+    func enqueueInt16Pcm24k(_ pcmData: Data, targetSampleRate: Double, gain: Float) {
+        let inCount = pcmData.count / 2
+        guard inCount > 0 else { return }
+
+        let srcSR: Double = 24_000.0
+        let dstSR = max(8_000.0, targetSampleRate)
+        let outCount = max(1, Int((Double(inCount) * (dstSR / srcSR)).rounded()))
+        let step = srcSR / dstSR
+        let maxIdx = inCount - 1
+
+        var temp = [Float](repeating: 0, count: outCount)
+        pcmData.withUnsafeBytes { rawBuf in
+            guard rawBuf.count >= inCount * 2 else { return }
+            for i in 0..<outCount {
+                let pos = Double(i) * step
+                let idx0 = min(maxIdx, Int(pos))
+                let idx1 = min(maxIdx, idx0 + 1)
+                let frac = Float(pos - Double(idx0))
+
+                let lo0 = rawBuf[idx0 * 2]
+                let hi0 = rawBuf[idx0 * 2 + 1]
+                let s0 = Float(Int16(bitPattern: UInt16(lo0) | (UInt16(hi0) << 8))) / 32768.0
+
+                let lo1 = rawBuf[idx1 * 2]
+                let hi1 = rawBuf[idx1 * 2 + 1]
+                let s1 = Float(Int16(bitPattern: UInt16(lo1) | (UInt16(hi1) << 8))) / 32768.0
+
+                let interp = s0 + (s1 - s0) * frac
+                temp[i] = max(-0.95, min(0.95, interp * gain))
+            }
+        }
+
+        lock.lock()
+        // If incoming audio exceeds free space, drop oldest unread audio rather than blocking or growing RAM
+        let freeSpace = capacity - count
+        if outCount > freeSpace {
+            let toDrop = min(count, outCount - freeSpace)
+            readIdx = (readIdx + toDrop) % capacity
+            count -= toDrop
+        }
+        let toWrite = min(outCount, capacity)
+        for i in 0..<toWrite {
+            storage[writeIdx] = temp[i]
+            writeIdx += 1
+            if writeIdx == capacity { writeIdx = 0 }
+        }
+        count += toWrite
+        lastNonEmptyAt = CACurrentMediaTime()
+        lock.unlock()
+    }
+
+    /// Real-time audio render pull (called by AVAudioSourceNode on CoreAudio render thread).
+    /// Uses tryLock() so it NEVER blocks the real-time audio render thread!
+    func pull(into dst: UnsafeMutablePointer<Float>, frameCount: Int) {
+        guard lock.try() else {
+            for i in 0..<frameCount { dst[i] = 0 }
+            return
+        }
+        let avail = min(frameCount, count)
+        for i in 0..<avail {
+            dst[i] = storage[readIdx]
+            readIdx += 1
+            if readIdx == capacity { readIdx = 0 }
+        }
+        if avail < frameCount {
+            for i in avail..<frameCount { dst[i] = 0 }
+        }
+        count -= avail
+        if avail > 0 {
+            lastNonEmptyAt = CACurrentMediaTime()
+        }
+        lock.unlock()
+    }
+}
+
 /// Native iOS full-duplex audio engine using Apple's hardware VoiceProcessingIO (AEC) on BOTH input and output nodes,
-/// AVAudioSession .videoChat mode (built for camera + loudspeaker), config/interruption auto-recovery,
-/// synchronous PCM extraction + linear resampling from AVSpeechSynthesizer.write() into AVAudioEngine,
-/// loudness peak verification, and automatic fallback to direct synthesizer / VoiceOver if PCM is silent.
+/// AVAudioSession .videoChat mode, crash-proof AVAudioSourceNode + ring buffer for Gemini Live 24 kHz voice,
+/// serialized engineQueue for all AVAudioEngine graph mutations, off-IO-thread 16 kHz mic streaming,
+/// and reliable local Swedish speech with automatic fallback.
 final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     private let audioEngine = AVAudioEngine()
     private let tonePlayerNode = AVAudioPlayerNode()
     private let speechPlayerNode = AVAudioPlayerNode()
-    private let cloudPlayerNode = AVAudioPlayerNode()
+    private var cloudSourceNode: AVAudioSourceNode?
+    private let cloudRingBuffer = CloudPcmRingBuffer()
     private var standalonePlayer: AVAudioPlayer?
     private var standaloneSpeechPlayer: AVAudioPlayer?
 
@@ -20,37 +132,55 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     /// Fallback synthesizer sharing our active loudspeaker AVAudioSession (ignores hardware silent switch).
     private let directSynthesizer = AVSpeechSynthesizer()
 
-    private let speechQueue = DispatchQueue(label: "se.ledsagare.audio.speech")
-    private let cloudStateLock = NSLock()
+    /// Single serial queue owning ALL AVAudioEngine graph mutations & AVAudioPlayerNode start/stop/schedule calls.
+    private let engineQueue = DispatchQueue(label: "se.ledsagare.audio.engine", qos: .userInteractive)
+    /// Dedicated background queue for 16 kHz microphone chunk delivery (keeps CoreAudio IO tap lock-free!).
+    private let micEmitQueue = DispatchQueue(label: "se.ledsagare.audio.mic", qos: .userInitiated)
+    private let speechQueue = DispatchQueue(label: "se.ledsagare.audio.speech", qos: .userInitiated)
+    private let stateLock = NSLock()
+
     private let stopHaptic = UIImpactFeedbackGenerator(style: .heavy)
     private let startHaptic = UINotificationFeedbackGenerator()
     private let cautionHaptic = UINotificationFeedbackGenerator()
 
     private var renderFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
     private var isRunning = false
+    private var isGraphConnected = false
     private var areNodesAttached = false
     private var observersInstalled = false
     private var speechGeneration: UInt64 = 0
     private var cloudPreemptGeneration: UInt64 = 0
-    private var cloudScheduledEndTime: Double = 0
     private var lastUrgentSpeechTime: Double = 0
+    private var localAudioPlayingUntil: Double = 0
     private var directDidStartCurrent = false
-    private(set) var voiceProcessingEnabled = false
+    private var _voiceProcessingEnabled = false
+    private var _isExternalAudioRoute = false
+    var voiceProcessingEnabled: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _voiceProcessingEnabled
+    }
 
-    // 16 kHz Int16 mono mic streaming resampler state (owned exclusively by inputNode tap thread)
+    /// True when audio is routed to Bluetooth smart glasses, AirPods, bone-conduction, or wired headphones
+    /// (zero phone-speaker-to-mic echo -> enables instant zero-barrier Full-Duplex conversation).
+    var isExternalHeadsetOrGlassesRoute: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isExternalAudioRoute
+    }
+
+    // 16 kHz Int16 mono mic streaming resampler state (owned exclusively by micEmitQueue!)
     private var micResampleAccum: [Int16] = []
     private var micResamplePhase: Double = 0
 
     var onMicLevel: ((Float) -> Void)?
-    /// Emits ~100 ms chunks of 16 kHz signed 16-bit LE mono PCM + chunk RMS for Gemini Live voice input.
+    /// Emits ~100 ms chunks of 16 kHz signed 16-bit LE mono PCM + chunk RMS on `micEmitQueue` (NEVER on IO thread!).
     var onMicPcm16kChunk: ((Data, Float) -> Void)?
     var onAudioDiagnostic: ((String, String) -> Void)?
 
     override init() {
         super.init()
         directSynthesizer.delegate = self
-        // Share our active .playAndRecord / .playback session so speech plays through loudspeaker
-        // and is NEVER muted by the physical Ring/Silent switch on iPhone 13 mini.
         directSynthesizer.usesApplicationAudioSession = true
         stopHaptic.prepare()
         startHaptic.prepare()
@@ -72,10 +202,62 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         return "\(routeStr) vol=\(volPct)%"
     }
 
-    /// Independent diagnostic chime + Swedish phrase using plain AVAudioPlayer (.playback),
-    /// with ZERO VoiceProcessingIO and ZERO AVCaptureSession, to verify speaker hardware & VoiceOver coexistence.
+    /// True while Gemini Live cloud voice audio is currently playing or draining from the ring buffer.
+    var isCloudAudioPlaying: Bool {
+        cloudRingBuffer.isPlayingOrDraining
+    }
+
+    /// True while a local chime, stop alert tone, or local Swedish speech is playing (plus short echo tail).
+    var isLocalAudioPlaying: Bool {
+        stateLock.lock()
+        let active = CACurrentMediaTime() < localAudioPlayingUntil
+        stateLock.unlock()
+        return active
+    }
+
+    /// Hard <0.01 ms preemption of Layer 1 (Gemini Live) cloud audio.
+    /// Completely lock-safe and crash-proof from ANY thread because it only resets the ring buffer indices!
+    func preemptCloudAudioImmediately() {
+        stateLock.lock()
+        cloudPreemptGeneration &+= 1
+        stateLock.unlock()
+        cloudRingBuffer.clear()
+    }
+
+    /// Enqueues incoming 24 kHz signed 16-bit LE mono PCM from Gemini Live into our hardware-AEC AVAudioSourceNode ring buffer.
+    /// Zero AVAudioPlayerNode calls -> zero disconnected-node or engine-stopped NSExceptions!
+    func playCloudPcm24k(_ pcmData: Data) {
+        guard pcmData.count >= 2 else { return }
+
+        stateLock.lock()
+        let running = isRunning
+        let gen = cloudPreemptGeneration
+        let targetSR = renderFormat.sampleRate
+        stateLock.unlock()
+        guard running else { return }
+
+        // Ensure engine is alive if iOS previously paused it during a route/config transition
+        if !audioEngine.isRunning {
+            engineQueue.async { [weak self] in
+                self?.recoverEngineLocked(reason: "cloud_pcm_stopped")
+            }
+        }
+
+        // Re-check preemption generation before writing into ring buffer
+        stateLock.lock()
+        let stillValid = isRunning && gen == cloudPreemptGeneration
+        stateLock.unlock()
+        guard stillValid else { return }
+
+        cloudRingBuffer.enqueueInt16Pcm24k(pcmData, targetSampleRate: targetSR, gain: 1.15)
+    }
+
+    /// Independent diagnostic chime + Swedish phrase using plain AVAudioPlayer (.playback).
     func playStandaloneSpeakerTest() {
-        guard !isRunning else {
+        stateLock.lock()
+        let running = isRunning
+        stateLock.unlock()
+        guard !running else {
             playStartChime()
             speakLocal("Högtalartest under aktiv session.", urgent: true)
             return
@@ -102,7 +284,6 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             }
         }
 
-        // Synthesize Swedish voice synchronously to WAV and play on the exact same AVAudioPlayer path as the chime.
         let phrase = "Högtalartest utan kamera fungerar."
         let (utterance, voiceLabel) = makeSwedishUtterance(text: phrase, urgent: true)
         var collectedSamples: [Float] = []
@@ -119,7 +300,12 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
-            guard let self, !self.isRunning else { return }
+            guard let self else { return }
+            self.stateLock.lock()
+            let stillStopped = !self.isRunning
+            self.stateLock.unlock()
+            guard stillStopped else { return }
+
             self.bufferSynthesizer.write(utterance) { [weak self] buffer in
                 guard let self, let pcm = buffer as? AVAudioPCMBuffer else { return }
                 if pcm.frameLength == 0 {
@@ -130,7 +316,6 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                         let srSnapshot = srcSampleRate
                         let pkSnapshot = maxPeak
                         DispatchQueue.main.async {
-                            guard !self.isRunning else { return }
                             if pkSnapshot >= 0.002,
                                let wav = Self.makePcmWavData(samples: samplesSnapshot, sampleRate: srSnapshot, gain: 1.65) {
                                 do {
@@ -152,7 +337,6 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                     return
                 }
 
-                // Extract synchronously inside callback before Apple reuses buffer memory
                 let extracted = Self.extractMonoFloatSamplesSynchronously(from: pcm)
                 let chunkSR = max(8_000, Int(pcm.format.sampleRate.rounded()))
                 self.speechQueue.async {
@@ -163,12 +347,10 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                 }
             }
 
-            // Guard if write() never returns chunks within 1.5s
             self.speechQueue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let self, !didComplete else { return }
                 didComplete = true
                 DispatchQueue.main.async {
-                    guard !self.isRunning else { return }
                     self.onAudioDiagnostic?("standalone_voice_timeout", "v=\(voiceLabel)")
                     self.speakDirectFallback(text: phrase, urgent: true)
                 }
@@ -177,21 +359,43 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func start() throws {
-        if isRunning { return }
-        standalonePlayer?.stop()
-        standalonePlayer = nil
-        standaloneSpeechPlayer?.stop()
-        standaloneSpeechPlayer = nil
+        var startError: Error?
+        engineQueue.sync {
+            stateLock.lock()
+            let alreadyRunning = isRunning
+            stateLock.unlock()
+            if alreadyRunning { return }
+            standalonePlayer?.stop()
+            standalonePlayer = nil
+            standaloneSpeechPlayer?.stop()
+            standaloneSpeechPlayer = nil
+            cloudRingBuffer.clear()
 
-        try configureAudioSession()
-        try buildAndStartGraph()
-        isRunning = true
+            micEmitQueue.sync {
+                micResampleAccum.removeAll(keepingCapacity: true)
+                micResamplePhase = 0
+            }
 
-        let hwInFormat = audioEngine.inputNode.outputFormat(forBus: 0)
-        let session = AVAudioSession.sharedInstance()
-        let (_, voiceLabel) = selectBestSwedishVoice()
-        let routeDetail = "\(currentAudioRouteDescription()) inSR=\(Int(hwInFormat.sampleRate)) outSR=\(Int(renderFormat.sampleRate)) mode=\(session.mode.rawValue) eng=\(audioEngine.isRunning) v=\(voiceLabel)"
-        onAudioDiagnostic?("audio_route", routeDetail)
+            do {
+                try configureAudioSession()
+                try buildAndStartGraphLocked()
+                stateLock.lock()
+                isRunning = true
+                localAudioPlayingUntil = CACurrentMediaTime() + 1.2
+                stateLock.unlock()
+
+                let hwInFormat = audioEngine.inputNode.outputFormat(forBus: 0)
+                let session = AVAudioSession.sharedInstance()
+                let (_, voiceLabel) = selectBestSwedishVoice()
+                let routeDetail = "\(currentAudioRouteDescription()) inSR=\(Int(hwInFormat.sampleRate)) outSR=\(Int(renderFormat.sampleRate)) mode=\(session.mode.rawValue) eng=\(audioEngine.isRunning) v=\(voiceLabel)"
+                onAudioDiagnostic?("audio_route", routeDetail)
+            } catch {
+                startError = error
+            }
+        }
+        if let startError {
+            throw startError
+        }
     }
 
     func stop() {
@@ -200,101 +404,102 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             speechGeneration &+= 1
             lastUrgentSpeechTime = 0
         }
-        bufferSynthesizer.stopSpeaking(at: .immediate)
-        directSynthesizer.stopSpeaking(at: .immediate)
+        DispatchQueue.main.async { [weak self] in
+            self?.bufferSynthesizer.stopSpeaking(at: .immediate)
+            self?.directSynthesizer.stopSpeaking(at: .immediate)
+        }
 
-        if isRunning {
-            tonePlayerNode.stop()
-            speechPlayerNode.stop()
-            cloudPlayerNode.stop()
-            audioEngine.inputNode.removeTap(onBus: 0)
-            audioEngine.stop()
+        engineQueue.sync {
+            stateLock.lock()
+            let wasRunning = isRunning
             isRunning = false
-        }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    }
+            isGraphConnected = false
+            localAudioPlayingUntil = 0
+            stateLock.unlock()
 
-    /// True while Gemini Live cloud voice audio is currently playing or draining (for echo tail protection).
-    var isCloudAudioPlaying: Bool {
-        cloudStateLock.lock()
-        defer { cloudStateLock.unlock() }
-        return CACurrentMediaTime() < cloudScheduledEndTime
-    }
-
-    /// Hard <1 ms preemption of Layer 1 (Gemini Live) cloud audio.
-    /// Guarantees local Layer 2/3 stop & caution alerts ALWAYS silence Gemini instantly with zero resume.
-    func preemptCloudAudioImmediately() {
-        cloudStateLock.lock()
-        cloudPreemptGeneration &+= 1
-        cloudScheduledEndTime = 0
-        if isRunning {
-            cloudPlayerNode.stop()
-            if audioEngine.isRunning {
-                cloudPlayerNode.play()
+            if wasRunning {
+                tonePlayerNode.stop()
+                speechPlayerNode.stop()
+                audioEngine.inputNode.removeTap(onBus: 0)
+                audioEngine.stop()
             }
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
-        cloudStateLock.unlock()
     }
 
-    /// Plays incoming 24 kHz signed 16-bit LE mono PCM from Gemini Live inside our hardware-AEC AVAudioEngine.
-    func playCloudPcm24k(_ pcmData: Data) {
-        guard isRunning, pcmData.count >= 2 else { return }
-
-        cloudStateLock.lock()
-        let gen = cloudPreemptGeneration
-        cloudStateLock.unlock()
-
-        if !audioEngine.isRunning {
-            DispatchQueue.main.async { [weak self] in
-                self?.recoverEngineIfNeeded(reason: "cloud_pcm_stopped")
-            }
-            return
-        }
-
-        let targetFmt = renderFormat
-        guard let buffer = Self.convertInt16Pcm24kToRenderFormat(pcmData, targetFormat: targetFmt, gain: 1.15) else {
-            return
-        }
-        let durationSec = Double(buffer.frameLength) / max(8_000.0, targetFmt.sampleRate)
-
-        cloudStateLock.lock()
-        defer { cloudStateLock.unlock() }
-        guard gen == cloudPreemptGeneration, isRunning, audioEngine.isRunning else {
-            return
-        }
-        let now = CACurrentMediaTime()
-        cloudScheduledEndTime = max(now, cloudScheduledEndTime) + durationSec
-
-        if !cloudPlayerNode.isPlaying {
-            cloudPlayerNode.play()
-        }
-        cloudPlayerNode.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+    /// Maps Swedish direction label ("till vänster", "framför", "till höger") to stereo pan [-0.82 ... +0.82].
+    static func panForDirectionSv(_ directionSv: String?) -> Float {
+        guard let dir = directionSv else { return 0.0 }
+        if dir.contains("vänster") { return -0.82 }
+        if dir.contains("höger") { return 0.82 }
+        return 0.0
     }
 
     /// Plays a clear ascending 2-tone chime through AVAudioEngine (always audible + AEC-cancelled).
     func playStartChime() {
-        playToneSequence([(660, 0.12, 0.75), (0, 0.04, 0.0), (880, 0.16, 0.82)], label: "start_chime")
+        markLocalAudioWindow(seconds: 0.75)
+        playToneSequence([(660, 0.12, 0.75), (0, 0.04, 0.0), (880, 0.16, 0.82)], label: "start_chime", pan: 0.0)
     }
 
-    /// Plays an unmistakable sharp double-beep through AVAudioEngine for acute stop alerts.
-    func playStopAlertTone() {
+    /// Plays an unmistakable sharp directional double-beep through AVAudioEngine for acute stop alerts.
+    func playStopAlertTone(pan: Float = 0.0) {
         preemptCloudAudioImmediately()
-        playToneSequence([(1100, 0.10, 0.92), (0, 0.05, 0.0), (1100, 0.14, 0.95)], label: "stop_alert_tone")
+        markLocalAudioWindow(seconds: 1.2)
+        playToneSequence([(1100, 0.10, 0.92), (0, 0.05, 0.0), (1100, 0.14, 0.95)], label: "stop_alert_tone", pan: pan)
+    }
+
+    /// Plays a subtle 55 ms directional stereo ping right before a caution announcement (left / center / right).
+    func playCautionPing(pan: Float = 0.0) {
+        markLocalAudioWindow(seconds: 0.18)
+        playToneSequence([(587.33, 0.055, 0.48)], label: "caution_ping", pan: pan)
+    }
+
+    /// Plays a crisp ascending double-pip confirming that voice dictation is actively listening in normal speaking volume.
+    func playDictationReadyPip() {
+        preemptCloudAudioImmediately()
+        markLocalAudioWindow(seconds: 0.24)
+        playToneSequence([(740, 0.05, 0.58), (0, 0.025, 0.0), (988, 0.07, 0.65)], label: "dictation_pip", pan: 0.0)
+    }
+
+    /// Plays a gentle, non-intrusive 3D stereo acoustic homing pulse ("Ljudfyr") guiding hand or body toward a requested object or open doorway.
+    /// Does NOT preempt speech; shifts stereo pan [-0.92...+0.92] and harmonic pitch [440...920 Hz] smoothly with centering and proximity.
+    func playFinderBeaconPing(pan: Float, centeredness: Float, proximity: Float) {
+        let c = max(0.0, min(1.0, centeredness))
+        let p = max(0.0, min(1.0, proximity))
+        if !isExternalHeadsetOrGlassesRoute {
+            markLocalAudioWindow(seconds: 0.07)
+        }
+        let freq = 440.0 + 340.0 * Double(c) + 140.0 * Double(p)
+        let amp: Float = 0.20 + 0.16 * c
+        let clampedPan = max(-0.92, min(0.92, pan))
+        playToneSequence([(freq, 0.038, amp)], label: "finder_ping", pan: clampedPan)
+    }
+
+    /// Plays a warm ascending stereo confirmation chord when the user reaches or locks onto the requested object.
+    func playFinderLockedChime(pan: Float = 0.0) {
+        markLocalAudioWindow(seconds: 0.35)
+        let clampedPan = max(-0.92, min(0.92, pan))
+        playToneSequence([(659.25, 0.07, 0.55), (0, 0.025, 0.0), (987.77, 0.11, 0.62)], label: "finder_locked", pan: clampedPan)
     }
 
     /// Plays a short descending tone when stopping the session.
     func playShutdownChime() {
         preemptCloudAudioImmediately()
-        playToneSequence([(660, 0.09, 0.65), (0, 0.03, 0.0), (440, 0.12, 0.65)], label: "shutdown_chime")
+        markLocalAudioWindow(seconds: 0.6)
+        playToneSequence([(660, 0.09, 0.65), (0, 0.03, 0.0), (440, 0.12, 0.65)], label: "shutdown_chime", pan: 0.0)
     }
 
-    /// Instant local Swedish voice feedback (100% offline).
-    /// Synchronously extracts & resamples PCM inside AVSpeechSynthesizer.write() so Apple's temporary buffer
-    /// is never read after reuse, logs real peak loudness, and falls back cleanly if PCM is silent.
-    func speakLocal(_ text: String, urgent: Bool, delaySeconds: TimeInterval = 0) {
+    /// Instant local Swedish voice feedback (100% offline) with directional stereo panning.
+    /// Synchronously extracts & resamples PCM inside AVSpeechSynthesizer.write(), schedules strictly on `engineQueue`,
+    /// tracks `localAudioPlayingUntil` so our own voice NEVER leaks into Gemini Live mic input, and falls back cleanly.
+    func speakLocal(_ text: String, urgent: Bool, delaySeconds: TimeInterval = 0, pan: Float = 0.0) {
         if urgent {
             preemptCloudAudioImmediately()
         }
+        let clampedPan = max(-0.85, min(0.85, pan))
+        let estimatedDuration = max(1.1, min(4.5, Double(text.count) * 0.075 + 0.65))
+        markLocalAudioWindow(seconds: estimatedDuration)
+
         let execute: () -> Void = { [weak self] in
             guard let self else { return }
 
@@ -302,7 +507,6 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             var blockedByRecentUrgent = false
             self.speechQueue.sync {
                 let now = CACurrentMediaTime()
-                // Strict safety invariant: non-urgent speech may NEVER cut off a recent urgent "Stanna!" alert
                 if !urgent && (now - self.lastUrgentSpeechTime) < 1.5 {
                     blockedByRecentUrgent = true
                     return
@@ -312,17 +516,29 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                 }
                 self.speechGeneration &+= 1
                 gen = self.speechGeneration
-                if self.isRunning && (urgent || self.speechPlayerNode.isPlaying) {
-                    self.speechPlayerNode.stop()
-                    if self.audioEngine.isRunning {
-                        self.speechPlayerNode.play()
-                    }
-                }
             }
             if blockedByRecentUrgent { return }
 
-            if self.isRunning && !self.audioEngine.isRunning {
-                self.recoverEngineIfNeeded(reason: "speakLocal_stopped")
+            self.engineQueue.async { [weak self] in
+                guard let self else { return }
+                self.stateLock.lock()
+                let running = self.isRunning
+                let connected = self.isGraphConnected
+                self.stateLock.unlock()
+                guard running else { return }
+                if !self.audioEngine.isRunning || !connected {
+                    self.recoverEngineLocked(reason: "speakLocal_stopped")
+                }
+                self.stateLock.lock()
+                let graphReady = self.isGraphConnected
+                self.stateLock.unlock()
+                if graphReady && self.audioEngine.isRunning {
+                    self.speechPlayerNode.pan = clampedPan
+                    if urgent || self.speechPlayerNode.isPlaying {
+                        self.speechPlayerNode.stop()
+                        self.speechPlayerNode.play()
+                    }
+                }
             }
 
             if self.bufferSynthesizer.isSpeaking {
@@ -334,17 +550,20 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             }
 
             let (utterance, voiceLabel) = self.makeSwedishUtterance(text: text, urgent: urgent)
+            self.stateLock.lock()
+            let runningNow = self.isRunning
+            let targetFmt = self.renderFormat
+            self.stateLock.unlock()
+
             self.onAudioDiagnostic?("speech_queued", "urg=\(urgent) eng=\(self.audioEngine.isRunning) v=\(voiceLabel) txt=\(text.prefix(24))")
 
-            guard self.isRunning else {
+            guard runningNow else {
                 self.speakDirectFallback(text: text, urgent: urgent)
                 return
             }
 
-            let targetFmt = self.renderFormat
-            let timeoutSec: TimeInterval = urgent ? 0.85 : 1.35
-
-            // State protected by speechQueue
+            // Tight 300 ms urgent fallback so an acute stop phrase NEVER waits 850 ms if write() hesitates!
+            let timeoutSec: TimeInterval = urgent ? 0.30 : 0.60
             var totalFramesScheduled: Int = 0
             var maxSrcPeak: Float = 0
             var maxOutPeak: Float = 0
@@ -361,17 +580,14 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             }
 
             self.bufferSynthesizer.write(utterance) { [weak self] buffer in
-                guard let self else { return }
-                guard let pcm = buffer as? AVAudioPCMBuffer else { return }
+                guard let self, let pcm = buffer as? AVAudioPCMBuffer else { return }
 
-                // CRITICAL: Read & resample samples SYNCHRONOUSLY right here inside the write() callback
-                // BEFORE returning, because AVSpeechSynthesizer reuses/clears `buffer` immediately after return!
                 if pcm.frameLength == 0 {
                     self.speechQueue.async {
-                        guard self.speechGeneration == gen, self.isRunning, !didFallback else { return }
+                        guard self.speechGeneration == gen, !didFallback else { return }
                         self.onAudioDiagnostic?(
                             "speech_pcm_done",
-                            "fr=\(totalFramesScheduled) sPk=\(String(format: "%.3f", maxSrcPeak)) oPk=\(String(format: "%.3f", maxOutPeak)) eng=\(self.audioEngine.isRunning) pl=\(self.speechPlayerNode.isPlaying)"
+                            "fr=\(totalFramesScheduled) sPk=\(String(format: "%.3f", maxSrcPeak)) oPk=\(String(format: "%.3f", maxOutPeak)) eng=\(self.audioEngine.isRunning)"
                         )
                         if totalFramesScheduled == 0 || maxSrcPeak < 0.002 {
                             didFallback = true
@@ -388,12 +604,13 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                 let srcSR = Int(pcm.format.sampleRate.rounded())
 
                 self.speechQueue.async {
-                    guard self.speechGeneration == gen, self.isRunning, !didFallback else { return }
-                    guard let resampled else { return }
+                    guard self.speechGeneration == gen, !didFallback, let resampled else { return }
 
                     totalFramesScheduled += Int(resampled.buffer.frameLength)
                     maxSrcPeak = max(maxSrcPeak, resampled.srcPeak)
                     maxOutPeak = max(maxOutPeak, resampled.outPeak)
+                    let chunkSec = Double(resampled.buffer.frameLength) / max(8_000.0, targetFmt.sampleRate)
+                    self.markLocalAudioWindow(seconds: chunkSec + 0.55)
 
                     if !didReportStart {
                         didReportStart = true
@@ -403,14 +620,26 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                         )
                     }
 
-                    guard resampled.buffer.format == self.renderFormat else { return }
-                    if !self.audioEngine.isRunning {
-                        try? self.audioEngine.start()
+                    // All AVAudioPlayerNode scheduling serialized safely on engineQueue!
+                    self.engineQueue.async { [weak self] in
+                        guard let self else { return }
+                        self.stateLock.lock()
+                        let ok = self.isRunning && self.isGraphConnected && resampled.buffer.format == self.renderFormat
+                        self.stateLock.unlock()
+                        guard ok else { return }
+                        if !self.audioEngine.isRunning {
+                            self.recoverEngineLocked(reason: "speech_chunk_stopped")
+                        }
+                        self.stateLock.lock()
+                        let canSchedule = self.isRunning && self.isGraphConnected && resampled.buffer.format == self.renderFormat
+                        self.stateLock.unlock()
+                        guard canSchedule, self.audioEngine.isRunning else { return }
+                        self.speechPlayerNode.pan = clampedPan
+                        if !self.speechPlayerNode.isPlaying {
+                            self.speechPlayerNode.play()
+                        }
+                        self.speechPlayerNode.scheduleBuffer(resampled.buffer, at: nil, options: [], completionHandler: nil)
                     }
-                    if !self.speechPlayerNode.isPlaying {
-                        self.speechPlayerNode.play()
-                    }
-                    self.speechPlayerNode.scheduleBuffer(resampled.buffer, at: nil, options: [], completionHandler: nil)
                 }
             }
         }
@@ -441,17 +670,48 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
+    /// Distinct rapid 3-pulse heavy tactile alarm for stair/drop-off stops so the hand immediately feels a level-change hazard.
+    func triggerStairsStopHaptic() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.stopHaptic.prepare()
+            self.cautionHaptic.prepare()
+            self.cautionHaptic.notificationOccurred(.error)
+            self.stopHaptic.impactOccurred(intensity: 1.0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+                self.stopHaptic.impactOccurred(intensity: 1.0)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                self.stopHaptic.impactOccurred(intensity: 1.0)
+            }
+        }
+    }
+
     func triggerCautionHaptic() {
         DispatchQueue.main.async { [weak self] in
             self?.cautionHaptic.notificationOccurred(.warning)
         }
     }
 
-    // MARK: - Private Graph & Session Management
+    func triggerBookmarkHaptic() {
+        DispatchQueue.main.async { [weak self] in
+            self?.startHaptic.notificationOccurred(.success)
+        }
+    }
+
+    // MARK: - Private Graph & Session Management (ALL Called on `engineQueue`)
+
+    private func markLocalAudioWindow(seconds: Double) {
+        let end = CACurrentMediaTime() + seconds
+        stateLock.lock()
+        if end > localAudioPlayingUntil {
+            localAudioPlayingUntil = end
+        }
+        stateLock.unlock()
+    }
 
     private func configureAudioSession() throws {
         let session = AVAudioSession.sharedInstance()
-        // .videoChat is designed for simultaneous camera + loudspeaker two-way audio on iOS.
         try session.setCategory(
             .playAndRecord,
             mode: .videoChat,
@@ -464,31 +724,57 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         if usesEarpiece {
             try? session.overrideOutputAudioPort(.speaker)
         }
+        refreshExternalRouteFlag(session: session)
     }
 
-    private func buildAndStartGraph() throws {
+    private func refreshExternalRouteFlag(session: AVAudioSession = .sharedInstance()) {
+        let external = session.currentRoute.outputs.contains { out in
+            switch out.portType {
+            case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .headphones, .usbAudio, .airPlay:
+                return true
+            default:
+                return false
+            }
+        }
+        stateLock.lock()
+        _isExternalAudioRoute = external
+        stateLock.unlock()
+    }
+
+    private func buildAndStartGraphLocked() throws {
+        stateLock.lock()
+        isGraphConnected = false
+        stateLock.unlock()
+
         let inputNode = audioEngine.inputNode
         let outputNode = audioEngine.outputNode
+
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
 
         if !areNodesAttached {
             audioEngine.attach(tonePlayerNode)
             audioEngine.attach(speechPlayerNode)
-            audioEngine.attach(cloudPlayerNode)
             areNodesAttached = true
         } else {
             tonePlayerNode.stop()
             speechPlayerNode.stop()
-            cloudPlayerNode.stop()
             audioEngine.disconnectNodeOutput(tonePlayerNode)
             audioEngine.disconnectNodeOutput(speechPlayerNode)
-            audioEngine.disconnectNodeOutput(cloudPlayerNode)
+            if let oldCloudNode = cloudSourceNode {
+                audioEngine.disconnectNodeOutput(oldCloudNode)
+                audioEngine.detach(oldCloudNode)
+                cloudSourceNode = nil
+            }
         }
 
-        // Apple requires enabling Voice Processing on BOTH inputNode and outputNode while stopped, BEFORE connecting!
         do {
             try inputNode.setVoiceProcessingEnabled(true)
             try outputNode.setVoiceProcessingEnabled(true)
-            voiceProcessingEnabled = true
+            stateLock.lock()
+            _voiceProcessingEnabled = true
+            stateLock.unlock()
             if #available(iOS 17.0, *) {
                 let ducking = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
                     enableAdvancedDucking: true,
@@ -497,7 +783,9 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                 inputNode.voiceProcessingOtherAudioDuckingConfiguration = ducking
             }
         } catch {
-            voiceProcessingEnabled = false
+            stateLock.lock()
+            _voiceProcessingEnabled = false
+            stateLock.unlock()
             onAudioDiagnostic?("vpio_enable_err", error.localizedDescription)
         }
 
@@ -515,19 +803,33 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         guard let fmt = AVAudioFormat(standardFormatWithSampleRate: targetSampleRate, channels: 1) else {
             throw NSError(domain: "DuplexAudioEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Kunde inte skapa ljudformat."])
         }
-        renderFormat = fmt
 
-        audioEngine.connect(tonePlayerNode, to: audioEngine.mainMixerNode, format: renderFormat)
-        audioEngine.connect(speechPlayerNode, to: audioEngine.mainMixerNode, format: renderFormat)
-        audioEngine.connect(cloudPlayerNode, to: audioEngine.mainMixerNode, format: renderFormat)
+        stateLock.lock()
+        renderFormat = fmt
+        stateLock.unlock()
+
+        // Create crash-proof pull-based AVAudioSourceNode for Gemini Live 24 kHz voice playback
+        let ring = self.cloudRingBuffer
+        let sourceNode = AVAudioSourceNode(format: fmt) { _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            let n = Int(frameCount)
+            for buf in abl {
+                if let ptr = buf.mData?.assumingMemoryBound(to: Float.self) {
+                    ring.pull(into: ptr, frameCount: n)
+                }
+            }
+            return noErr
+        }
+        audioEngine.attach(sourceNode)
+        cloudSourceNode = sourceNode
+
+        audioEngine.connect(tonePlayerNode, to: audioEngine.mainMixerNode, format: fmt)
+        audioEngine.connect(speechPlayerNode, to: audioEngine.mainMixerNode, format: fmt)
+        audioEngine.connect(sourceNode, to: audioEngine.mainMixerNode, format: fmt)
         audioEngine.connect(audioEngine.mainMixerNode, to: outputNode, format: nil)
         audioEngine.mainMixerNode.outputVolume = 1.0
         tonePlayerNode.volume = 1.0
         speechPlayerNode.volume = 1.0
-        cloudPlayerNode.volume = 1.0
-
-        micResampleAccum.removeAll(keepingCapacity: true)
-        micResamplePhase = 0
 
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
@@ -535,60 +837,55 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             let frameCount = Int(buffer.frameLength)
             guard frameCount > 0 else { return }
 
-            let srcSR = max(8_000.0, buffer.format.sampleRate)
-            let step = srcSR / 16_000.0
-            var rms: Float = 0
-
+            // Copy mono Float32 samples quickly on IO thread, then do ALL resampling + callbacks on micEmitQueue!
+            // NEVER touch AVAudioEngine or WebSocket from inside CoreAudio's IO tap thread!
+            var mono = [Float](repeating: 0, count: frameCount)
+            var sumSq: Float = 0
             if let floatData = buffer.floatChannelData?[0] {
-                var sumSq: Float = 0
                 for i in 0..<frameCount {
                     let s = floatData[i]
+                    mono[i] = s
                     sumSq += s * s
-                }
-                rms = sqrt(sumSq / Float(frameCount))
-
-                if self.onMicPcm16kChunk != nil {
-                    var pos = self.micResamplePhase
-                    let maxIdx = frameCount - 1
-                    while pos < Double(frameCount) {
-                        let idx0 = min(maxIdx, Int(pos))
-                        let idx1 = min(maxIdx, idx0 + 1)
-                        let frac = Float(pos - Double(idx0))
-                        let interp = floatData[idx0] + (floatData[idx1] - floatData[idx0]) * frac
-                        let clamped = max(-0.98, min(0.98, interp))
-                        self.micResampleAccum.append(Int16(clamped * 32767.0))
-                        pos += step
-                    }
-                    self.micResamplePhase = pos - Double(frameCount)
                 }
             } else if let int16Data = buffer.int16ChannelData?[0] {
-                var sumSq: Float = 0
                 for i in 0..<frameCount {
                     let s = Float(int16Data[i]) / 32768.0
+                    mono[i] = s
                     sumSq += s * s
                 }
-                rms = sqrt(sumSq / Float(frameCount))
-
-                if self.onMicPcm16kChunk != nil {
-                    var pos = self.micResamplePhase
-                    let maxIdx = frameCount - 1
-                    while pos < Double(frameCount) {
-                        let idx0 = min(maxIdx, Int(pos))
-                        self.micResampleAccum.append(int16Data[idx0])
-                        pos += step
-                    }
-                    self.micResamplePhase = pos - Double(frameCount)
-                }
+            } else {
+                return
             }
 
-            self.onMicLevel?(rms)
+            let rms = sqrt(sumSq / Float(frameCount))
+            let srcSR = max(8_000.0, buffer.format.sampleRate)
 
-            // Emit ~100 ms chunks (1,600 samples = 3,200 bytes) of 16 kHz Int16 LE mono PCM
-            if let chunkHandler = self.onMicPcm16kChunk, self.micResampleAccum.count >= 1600 {
-                let emitSamples = Array(self.micResampleAccum.prefix(1600))
-                self.micResampleAccum.removeFirst(1600)
-                let pcmData = emitSamples.withUnsafeBytes { Data($0) }
-                chunkHandler(pcmData, rms)
+            self.micEmitQueue.async { [weak self] in
+                guard let self else { return }
+                self.onMicLevel?(rms)
+                guard let chunkHandler = self.onMicPcm16kChunk else { return }
+
+                let step = srcSR / 16_000.0
+                var pos = self.micResamplePhase
+                let maxIdx = frameCount - 1
+                while pos < Double(frameCount) {
+                    let idx0 = min(maxIdx, Int(pos))
+                    let idx1 = min(maxIdx, idx0 + 1)
+                    let frac = Float(pos - Double(idx0))
+                    let interp = mono[idx0] + (mono[idx1] - mono[idx0]) * frac
+                    let clamped = max(-0.98, min(0.98, interp))
+                    self.micResampleAccum.append(Int16(clamped * 32767.0))
+                    pos += step
+                }
+                self.micResamplePhase = pos - Double(frameCount)
+
+                // Emit ~100 ms chunks (1,600 samples = 3,200 bytes) of 16 kHz Int16 LE mono PCM
+                while self.micResampleAccum.count >= 1600 {
+                    let emitSamples = Array(self.micResampleAccum.prefix(1600))
+                    self.micResampleAccum.removeFirst(1600)
+                    let pcmData = emitSamples.withUnsafeBytes { Data($0) }
+                    chunkHandler(pcmData, rms)
+                }
             }
         }
 
@@ -596,7 +893,10 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         try audioEngine.start()
         tonePlayerNode.play()
         speechPlayerNode.play()
-        cloudPlayerNode.play()
+
+        stateLock.lock()
+        isGraphConnected = audioEngine.isRunning
+        stateLock.unlock()
     }
 
     private func installObserversIfNeeded() {
@@ -609,38 +909,47 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     @objc private func handleEngineConfigChange(_ notification: Notification) {
-        onAudioDiagnostic?("audio_cfg_change", "running=\(isRunning) eng=\(audioEngine.isRunning)")
-        guard isRunning else { return }
-        DispatchQueue.main.async { [weak self] in
-            self?.recoverEngineIfNeeded(reason: "cfg_change")
+        stateLock.lock()
+        let running = isRunning
+        stateLock.unlock()
+        onAudioDiagnostic?("audio_cfg_change", "running=\(running) eng=\(audioEngine.isRunning)")
+        guard running else { return }
+        engineQueue.async { [weak self] in
+            self?.recoverEngineLocked(reason: "cfg_change")
         }
     }
 
     @objc private func handleAudioInterruption(_ notification: Notification) {
         let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 99
         onAudioDiagnostic?("audio_interruption", "type=\(typeRaw) eng=\(audioEngine.isRunning)")
-        if typeRaw == AVAudioSession.InterruptionType.ended.rawValue, isRunning {
-            DispatchQueue.main.async { [weak self] in
-                self?.recoverEngineIfNeeded(reason: "interruption_ended")
+        if typeRaw == AVAudioSession.InterruptionType.ended.rawValue {
+            engineQueue.async { [weak self] in
+                self?.recoverEngineLocked(reason: "interruption_ended")
             }
         }
     }
 
     @objc private func handleRouteChange(_ notification: Notification) {
+        refreshExternalRouteFlag()
         let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 99
-        onAudioDiagnostic?("audio_route_change", "reason=\(reasonRaw) \(currentAudioRouteDescription())")
+        onAudioDiagnostic?("audio_route_change", "reason=\(reasonRaw) ext=\(isExternalHeadsetOrGlassesRoute) \(currentAudioRouteDescription())")
     }
 
-    private func recoverEngineIfNeeded(reason: String) {
-        guard isRunning else { return }
+    private func recoverEngineLocked(reason: String) {
+        stateLock.lock()
+        let running = isRunning
+        stateLock.unlock()
+        guard running else { return }
         do {
             try configureAudioSession()
-            if !audioEngine.isRunning {
-                try buildAndStartGraph()
+            stateLock.lock()
+            let graphOk = isGraphConnected
+            stateLock.unlock()
+            if !audioEngine.isRunning || !graphOk {
+                try buildAndStartGraphLocked()
             } else {
                 if !tonePlayerNode.isPlaying { tonePlayerNode.play() }
                 if !speechPlayerNode.isPlaying { speechPlayerNode.play() }
-                if !cloudPlayerNode.isPlaying { cloudPlayerNode.play() }
             }
             onAudioDiagnostic?("audio_recovered", "reason=\(reason) eng=\(audioEngine.isRunning)")
         } catch {
@@ -684,7 +993,6 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         }
         directSynthesizer.speak(utterance)
 
-        // Last-resort VoiceOver safety announcement ONLY if directSynthesizer also fails to start within 0.6s
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self, !self.directDidStartCurrent, UIAccessibility.isVoiceOverRunning else { return }
             self.onAudioDiagnostic?("speech_vo_fallback", String(text.prefix(24)))
@@ -696,45 +1004,65 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    private func playToneSequence(_ segments: [(freqHz: Double, durationSec: Double, gain: Float)], label: String) {
-        guard isRunning else { return }
-        if !audioEngine.isRunning {
-            recoverEngineIfNeeded(reason: "tone_stopped")
-        }
-        let sampleRate = renderFormat.sampleRate
-        let totalFrames = segments.reduce(0) { $0 + Int(sampleRate * $1.durationSec) }
-        guard totalFrames > 0,
-              let buffer = AVAudioPCMBuffer(pcmFormat: renderFormat, frameCapacity: AVAudioFrameCount(totalFrames)),
-              let channel = buffer.floatChannelData?[0]
-        else { return }
+    private func playToneSequence(
+        _ segments: [(freqHz: Double, durationSec: Double, gain: Float)],
+        label: String,
+        pan: Float = 0.0
+    ) {
+        let clampedPan = max(-0.85, min(0.85, pan))
+        engineQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let running = self.isRunning
+            let connected = self.isGraphConnected
+            let fmt = self.renderFormat
+            self.stateLock.unlock()
+            guard running else { return }
 
-        buffer.frameLength = AVAudioFrameCount(totalFrames)
-        var offset = 0
-        for seg in segments {
-            let count = Int(sampleRate * seg.durationSec)
-            let fadeFrames = min(Int(sampleRate * 0.005), count / 4)
-            for i in 0..<count {
-                var env: Float = 1.0
-                if i < fadeFrames {
-                    env = Float(i) / Float(max(1, fadeFrames))
-                } else if i > count - fadeFrames {
-                    env = Float(count - i) / Float(max(1, fadeFrames))
-                }
-                if seg.freqHz > 0 {
-                    let phase = 2.0 * Double.pi * seg.freqHz * Double(i) / sampleRate
-                    channel[offset + i] = Float(sin(phase)) * seg.gain * env
-                } else {
-                    channel[offset + i] = 0
-                }
+            if !self.audioEngine.isRunning || !connected {
+                self.recoverEngineLocked(reason: "tone_stopped")
             }
-            offset += count
-        }
+            self.stateLock.lock()
+            let graphReady = self.isGraphConnected
+            self.stateLock.unlock()
+            guard graphReady, self.audioEngine.isRunning else { return }
 
-        if !tonePlayerNode.isPlaying {
-            tonePlayerNode.play()
+            let sampleRate = fmt.sampleRate
+            let totalFrames = segments.reduce(0) { $0 + Int(sampleRate * $1.durationSec) }
+            guard totalFrames > 0,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(totalFrames)),
+                  let channel = buffer.floatChannelData?[0]
+            else { return }
+
+            buffer.frameLength = AVAudioFrameCount(totalFrames)
+            var offset = 0
+            for seg in segments {
+                let count = Int(sampleRate * seg.durationSec)
+                let fadeFrames = min(Int(sampleRate * 0.005), count / 4)
+                for i in 0..<count {
+                    var env: Float = 1.0
+                    if i < fadeFrames {
+                        env = Float(i) / Float(max(1, fadeFrames))
+                    } else if i > count - fadeFrames {
+                        env = Float(count - i) / Float(max(1, fadeFrames))
+                    }
+                    if seg.freqHz > 0 {
+                        let phase = 2.0 * Double.pi * seg.freqHz * Double(i) / sampleRate
+                        channel[offset + i] = Float(sin(phase)) * seg.gain * env
+                    } else {
+                        channel[offset + i] = 0
+                    }
+                }
+                offset += count
+            }
+
+            self.tonePlayerNode.pan = clampedPan
+            if !self.tonePlayerNode.isPlaying {
+                self.tonePlayerNode.play()
+            }
+            self.tonePlayerNode.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+            self.onAudioDiagnostic?("tone_played", "\(label) pan=\(String(format: "%.2f", clampedPan)) sr=\(Int(sampleRate)) eng=\(self.audioEngine.isRunning)")
         }
-        tonePlayerNode.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
-        onAudioDiagnostic?("tone_played", "\(label) sr=\(Int(sampleRate)) eng=\(audioEngine.isRunning) pl=\(tonePlayerNode.isPlaying)")
     }
 
     // MARK: - Synchronous PCM Extraction & Resampling (Zero Buffer-Reuse Races)
@@ -784,7 +1112,6 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             return ExtractedMonoSamples(samples: samples, peak: peak, fmtTag: "i32")
         }
 
-        // Exotic format (e.g. Float16): synchronous AVAudioConverter fallback inside callback
         if let floatFmt = AVAudioFormat(standardFormatWithSampleRate: source.format.sampleRate, channels: 1),
            let converter = AVAudioConverter(from: source.format, to: floatFmt),
            let converted = AVAudioPCMBuffer(pcmFormat: floatFmt, frameCapacity: source.frameLength + 32) {
@@ -876,99 +1203,6 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         )
     }
 
-    /// Converts incoming 24 kHz signed 16-bit LE mono PCM from Gemini Live directly into an AVAudioPCMBuffer
-    /// matching our active AVAudioEngine renderFormat (typically 48 kHz mono Float32).
-    private static func convertInt16Pcm24kToRenderFormat(
-        _ pcmData: Data,
-        targetFormat: AVAudioFormat,
-        gain: Float
-    ) -> AVAudioPCMBuffer? {
-        let inCount = pcmData.count / 2
-        guard inCount > 0 else { return nil }
-
-        let srcSR: Double = 24_000.0
-        let dstSR = max(8_000.0, targetFormat.sampleRate)
-        let outCount = max(1, Int((Double(inCount) * (dstSR / srcSR)).rounded()))
-
-        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: AVAudioFrameCount(outCount)),
-              let dst = outBuf.floatChannelData?[0]
-        else { return nil }
-
-        outBuf.frameLength = AVAudioFrameCount(outCount)
-
-        pcmData.withUnsafeBytes { rawBuf in
-            guard rawBuf.count >= inCount * 2 else { return }
-            let step = srcSR / dstSR
-            let maxIdx = inCount - 1
-            for i in 0..<outCount {
-                let pos = Double(i) * step
-                let idx0 = min(maxIdx, Int(pos))
-                let idx1 = min(maxIdx, idx0 + 1)
-                let frac = Float(pos - Double(idx0))
-
-                let lo0 = rawBuf[idx0 * 2]
-                let hi0 = rawBuf[idx0 * 2 + 1]
-                let s0 = Float(Int16(bitPattern: UInt16(lo0) | (UInt16(hi0) << 8))) / 32768.0
-
-                let lo1 = rawBuf[idx1 * 2]
-                let hi1 = rawBuf[idx1 * 2 + 1]
-                let s1 = Float(Int16(bitPattern: UInt16(lo1) | (UInt16(hi1) << 8))) / 32768.0
-
-                let interp = s0 + (s1 - s0) * frac
-                dst[i] = max(-0.95, min(0.95, interp * gain))
-            }
-        }
-
-        return outBuf
-    }
-
-    /// Converts incoming 24 kHz signed 16-bit LE mono PCM from Gemini Live directly into an AVAudioPCMBuffer
-    /// matching our active AVAudioEngine renderFormat (typically 48 kHz mono Float32).
-    private static func convertInt16Pcm24kToRenderFormat(
-        _ pcmData: Data,
-        targetFormat: AVAudioFormat,
-        gain: Float
-    ) -> AVAudioPCMBuffer? {
-        let inCount = pcmData.count / 2
-        guard inCount > 0 else { return nil }
-
-        let srcSR: Double = 24_000.0
-        let dstSR = max(8_000.0, targetFormat.sampleRate)
-        let outCount = max(1, Int((Double(inCount) * (dstSR / srcSR)).rounded()))
-
-        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: AVAudioFrameCount(outCount)),
-              let dst = outBuf.floatChannelData?[0]
-        else { return nil }
-
-        outBuf.frameLength = AVAudioFrameCount(outCount)
-
-        pcmData.withUnsafeBytes { rawBuf in
-            guard rawBuf.count >= inCount * 2 else { return }
-            let step = srcSR / dstSR
-            let maxIdx = inCount - 1
-            for i in 0..<outCount {
-                let pos = Double(i) * step
-                let idx0 = min(maxIdx, Int(pos))
-                let idx1 = min(maxIdx, idx0 + 1)
-                let frac = Float(pos - Double(idx0))
-
-                let lo0 = rawBuf[idx0 * 2]
-                let hi0 = rawBuf[idx0 * 2 + 1]
-                let s0 = Float(Int16(bitPattern: UInt16(lo0) | (UInt16(hi0) << 8))) / 32768.0
-
-                let lo1 = rawBuf[idx1 * 2]
-                let hi1 = rawBuf[idx1 * 2 + 1]
-                let s1 = Float(Int16(bitPattern: UInt16(lo1) | (UInt16(hi1) << 8))) / 32768.0
-
-                let interp = s0 + (s1 - s0) * frac
-                dst[i] = max(-0.95, min(0.95, interp * gain))
-            }
-        }
-
-        return outBuf
-    }
-
-    /// Generates an uncompressed 16-bit mono PCM WAV in memory from sine tone segments.
     private static func makeToneWavData(segments: [(freqHz: Double, durationSec: Double, gain: Float)], sampleRate: Int) -> Data? {
         var samples: [Float] = []
         for seg in segments {
@@ -990,7 +1224,6 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         return makePcmWavData(samples: samples, sampleRate: sampleRate, gain: 1.0)
     }
 
-    /// Wraps mono Float32 samples into an uncompressed 16-bit PCM WAV Data for AVAudioPlayer.
     private static func makePcmWavData(samples: [Float], sampleRate: Int, gain: Float) -> Data? {
         guard !samples.isEmpty else { return nil }
         var intSamples = [Int16](repeating: 0, count: samples.count)

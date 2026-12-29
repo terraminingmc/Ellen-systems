@@ -70,6 +70,92 @@ const LOG_BOOKMARK_TOOL: FunctionDeclaration = {
   },
 };
 
+const SET_FLASHLIGHT_TOOL: FunctionDeclaration = {
+  name: "set_flashlight",
+  description:
+    "Tänder eller släcker telefonens kameralampa (ficklampa) när användaren ber om ljus, t.ex. 'Tänd lampan', 'Tänd ficklampan' eller 'Släck lampan'. Bekräfta bara kort: 'Lampan är tänd.' eller 'Lampan är släckt.'",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      enabled: {
+        type: Type.BOOLEAN,
+        description: "true för att tända kameralampan, false för att släcka den.",
+      },
+    },
+    required: ["enabled"],
+  },
+};
+
+const SET_OBJECT_FINDER_TOOL: FunctionDeclaration = {
+  name: "set_object_finder",
+  description:
+    "Startar eller stänger av telefonens lokala 30 FPS 3D-ljudfyr i stereo ('Ljudfyr') när användaren ber om hjälp att hitta eller peka på ett föremål eller en fri öppning med handen/kameran (t.ex. 'Hitta min kopp', 'Var är fjärrkontrollen?', 'Hitta en stol', 'Ljudfyr mot öppningen', 'Stäng av ljudfyren'). Bekräfta kort på svenska att ljudfyren är igång och berätta var objektet syns om du ser det.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      target: {
+        type: Type.STRING,
+        description:
+          "Mål att söka i 30 FPS: 'cup' (kopp/glas), 'bottle' (flaska), 'bowl' (skål), 'remote' (fjärrkontroll), 'cell phone' (mobil), 'book' (bok), 'chair' (stol), 'couch' (soffa), 'dining table' (bord), 'backpack' (väska/ryggsäck), 'umbrella' (paraply), 'tv' (tv/skärm), 'laptop' (dator), 'refrigerator' (kylskåp), 'sink' (diskho/handfat), 'person' (person), 'open_path' (fri öppning/dörröppning), eller 'off' (stäng av ljudfyren).",
+      },
+    },
+    required: ["target"],
+  },
+};
+
+const REMEMBER_OBJECT_TOOL: FunctionDeclaration = {
+  name: "remember_object_location",
+  description:
+    "Visuellt korttidsminne (Project Astra-stil): spara tyst var ett viktigt personligt föremål sågs under passet (t.ex. nycklar, kaffekopp, glasögon, fjärrkontroll, plånbok, medicin, jacka, skor, väska, post) så du kan svara direkt om användaren senare frågar 'Var lade jag nycklarna?' eller 'Såg du min kopp?'. Nämn inte att du sparar i minnet om inte användaren uttryckligen bad dig komma ihåg det.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      item: {
+        type: Type.STRING,
+        description: "Föremålet på svenska, t.ex. 'nycklar', 'kaffekopp', 'glasögon', 'jacka'.",
+      },
+      location: {
+        type: Type.STRING,
+        description: "Kort platsbeskrivning på svenska, t.ex. 'på hallbyrån till höger om ytterdörren' eller 'på köksbordet bredvid fönstret'.",
+      },
+    },
+    required: ["item", "location"],
+  },
+};
+
+const SESSION_MEMORY_TTL_MS = 2 * 60 * 60 * 1000;
+const liveResumptionHandles = new Map<string, { handle: string; updatedAt: number }>();
+const walkVisualMemory = new Map<
+  string,
+  Array<{ item: string; location: string; updatedAt: number }>
+>();
+
+function pruneSessionMemoryMaps(now = Date.now()) {
+  for (const [key, val] of liveResumptionHandles) {
+    if (now - val.updatedAt > SESSION_MEMORY_TTL_MS) {
+      liveResumptionHandles.delete(key);
+    }
+  }
+  for (const [key, items] of walkVisualMemory) {
+    const fresh = items.filter((it) => now - it.updatedAt <= SESSION_MEMORY_TTL_MS);
+    if (fresh.length === 0) {
+      walkVisualMemory.delete(key);
+    } else if (fresh.length !== items.length) {
+      walkVisualMemory.set(key, fresh);
+    }
+  }
+}
+
+function formatVisualMemoryCue(sid: string): string {
+  const items = walkVisualMemory.get(sid);
+  if (!items || items.length === 0) return "";
+  const summary = items
+    .slice(-8)
+    .map((m) => `${m.item}: ${m.location}`)
+    .join(" | ");
+  return ` [VISUELLT KORTTIDSMINNE FRÅN PASSET (använd om användaren frågar var något sågs): ${summary}.]`;
+}
+
 const STEP_ONE_SYSTEM_INSTRUCTION = `Du är den seende och berättande rösten i webbappen Ledsagare 1.1 som hjälper blinda och synskadade att röra sig fritt, inomhus och utomhus.
 Du beskriver omgivningen i realtid utifrån kamerabilden och sensordata på klar, lugn, naturlig och saklig svenska.
 
@@ -102,12 +188,16 @@ BESKRIVNINGAR I GÅNGORDNING & TEMPO:
 - Vid trappor: väg samman kamerabilden med lutningssensorn i prompten för att säkert ange "trappa uppåt" eller "trappa nedåt". Om du ser en trappa NEDÅT framför användaren, börja ALLTID svaret direkt med orden "Trappa nedåt" (t.ex. "Trappa nedåt rakt fram, två meter, räcke till höger"). Säg ALDRIG "fri väg" vid en trappa — ange bara "trappa nedåt" eller "trappa uppåt" samt räcke om det syns. Nämn ALDRIG grader eller sensorer högt.
 - Vid vändning i samma rum (90 eller 180 grader): säg BARA EN enda kort mening om vad som nu är rakt fram och verkligt avstånd — ge INTE en ny rumsbeskrivning.
 
-TEXTLÄSNING, FRÅGOR & TYSTNAD:
-- Läs skyltar, husnummer, menyer, förpackningar och dokument exakt när användaren ber om det eller när det hjälper. Säg tydligt om något är svårläst eller skymt.
+TEXTLÄSNING, TV, VARDAGSDETALJER, LJUDFYR, VISUELLT MINNE & TYSTNAD:
+- Läs skyltar, husnummer, menyer, post, displayer, apparatknappar, förpackningar, streckkoder/QR-koder och dokument exakt när användaren ber om det eller när det hjälper. Säg tydligt om något är svårläst eller delvis skymt.
+- TV & SKÄRMAR: När användaren tittar på TV eller en skärm och frågar vad som visas, beskriv bilden konkret och levande (vem eller vad som syns och vad som händer i scenen) och läs eventuell undertext, matchställning eller rubrik högt.
+- FINGRAR, HÄNDER & HITTA SAKER MED 3D-LJUDFYR: Om användaren frågar hur många fingrar som hålls upp, räkna noggrant i bilden (med stöd av lokal handdata om den finns) och svara rakt. Om användaren ber om att hitta eller greppa ett föremål eller en fri öppning (t.ex. "Hitta min kopp", "Hitta fjärrkontrollen", "Hitta en stol", "Var är väskan?", "Ljudfyr mot öppningen"), anropa direkt set_object_finder så att telefonens 30 FPS 3D-ljudfyr i stereo leder handen rätt, och ange även kort läget i decimeter/centimeter om du ser objektet (t.ex. "Kaffekoppen står tjugo centimeter snett till höger, ljudfyren är igång."). Stäng av med set_object_finder(target="off") om användaren ber dig sluta söka.
+- VISUELLT KORTTIDSMINNE: Om du tydligt ser personliga småsaker (t.ex. nycklar, plånbok, glasögon, fjärrkontroll, kaffekopp, medicin, jacka, väska) eller om användaren ber dig komma ihåg var något ligger, anropa remember_object_location så att du minns platsen om användaren frågar senare under passet.
+- KAMERALAMPA: Om användaren ber dig tända eller släcka lampan/ficklampan, anropa direkt set_flashlight och bekräfta kort.
 - Svara rakt, kort och tydligt på frågor. Hälsa ALDRIG med "Välkommen" eller presentera dig själv — börja alltid direkt med det du ser.
 - Var helt tyst när användaren står stilla och inte frågar något. Upprepa inte samma beskrivning i onödan.
 - Anpassa alltid längden på dina beskrivningar efter användarens gångtempo i instruktionen (rikare vid långsam gång, korta telegram på 5–8 ord vid snabb gång).
-- Upprepa aldrig ett hinder som lokala varningen nyss nämnde — beskriv i stället vad som finns längre fram eller bakom det. Nämn aldrig orden "YOLO", "djupmodell" eller "sensor".
+- Upprepa aldrig ett hinder som lokala varningen nyss nämnde — beskriv i stället vad som finns längre fram eller bakom det. Nämn aldrig orden "YOLO", "djupmodell", "OCR" eller "sensor".
 - Om användaren säger "Markera", "Anteckna", "Notera", "Missade ..." eller "Falsklarm" (t.ex. "Markera missade stol" eller "Missade dörr"): anropa direkt log_test_bookmark med vad användaren sa och svara sedan bara med det korta ordet "Noterat."
 - Om användaren säger "Avsluta", "Stäng av" eller "Koppla ner": anropa end_navigation_session och säg bara ett kort "Hej då."`;
 
@@ -124,7 +214,13 @@ const TURN_VIEW_PROMPT =
   "Användaren står kvar på samma plats men vände sig åt ett nytt håll. Titta på den färska kamerabilden och säg BARA EN enda kort, saklig mening (högst 8–10 ord) om vad som nu syns rakt fram med verkligt avstånd. Om du ser en trappa NEDÅT rakt framför dig, börja direkt med 'Trappa nedåt framför dig'. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — säg bara 'öppet rakt fram' om vägen rakt fram faktiskt är helt fritt. Ge INTE en ny rumsbeskrivning och använd aldrig klockslag.";
 
 const MANUAL_DESCRIBE_PROMPT =
-  "Användaren bad om en beskrivning just nu. Titta på den färska kamerabilden och beskriv tydligt och sakligt i 2 till 3 korta meningar vad som faktiskt syns rakt fram, snett till vänster och snett till höger med verkligt avstånd. Om en trappa NEDÅT syns framför användaren, börja direkt med 'Trappa nedåt' och avstånd. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — beskriv bara det kameran ser och säg bara att det är öppet rakt fram om vägen rakt fram verkligen är fri. Använd aldrig klockslag.";
+  "Användaren bad om en beskrivning just nu. Titta på den färska högupplösta kamerabilden och beskriv tydligt och sakligt i 2 till 3 korta meningar vad som faktiskt syns rakt fram, snett till vänster och snett till höger med verkligt avstånd (samt viktig skylttext, TV-bild eller utsträckta fingrar om det är i fokus). Om en trappa NEDÅT syns framför användaren, börja direkt med 'Trappa nedåt' och avstånd. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — beskriv bara det kameran ser och säg bara att det är öppet rakt fram om vägen rakt fram verkligen är fri. Använd aldrig klockslag.";
+
+const READ_TEXT_PROMPT =
+  "Användaren tryckte på Läs skylt och text. Titta noga på den högupplösta kamerabilden: " +
+  "1) Om det finns skyltar, TV-undertext, TV-bild med text/resultat, husnummer, post, förpackningar, menyer, displayer, etiketter eller streckkod/QR-kod: läs texten och produktinformationen exakt, tydligt och i naturlig ordning och nämn kort var den sitter. " +
+  "2) Om en hand med utsträckta fingrar hålls upp i fokus: ange tydligt hur många fingrar som hålls upp. " +
+  "3) Om ingen tydlig text eller kod syns i bilden: säg kort att ingen tydlig text syns just nu och beskriv i en kort mening vad kameran pekar mot så användaren lätt kan rikta om kameran.";
 
 const STAIRS_DOWN_ALERT_COOLDOWN_MS = 7000;
 
@@ -220,9 +316,52 @@ function dirToSv(dir: unknown): string {
   return dir === "left" ? "till vänster" : dir === "right" ? "till höger" : "rakt fram";
 }
 
+function formatLocalVisionDetailCue(
+  localOcrText: unknown,
+  barcodeSummary: unknown,
+  handSummary: unknown
+): string {
+  const bits: string[] = [];
+  if (typeof localOcrText === "string") {
+    const cleanOcr = localOcrText
+      .replace(/[\r\n\t]+/g, " / ")
+      .replace(/[^a-zA-ZåäöÅÄÖ0-9 .,;:!?/+\-()%'"€$kr]/g, "")
+      .trim()
+      .slice(0, 360);
+    if (cleanOcr) {
+      bits.push(`lokalt avläst text i bilden: "${cleanOcr}"`);
+    }
+  }
+  if (typeof barcodeSummary === "string") {
+    const cleanBarcode = barcodeSummary
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[^a-zA-ZåäöÅÄÖ0-9 .,;:!?/+\-_=#&%]/g, "")
+      .trim()
+      .slice(0, 180);
+    if (cleanBarcode) {
+      bits.push(`lokalt avläst kod: "${cleanBarcode}"`);
+    }
+  }
+  if (typeof handSummary === "string") {
+    const cleanHand = sanitizeShortSv(handSummary, 80);
+    if (cleanHand) {
+      bits.push(`lokal handdetektering: ${cleanHand}`);
+    }
+  }
+  if (bits.length === 0) return "";
+  return ` [LOKAL DETALJSYN (verifiera mot bilden, nämn aldrig tekniken): ${bits.join("; ")}.]`;
+}
+
 function formatDynamicSyncCue(
   rawCtx: unknown,
-  promptType: "start" | "new_room" | "walk_ahead" | "turn_view" | "describe_now" | "yolo_after_stop",
+  promptType:
+    | "start"
+    | "new_room"
+    | "walk_ahead"
+    | "turn_view"
+    | "describe_now"
+    | "read_text"
+    | "yolo_after_stop",
   recentUtterances: string[] = []
 ): { cue: string; tempo: string | null; obstacleCount: number; hadRecentWarning: boolean } {
   const parts: string[] = [];
@@ -348,7 +487,31 @@ async function startServer() {
   const TELEMETRY_LOG_PATH = "/tmp/yolo-telemetry.jsonl";
   const telemetryHistory: Record<string, unknown>[] = [];
 
+  const iosRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+  const allowIosRate = (req: express.Request, maxPerMin: number): boolean => {
+    const ip = String(req.ip || req.socket.remoteAddress || "unknown").slice(0, 64);
+    const now = Date.now();
+    if (iosRateBuckets.size > 500) {
+      iosRateBuckets.clear();
+    }
+    const existing = iosRateBuckets.get(ip);
+    if (!existing || now > existing.resetAt) {
+      iosRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
+      return true;
+    }
+    if (existing.count >= maxPerMin) return false;
+    existing.count += 1;
+    return true;
+  };
+
+  let telemetryAppendCount = 0;
+
   app.post("/api/telemetry/yolo", (req, res) => {
+    if (!allowIosRate(req, 180)) {
+      res.status(429).end();
+      return;
+    }
     try {
       const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<
         string,
@@ -382,11 +545,20 @@ async function startServer() {
       if (telemetryHistory.length > 200) {
         telemetryHistory.shift();
       }
-      fs.writeFileSync(
-        TELEMETRY_LOG_PATH,
-        telemetryHistory.map((item) => JSON.stringify(item)).join("\n") + "\n",
-        "utf8"
-      );
+      telemetryAppendCount += 1;
+      if (telemetryAppendCount % 100 === 0) {
+        void fs.promises
+          .writeFile(
+            TELEMETRY_LOG_PATH,
+            telemetryHistory.map((item) => JSON.stringify(item)).join("\n") + "\n",
+            "utf8"
+          )
+          .catch(() => {});
+      } else {
+        void fs.promises
+          .appendFile(TELEMETRY_LOG_PATH, JSON.stringify(entry) + "\n", "utf8")
+          .catch(() => {});
+      }
       const sessionId = typeof body.sessionId === "string" ? body.sessionId : undefined;
       walkSessionManager.logEvent(sessionId, "client", `yolo_${entry.event}`, {
         phase: entry.phase,
@@ -420,6 +592,10 @@ async function startServer() {
   });
 
   app.post("/api/walk-log/event", (req, res) => {
+    if (!allowIosRate(req, 180)) {
+      res.status(429).end();
+      return;
+    }
     try {
       const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<
         string,
@@ -449,24 +625,6 @@ async function startServer() {
       res.status(400).end();
     }
   });
-
-  const iosRateBuckets = new Map<string, { count: number; resetAt: number }>();
-
-  const allowIosRate = (req: express.Request, maxPerMin: number): boolean => {
-    const ip = String(req.ip || req.socket.remoteAddress || "unknown").slice(0, 64);
-    const now = Date.now();
-    if (iosRateBuckets.size > 500) {
-      iosRateBuckets.clear();
-    }
-    const existing = iosRateBuckets.get(ip);
-    if (!existing || now > existing.resetAt) {
-      iosRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
-      return true;
-    }
-    if (existing.count >= maxPerMin) return false;
-    existing.count += 1;
-    return true;
-  };
 
   app.get("/api/walk-log/latest", (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
@@ -773,12 +931,12 @@ async function startServer() {
           tintColor: "#22C55E",
           versions: [
             {
-              version: "0.1.2",
-              buildVersion: "3",
+              version: "0.5.4",
+              buildVersion: "17",
               date: new Date().toISOString(),
-              localizedDescription: "Senaste bygget av Ledsagare Native.",
+              localizedDescription: "Senaste bygget av Ledsagare Native v0.5.4.",
               downloadURL:
-                "https://github.com/terraminingmc/Ellen-systems/releases/download/latest/Ledsagare-unsigned.ipa",
+                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.4.ipa",
               size: 125242,
               minOSVersion: "16.0",
             },
@@ -1359,10 +1517,14 @@ self.addEventListener("activate", (event) => {
 
     let walkSessionId: string | undefined;
     let isReconnect = false;
+    let isFullDuplexClient = false;
+    let clientPlatform = "web";
     try {
       const reqUrl = new URL(req.url ?? "/live", `http://${req.headers.host ?? "localhost"}`);
       walkSessionId = reqUrl.searchParams.get("sid") || undefined;
       isReconnect = reqUrl.searchParams.get("reconnect") === "1";
+      isFullDuplexClient = reqUrl.searchParams.get("duplex") === "1";
+      clientPlatform = (reqUrl.searchParams.get("client") || "web").slice(0, 16);
     } catch {
       walkSessionId = undefined;
     }
@@ -1370,6 +1532,8 @@ self.addEventListener("activate", (event) => {
     const sid = sessionMeta.sessionId;
     walkSessionManager.logEvent(sid, "server", "live_ws_connect", {
       isReconnect,
+      isFullDuplexClient,
+      clientPlatform,
       ua: String(req.headers["user-agent"] || "").slice(0, 140),
     });
 
@@ -1488,13 +1652,23 @@ self.addEventListener("activate", (event) => {
       currentPromptTempo = null;
     };
 
-    try {
-      session = await liveAi.live.connect({
+    pruneSessionMemoryMaps();
+    const savedResumeHandle = liveResumptionHandles.get(sid)?.handle;
+
+    const connectGeminiLive = (resumeHandle?: string) =>
+      liveAi.live.connect({
         model: "gemini-4-live",
         config: {
           responseModalities: [Modality.AUDIO],
           outputAudioTranscription: {},
           inputAudioTranscription: {},
+          sessionResumption: resumeHandle ? { handle: resumeHandle } : {},
+          realtimeInputConfig: {
+            automaticActivityDetection: {
+              prefixPaddingMs: 300,
+              silenceDurationMs: 650,
+            },
+          },
           thinkingConfig: {
             thinkingLevel: ThinkingLevel.MINIMAL,
           },
@@ -1509,12 +1683,32 @@ self.addEventListener("activate", (event) => {
               prebuiltVoiceConfig: { voiceName: "Zephyr" },
             },
           },
-          tools: [{ functionDeclarations: [END_SESSION_TOOL, LOG_BOOKMARK_TOOL] }],
+          tools: [
+            {
+              functionDeclarations: [
+                END_SESSION_TOOL,
+                LOG_BOOKMARK_TOOL,
+                SET_FLASHLIGHT_TOOL,
+                SET_OBJECT_FINDER_TOOL,
+                REMEMBER_OBJECT_TOOL,
+              ],
+            },
+          ],
           systemInstruction: STEP_ONE_SYSTEM_INSTRUCTION,
         },
         callbacks: {
           onmessage: (message: LiveServerMessage) => {
             if (closed) return;
+
+            if (
+              message.sessionResumptionUpdate?.resumable &&
+              message.sessionResumptionUpdate.newHandle
+            ) {
+              liveResumptionHandles.set(sid, {
+                handle: message.sessionResumptionUpdate.newHandle,
+                updatedAt: Date.now(),
+              });
+            }
 
             if (message.goAway) {
               walkSessionManager.logEvent(sid, "server", "cloud_go_away", {
@@ -1608,16 +1802,64 @@ self.addEventListener("activate", (event) => {
             }
 
             for (const call of message.toolCall?.functionCalls ?? []) {
-              if (call.id && call.name === "end_navigation_session") {
-                walkSessionManager.logEvent(sid, "server", "tool_end_session", {
-                  args: call.args ?? {},
-                });
+              if (
+                call.id &&
+                (call.name === "end_navigation_session" ||
+                  call.name === "set_flashlight" ||
+                  call.name === "set_object_finder")
+              ) {
+                walkSessionManager.logEvent(
+                  sid,
+                  "server",
+                  call.name === "set_flashlight"
+                    ? "tool_set_flashlight"
+                    : call.name === "set_object_finder"
+                      ? "tool_set_object_finder"
+                      : "tool_end_session",
+                  {
+                    args: call.args ?? {},
+                  }
+                );
                 sendJson(clientWs, {
                   type: "tool_call",
                   callId: call.id,
                   name: call.name,
                   args: call.args ?? {},
                 });
+              } else if (call.id && call.name === "remember_object_location") {
+                const rawArgs = (call.args && typeof call.args === "object"
+                  ? call.args
+                  : {}) as Record<string, unknown>;
+                const item = sanitizeShortSv(rawArgs.item, 40);
+                const location = sanitizeShortSv(rawArgs.location, 100);
+                if (item && location) {
+                  const list = walkVisualMemory.get(sid) ?? [];
+                  const deduped = list.filter(
+                    (entry) => entry.item.toLowerCase() !== item.toLowerCase()
+                  );
+                  deduped.push({ item, location, updatedAt: Date.now() });
+                  while (deduped.length > 12) {
+                    deduped.shift();
+                  }
+                  walkVisualMemory.set(sid, deduped);
+                  walkSessionManager.logEvent(sid, "server", "visual_memory_saved", {
+                    item,
+                    location,
+                  });
+                }
+                try {
+                  session?.sendToolResponse({
+                    functionResponses: [
+                      {
+                        id: call.id,
+                        name: call.name,
+                        response: { result: "Sparat i visuellt korttidsminne" },
+                      },
+                    ],
+                  });
+                } catch {
+                  // Ignore if session closing
+                }
               } else if (call.id && call.name === "log_test_bookmark") {
                 const rawArgs = (call.args && typeof call.args === "object"
                   ? call.args
@@ -1750,13 +1992,34 @@ self.addEventListener("activate", (event) => {
         },
       });
 
+    let resumedExistingSession = false;
+    try {
+      if (savedResumeHandle) {
+        try {
+          session = await connectGeminiLive(savedResumeHandle);
+          resumedExistingSession = true;
+        } catch (resumeErr) {
+          console.warn(
+            "[live] sessionResumption handle expired/rejected, starting fresh Live session:",
+            resumeErr instanceof Error ? resumeErr.message : resumeErr
+          );
+          liveResumptionHandles.delete(sid);
+          session = await connectGeminiLive(undefined);
+        }
+      } else {
+        session = await connectGeminiLive(undefined);
+      }
+
       if (closed) {
         session.close();
         return;
       }
 
-      walkSessionManager.logEvent(sid, "server", "live_ready", { isReconnect });
-      sendJson(clientWs, { type: "ready" });
+      walkSessionManager.logEvent(sid, "server", "live_ready", {
+        isReconnect,
+        resumedExistingSession,
+      });
+      sendJson(clientWs, { type: "ready", resumed: resumedExistingSession });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Kunde inte ansluta till Gemini Live";
       walkSessionManager.logEvent(sid, "server", "live_connect_error", { message: msg });
@@ -1834,17 +2097,22 @@ self.addEventListener("activate", (event) => {
             });
           } else if (tag === 0x02) {
             const nowMs = Date.now();
-            // Server-side half-duplex safety guard: drop stray in-flight mic packets while Gemini is
-            // answering a prompt or within 950ms of turnComplete so echo/race packets never interrupt a turn.
-            const activePromptOrEchoTail =
-              (isModelSpeaking && nowMs - lastModelActivityAt < 7500) ||
-              (lastTurnCompletedAt > 0 && nowMs - lastTurnCompletedAt < 950);
-            if (activePromptOrEchoTail) {
-              return;
+            // Web/Safari half-duplex echo guard: drop stray mic packets while Gemini is speaking.
+            // Native iOS (`duplex=1`) uses hardware VoiceProcessingIO AEC + Bluetooth headset/smart-glasses
+            // routing + client-side barge-in/Tap-to-Dictate gating, unlocking 100% true full-duplex speech.
+            if (!isFullDuplexClient) {
+              const activePromptOrEchoTail =
+                (isModelSpeaking && nowMs - lastModelActivityAt < 7500) ||
+                (lastTurnCompletedAt > 0 && nowMs - lastTurnCompletedAt < 950);
+              if (activePromptOrEchoTail) {
+                return;
+              }
             }
             if (preemptedTurnActive) {
               preemptedTurnActive = false;
               preemptedUntil = 0;
+              droppingInterruptedTail = true;
+              dropTailUntil = Math.max(dropTailUntil, nowMs + 450);
             }
             audioStreamActive = true;
             lastAudioInAt = nowMs;
@@ -1864,6 +2132,9 @@ self.addEventListener("activate", (event) => {
           speedMps?: number | null;
           motionState?: string | null;
           syncContext?: unknown;
+          localOcrText?: unknown;
+          barcodeSummary?: unknown;
+          handSummary?: unknown;
           labelSv?: string;
           direction?: string;
           suggestedFreeSide?: string;
@@ -1880,12 +2151,15 @@ self.addEventListener("activate", (event) => {
 
         if (msg.type === "local_preempt") {
           closeOpenAudioStream("local_preempt");
+          lastTurnCompletedAt = 0;
           if (isModelSpeaking || turnOutputText || turnAudioBytes > 0 || currentPromptType) {
             preemptedTurnActive = true;
             preemptedUntil = Date.now() + 5500;
             isModelSpeaking = false;
             flushTurnLog(true);
             sendJson(clientWs, { type: "interrupted" });
+          } else {
+            isModelSpeaking = false;
           }
           return;
         }
@@ -1978,14 +2252,47 @@ self.addEventListener("activate", (event) => {
             dropTailUntil = Date.now() + 650;
           }
           const syncInfo = formatDynamicSyncCue(msg.syncContext, "describe_now");
+          const detailCue = formatLocalVisionDetailCue(
+            msg.localOcrText,
+            msg.barcodeSummary,
+            msg.handSummary
+          );
+          const memoryCue = formatVisualMemoryCue(sid);
           sendTurnPrompt(
             "describe_now",
-            MANUAL_DESCRIBE_PROMPT + pitchCue + syncInfo.cue,
+            MANUAL_DESCRIBE_PROMPT + pitchCue + detailCue + memoryCue + syncInfo.cue,
             {
               pitchDeg: msg.pitchDeg ?? null,
               tempo: syncInfo.tempo,
               syncObstacles: syncInfo.obstacleCount,
               hadRecentWarning: syncInfo.hadRecentWarning,
+              hasLocalOcr: Boolean(msg.localOcrText),
+              hasBarcode: Boolean(msg.barcodeSummary),
+              hasHandPose: Boolean(msg.handSummary),
+              ...speedMeta,
+            },
+            { ...speedMeta, tempo: syncInfo.tempo }
+          );
+        } else if (msg.type === "read_text") {
+          if (isModelSpeaking) {
+            droppingInterruptedTail = true;
+            dropTailUntil = Date.now() + 650;
+          }
+          const syncInfo = formatDynamicSyncCue(msg.syncContext, "read_text");
+          const detailCue = formatLocalVisionDetailCue(
+            msg.localOcrText,
+            msg.barcodeSummary,
+            msg.handSummary
+          );
+          sendTurnPrompt(
+            "read_text",
+            READ_TEXT_PROMPT + detailCue + syncInfo.cue,
+            {
+              pitchDeg: msg.pitchDeg ?? null,
+              tempo: syncInfo.tempo,
+              hasLocalOcr: Boolean(msg.localOcrText),
+              hasBarcode: Boolean(msg.barcodeSummary),
+              hasHandPose: Boolean(msg.handSummary),
               ...speedMeta,
             },
             { ...speedMeta, tempo: syncInfo.tempo }

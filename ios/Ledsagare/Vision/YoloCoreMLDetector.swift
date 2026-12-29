@@ -144,12 +144,31 @@ struct YoloPerformanceStats: Sendable {
     let rawTopDetectionsSummary: String
 }
 
-/// Layer 2 ("Vakten") v0.5.0: 100% offline, zero-contention Dual-Processor CoreML Vision Engine:
+/// Real-time 30 FPS non-collision target lock for the 3D Acoustic Stereo Homing Beacon ("Ljudfyr").
+/// Strictly isolated from Layer 2/3 walking collision warnings so cups, remotes, bottles, books, and TVs NEVER trigger false walking stops.
+struct FinderTargetMatch: Sendable {
+    let targetKey: String
+    let labelSv: String
+    let pan: Float          // [-0.92 ... +0.92] stereo azimuth (-left, 0 center, +right)
+    let centeredness: Float // [0.0 ... 1.0], 1.0 = dead center in camera frame
+    let distanceM: Double   // Estimated distance in meters
+    let confidence: Float
+    let timestamp: Double
+}
+
+/// Layer 2 ("Vakten") v0.5.4: 100% offline, zero-contention Dual-Processor CoreML Vision Engine:
 /// - Apple Neural Engine (`yoloQueue`, `.all`): YOLO11s-384 (FP16, raw nms=False) at ~25–29 FPS (~10 ms),
-///   strictly limited to high-reliability safety classes (zero hallucinated "Bänk"/"Mikro"/"Toalett"/"Säng" noise!).
-/// - Metal GPU (`depthQueue`, `.cpuAndGPU`): Apple DepthAnythingV2SmallF16 running asynchronously at ~3–4 Hz
-///   (auto-throttled to ~2 Hz if thermalState >= .serious) — NEVER blocks YOLO or evicts ANE SRAM!
+///   strictly limited to high-reliability safety classes for collision alerts + isolated 30 FPS Object Finder channel.
+/// - Metal GPU (`depthQueue`, `.cpuAndGPU`): Apple DepthAnythingV2SmallF16 running asynchronously at ~3.1 Hz
+///   (auto-throttled to ~1.9 Hz if thermalState >= .serious) on a private copied pixel buffer — NEVER blocks YOLO or starves the camera pool!
 final class YoloCoreMLDetector {
+    private struct FinderSpec {
+        let key: String
+        let cocoNames: [String]
+        let labelSv: String
+        let nominalHeightM: Double
+        let minConfidence: Float
+    }
     private struct ClassProfile {
         let canonicalKey: String
         let labelSv: String
@@ -245,6 +264,7 @@ final class YoloCoreMLDetector {
     private var loggedDepthTensor = false
     private var letterboxBuffer: CVPixelBuffer?
     private var depthInputBuffer: CVPixelBuffer?
+    private var depthSourceCopyBuffer: CVPixelBuffer?
     private var modelName = "ej laddad"
     private var loadMs = 0
     private var warmupMs = 0
@@ -260,9 +280,49 @@ final class YoloCoreMLDetector {
     private var currentAvgInferMs = 0.0
     private var currentWorstInferMs = 0.0
     private var latestRawTopSummary = "inga"
+    private var activeFinderSpec: FinderSpec?
+    private var latestDepthSnapshotForFinder: DepthFrameMetrics?
 
     var onDetections: (([YoloObstacle], VisualFrameMetrics?, DepthFrameMetrics?, YoloPerformanceStats) -> Void)?
+    var onFinderMatch: ((FinderTargetMatch?) -> Void)?
     var onDiagnostic: ((String, String) -> Void)?
+
+    private static let finderCatalog: [String: FinderSpec] = [
+        "cup": FinderSpec(key: "cup", cocoNames: ["cup", "wine glass"], labelSv: "koppen", nominalHeightM: 0.11, minConfidence: 0.28),
+        "bottle": FinderSpec(key: "bottle", cocoNames: ["bottle"], labelSv: "flaskan", nominalHeightM: 0.24, minConfidence: 0.28),
+        "bowl": FinderSpec(key: "bowl", cocoNames: ["bowl"], labelSv: "skålen", nominalHeightM: 0.09, minConfidence: 0.30),
+        "remote": FinderSpec(key: "remote", cocoNames: ["remote"], labelSv: "fjärrkontrollen", nominalHeightM: 0.16, minConfidence: 0.26),
+        "cell phone": FinderSpec(key: "cell phone", cocoNames: ["cell phone"], labelSv: "telefonen", nominalHeightM: 0.15, minConfidence: 0.28),
+        "book": FinderSpec(key: "book", cocoNames: ["book"], labelSv: "boken", nominalHeightM: 0.22, minConfidence: 0.30),
+        "chair": FinderSpec(key: "chair", cocoNames: ["chair"], labelSv: "stolen", nominalHeightM: 0.82, minConfidence: 0.32),
+        "couch": FinderSpec(key: "couch", cocoNames: ["couch"], labelSv: "soffan", nominalHeightM: 0.85, minConfidence: 0.34),
+        "dining table": FinderSpec(key: "dining table", cocoNames: ["dining table"], labelSv: "bordet", nominalHeightM: 0.74, minConfidence: 0.34),
+        "backpack": FinderSpec(key: "backpack", cocoNames: ["backpack", "handbag", "suitcase"], labelSv: "väskan", nominalHeightM: 0.42, minConfidence: 0.28),
+        "umbrella": FinderSpec(key: "umbrella", cocoNames: ["umbrella"], labelSv: "paraplyet", nominalHeightM: 0.80, minConfidence: 0.30),
+        "tv": FinderSpec(key: "tv", cocoNames: ["tv"], labelSv: "tv:n", nominalHeightM: 0.62, minConfidence: 0.32),
+        "laptop": FinderSpec(key: "laptop", cocoNames: ["laptop"], labelSv: "datorn", nominalHeightM: 0.24, minConfidence: 0.30),
+        "refrigerator": FinderSpec(key: "refrigerator", cocoNames: ["refrigerator"], labelSv: "kylskåpet", nominalHeightM: 1.75, minConfidence: 0.36),
+        "sink": FinderSpec(key: "sink", cocoNames: ["sink"], labelSv: "handfatet", nominalHeightM: 0.35, minConfidence: 0.32),
+        "person": FinderSpec(key: "person", cocoNames: ["person"], labelSv: "personen", nominalHeightM: 1.68, minConfidence: 0.42),
+        "open_path": FinderSpec(key: "open_path", cocoNames: [], labelSv: "öppningen", nominalHeightM: 2.0, minConfidence: 0.0)
+    ]
+
+    /// Activates or clears the 30 FPS Acoustic Stereo Object/Opening Finder ("Ljudfyr"). Returns Swedish target label if active.
+    @discardableResult
+    func setFinderTarget(_ rawKey: String?) -> String? {
+        let normalized = rawKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        busyLock.lock()
+        defer { busyLock.unlock() }
+        if normalized.isEmpty || normalized == "off" || normalized == "none" || normalized == "stop" {
+            activeFinderSpec = nil
+            return nil
+        }
+        if let spec = Self.finderCatalog[normalized] {
+            activeFinderSpec = spec
+            return spec.labelSv
+        }
+        return nil
+    }
 
     /// Loads compiled CoreML YOLO11s-384 (ANE) + Apple DepthAnythingV2SmallF16 (Metal GPU) and warms both up.
     func loadModelAsync(completion: @escaping (Result<YoloPerformanceStats, Error>) -> Void) {
@@ -353,15 +413,15 @@ final class YoloCoreMLDetector {
         }
     }
 
-    /// Processes a live camera frame with zero queueing:
+    /// Processes a live camera frame with zero queueing and zero camera-pool starvation:
     /// - EVERY camera frame goes straight to fast ANE YOLO11s-384 (~10 ms -> 25–29 FPS).
-    /// - Every ~280 ms (or ~480 ms when warm), a non-blocking copy is dispatched to Metal GPU `depthQueue`
-    ///   for Apple DepthAnythingV2SmallF16 (~3–4 Hz) — NEVER stalls YOLO!
+    /// - Every ~320 ms (or ~520 ms when warm), a fast memcpy (<0.15 ms) copies the frame into `depthSourceCopyBuffer`
+    ///   before dispatching Metal GPU `depthQueue`, so AVCaptureVideoDataOutput's pixel buffer is released IMMEDIATELY!
     func processFrame(_ pixelBuffer: CVPixelBuffer, timestamp: Double) {
-        // 1. Independently schedule GPU 3D-Depth every ~280ms (3.5 Hz) if GPU depth queue is idle
+        // 1. Independently schedule GPU 3D-Depth every ~320ms (~3.1 Hz) if GPU depth queue is idle
         if let dModel = depthModel {
             let thermal = ProcessInfo.processInfo.thermalState
-            let minDepthInterval: Double = (thermal == .serious || thermal == .critical) ? 0.50 : 0.28
+            let minDepthInterval: Double = (thermal == .serious || thermal == .critical) ? 0.52 : 0.32
             var shouldDispatchDepth = false
             busyLock.lock()
             if !isDepthInferring && (timestamp - lastDepthDispatchTime) >= minDepthInterval {
@@ -372,34 +432,40 @@ final class YoloCoreMLDetector {
             busyLock.unlock()
 
             if shouldDispatchDepth {
-                depthQueue.async { [weak self] in
-                    guard let self else { return }
-                    defer {
-                        self.busyLock.lock()
-                        self.isDepthInferring = false
-                        self.busyLock.unlock()
-                    }
-                    let rawOriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
-                    let extent = rawOriented.extent
-                    guard extent.width > 0, extent.height > 0 else { return }
-                    let upright = (extent.origin.x != 0 || extent.origin.y != 0)
-                        ? rawOriented.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
-                        : rawOriented
+                if let copiedBuf = copyCameraBufferForDepth(pixelBuffer) {
+                    depthQueue.async { [weak self] in
+                        guard let self else { return }
+                        defer {
+                            self.busyLock.lock()
+                            self.isDepthInferring = false
+                            self.busyLock.unlock()
+                        }
+                        let rawOriented = CIImage(cvPixelBuffer: copiedBuf).oriented(.right)
+                        let extent = rawOriented.extent
+                        guard extent.width > 0, extent.height > 0 else { return }
+                        let upright = (extent.origin.x != 0 || extent.origin.y != 0)
+                            ? rawOriented.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+                            : rawOriented
 
-                    if let dm = self.runDepthInference(
-                        model: dModel,
-                        upright: upright,
-                        srcW: extent.width,
-                        srcH: extent.height,
-                        timestamp: timestamp
-                    ) {
-                        self.busyLock.lock()
-                        self.depthInferEmaMs = self.depthInferEmaMs > 0
-                            ? (0.35 * dm.depthInferMs + 0.65 * self.depthInferEmaMs)
-                            : dm.depthInferMs
-                        self.pendingDepthResult = dm
-                        self.busyLock.unlock()
+                        if let dm = self.runDepthInference(
+                            model: dModel,
+                            upright: upright,
+                            srcW: extent.width,
+                            srcH: extent.height,
+                            timestamp: timestamp
+                        ) {
+                            self.busyLock.lock()
+                            self.depthInferEmaMs = self.depthInferEmaMs > 0
+                                ? (0.35 * dm.depthInferMs + 0.65 * self.depthInferEmaMs)
+                                : dm.depthInferMs
+                            self.pendingDepthResult = dm
+                            self.busyLock.unlock()
+                        }
                     }
+                } else {
+                    busyLock.lock()
+                    isDepthInferring = false
+                    busyLock.unlock()
                 }
             }
         }
@@ -462,13 +528,14 @@ final class YoloCoreMLDetector {
             let drawWNorm = max(0.05, Double(drawW / canvasDim))
             let drawHNorm = max(0.05, Double(drawH / canvasDim))
 
-            let rawDetections = self.predictAndDecodeYolo(
+            let (rawDetections, finderMatch) = self.predictAndDecodeYolo(
                 model: yModel,
                 pixelBuffer: targetBuf,
                 padXNorm: padXNorm,
                 padYNorm: padYNorm,
                 drawWNorm: drawWNorm,
-                drawHNorm: drawHNorm
+                drawHNorm: drawHNorm,
+                timestamp: timestamp
             )
 
             let inferMs = (CACurrentMediaTime() - t0) * 1000.0
@@ -492,12 +559,26 @@ final class YoloCoreMLDetector {
 
             // Pick up any newly completed async 3D-Depth frame from GPU queue
             var freshDepth: DepthFrameMetrics?
+            var finderSpecNow: FinderSpec?
+            var depthForFinder: DepthFrameMetrics?
             self.busyLock.lock()
             if let readyDepth = self.pendingDepthResult {
                 freshDepth = readyDepth
+                self.latestDepthSnapshotForFinder = readyDepth
                 self.pendingDepthResult = nil
             }
+            finderSpecNow = self.activeFinderSpec
+            depthForFinder = self.latestDepthSnapshotForFinder
             self.busyLock.unlock()
+
+            if let spec = finderSpecNow {
+                if spec.key == "open_path" {
+                    let openMatch = Self.computeOpenPathFinderMatch(depth: depthForFinder, timestamp: timestamp)
+                    self.onFinderMatch?(openMatch)
+                } else {
+                    self.onFinderMatch?(finderMatch)
+                }
+            }
 
             self.onDetections?(obstacles, visualMetrics, freshDepth, self.snapshotStats())
         }
@@ -956,15 +1037,16 @@ final class YoloCoreMLDetector {
         padXNorm: Double,
         padYNorm: Double,
         drawWNorm: Double,
-        drawHNorm: Double
-    ) -> [RawDetection] {
+        drawHNorm: Double,
+        timestamp: Double
+    ) -> ([RawDetection], FinderTargetMatch?) {
         guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
             model.inputName: MLFeatureValue(pixelBuffer: pixelBuffer)
-        ]) else { return [] }
+        ]) else { return ([], nil) }
 
         guard let outFeatures = try? model.mlModel.prediction(from: provider),
               let multiArray = outFeatures.featureValue(for: model.outputName)?.multiArrayValue
-        else { return [] }
+        else { return ([], nil) }
 
         let shape = multiArray.shape.map { $0.intValue }
         let strides = multiArray.strides.map { $0.intValue }
@@ -1000,22 +1082,40 @@ final class YoloCoreMLDetector {
                 channelStride = strides[1]
             }
         } else {
-            return []
+            return ([], nil)
         }
 
-        let maxClassCount = min(model.classProfiles.count, numChannels - 4)
-        guard maxClassCount > 0, numAnchors > 0 else { return [] }
+        let maxClassCount = min(model.classNames.count, numChannels - 4)
+        guard maxClassCount > 0, numAnchors > 0 else { return ([], nil) }
 
         if !loggedYoloTensor {
             loggedYoloTensor = true
             onDiagnostic?("yolo_tensor", "c shape=\(shape) dt=\(multiArray.dataType.rawValue) rel=\(model.relevantIndices.count)")
         }
 
-        let maxClassIdx = model.relevantIndices.filter { $0 < maxClassCount }.max() ?? 0
+        busyLock.lock()
+        let activeFinder = self.activeFinderSpec
+        busyLock.unlock()
+
+        var finderIndices: [Int] = []
+        if let spec = activeFinder, !spec.cocoNames.isEmpty {
+            for (idx, rawName) in model.classNames.enumerated() where idx < maxClassCount {
+                if spec.cocoNames.contains(rawName.lowercased()) {
+                    finderIndices.append(idx)
+                }
+            }
+        }
+
+        let maxSafetyIdx = model.relevantIndices.filter { $0 < maxClassCount }.max() ?? 0
+        let maxFinderIdx = finderIndices.max() ?? 0
+        let maxClassIdx = max(maxSafetyIdx, maxFinderIdx)
         let maxNeededElement = (4 + maxClassIdx) * channelStride + (numAnchors - 1) * anchorStride
         let invInput = 1.0 / Double(Self.yoloInputSize)
         var candidates: [RawDetection] = []
         candidates.reserveCapacity(24)
+
+        var bestFinderScore: Float = 0.0
+        var bestFinderBox: CGRect?
 
         multiArray.withUnsafeBytes { rawBuf in
             guard let basePtr = rawBuf.baseAddress else { return }
@@ -1049,12 +1149,42 @@ final class YoloCoreMLDetector {
                 var bestScore: Float = 0.0
                 var bestProfile: ClassProfile?
 
-                for cIdx in model.relevantIndices where cIdx < maxClassCount {
+                for cIdx in model.relevantIndices where cIdx < model.classProfiles.count && cIdx < maxClassCount {
                     let score = readVal((4 + cIdx) * channelStride + aBase)
                     if score > bestScore, let prof = model.classProfiles[cIdx], score >= prof.minConfidence {
                         bestScore = score
                         bestClassIdx = cIdx
                         bestProfile = prof
+                    }
+                }
+
+                // Isolated 30 FPS Object Finder scan (only runs when user requested an object via Ljudfyr!)
+                if let spec = activeFinder, !finderIndices.isEmpty {
+                    var fScore: Float = 0.0
+                    for fIdx in finderIndices {
+                        let s = readVal((4 + fIdx) * channelStride + aBase)
+                        if s > fScore { fScore = s }
+                    }
+                    if fScore >= spec.minConfidence && fScore > bestFinderScore {
+                        let fRawCx = Double(readVal(0 * channelStride + aBase))
+                        let fRawCy = Double(readVal(1 * channelStride + aBase))
+                        let fRawW = Double(readVal(2 * channelStride + aBase))
+                        let fRawH = Double(readVal(3 * channelStride + aBase))
+                        let fPx = (fRawCx > 2.0 || fRawCy > 2.0 || fRawW > 2.0 || fRawH > 2.0)
+                        let fCx = fPx ? fRawCx * invInput : fRawCx
+                        let fCy = fPx ? fRawCy * invInput : fRawCy
+                        let fW = fPx ? fRawW * invInput : fRawW
+                        let fH = fPx ? fRawH * invInput : fRawH
+                        let fx1 = max(0.0, min(1.0, ((fCx - fW * 0.5) - padXNorm) / drawWNorm))
+                        let fx2 = max(0.0, min(1.0, ((fCx + fW * 0.5) - padXNorm) / drawWNorm))
+                        let fyTop = max(0.0, min(1.0, ((fCy - fH * 0.5) - padYNorm) / drawHNorm))
+                        let fyBot = max(0.0, min(1.0, ((fCy + fH * 0.5) - padYNorm) / drawHNorm))
+                        let fbw = fx2 - fx1
+                        let fbh = fyBot - fyTop
+                        if fbw >= 0.025 && fbh >= 0.025 {
+                            bestFinderScore = fScore
+                            bestFinderBox = CGRect(x: fx1, y: 1.0 - fyBot, width: fbw, height: fbh)
+                        }
                     }
                 }
 
@@ -1155,7 +1285,66 @@ final class YoloCoreMLDetector {
             }
         }
 
-        return kept
+        var computedFinderMatch: FinderTargetMatch?
+        if let spec = activeFinder, let fBox = bestFinderBox, bestFinderScore >= spec.minConfidence {
+            let midX = Double(fBox.midX)
+            let pan = Float(max(-0.92, min(0.92, (midX - 0.5) * 2.15)))
+            let centered = Float(max(0.0, min(1.0, 1.0 - abs(midX - 0.5) / 0.42)))
+            let effH = max(0.04, Double(fBox.height))
+            let dist = max(0.20, min(6.0, (spec.nominalHeightM * Self.normalizedVerticalFocal) / effH))
+            computedFinderMatch = FinderTargetMatch(
+                targetKey: spec.key,
+                labelSv: spec.labelSv,
+                pan: pan,
+                centeredness: centered,
+                distanceM: dist,
+                confidence: min(1.0, bestFinderScore),
+                timestamp: timestamp
+            )
+        }
+
+        return (kept, computedFinderMatch)
+    }
+
+    /// Uses the 64x48 3D Depth map to locate the deepest open doorway / free corridor in front of the user ("Ljudfyr mot öppningen").
+    private static func computeOpenPathFinderMatch(depth: DepthFrameMetrics?, timestamp: Double) -> FinderTargetMatch? {
+        guard let dm = depth, !dm.normalizedGrid.isEmpty, !dm.hasDropOffTrough else { return nil }
+        let cols = 7
+        var bestCol = 3
+        var lowestDisparity = Double.greatestFiniteMagnitude
+        for c in 0..<cols {
+            let x1 = 0.08 + Double(c) * (0.84 / Double(cols))
+            let x2 = x1 + (0.84 / Double(cols))
+            let medDisp = DepthFrameMetrics.regionQuantile(
+                grid: dm.normalizedGrid,
+                w: dm.gridW,
+                h: dm.gridH,
+                x1: x1,
+                y1: 0.28,
+                x2: x2,
+                y2: 0.66,
+                q: 0.50
+            )
+            if medDisp < lowestDisparity {
+                lowestDisparity = medDisp
+                bestCol = c
+            }
+        }
+        // Only emit an open-path beacon if that corridor is genuinely open (disparity meaningfully lower than near floor)
+        guard lowestDisparity < max(0.45, dm.floorNear50 * 0.78) else { return nil }
+        let centerNorm = (Double(bestCol) + 0.5) / Double(cols) // [0..1]
+        let pan = Float(max(-0.90, min(0.90, (centerNorm - 0.5) * 2.1)))
+        let centered = Float(max(0.0, min(1.0, 1.0 - abs(centerNorm - 0.5) / 0.42)))
+        let estOpenMeters = max(1.2, min(4.5, 0.95 / max(0.18, lowestDisparity)))
+        return FinderTargetMatch(
+            targetKey: "open_path",
+            labelSv: "öppningen",
+            pan: pan,
+            centeredness: centered,
+            distanceM: estOpenMeters,
+            confidence: 0.85,
+            timestamp: timestamp
+        )
     }
 
     // MARK: - Tracking
@@ -1328,17 +1517,21 @@ final class YoloCoreMLDetector {
         case "traffic light":
             return ClassProfile(canonicalKey: "traffic_light", labelSv: "Trafikljus", nominalHeightM: 1.20, minConfidence: 0.45, minNamedConfidence: 0.50, isMovingActor: false, isVehicle: false, isStaticFurniture: false, specificity: 3)
 
-        // Proven reliable indoor furniture/appliances ONLY (high confidence so YOLO never hallucinates wrong names!)
+        // Proven reliable indoor furniture/appliances + floor obstacles (backed by 3D-depth floor-flatness verification in Layer 3)
         case "chair":
-            return ClassProfile(canonicalKey: "chair", labelSv: "Stol", nominalHeightM: 0.82, minConfidence: 0.42, minNamedConfidence: 0.48, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "chair", labelSv: "Stol", nominalHeightM: 0.82, minConfidence: 0.34, minNamedConfidence: 0.40, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "dining table":
-            return ClassProfile(canonicalKey: "table", labelSv: "Bord", nominalHeightM: 0.74, minConfidence: 0.44, minNamedConfidence: 0.50, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "table", labelSv: "Bord", nominalHeightM: 0.74, minConfidence: 0.35, minNamedConfidence: 0.40, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "couch":
-            return ClassProfile(canonicalKey: "couch", labelSv: "Soffa", nominalHeightM: 0.85, minConfidence: 0.46, minNamedConfidence: 0.52, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "couch", labelSv: "Soffa", nominalHeightM: 0.85, minConfidence: 0.36, minNamedConfidence: 0.42, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "refrigerator":
-            return ClassProfile(canonicalKey: "refrigerator", labelSv: "Kylskåp", nominalHeightM: 1.78, minConfidence: 0.55, minNamedConfidence: 0.62, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "refrigerator", labelSv: "Kylskåp", nominalHeightM: 1.78, minConfidence: 0.42, minNamedConfidence: 0.48, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "oven":
-            return ClassProfile(canonicalKey: "oven", labelSv: "Spis", nominalHeightM: 0.88, minConfidence: 0.55, minNamedConfidence: 0.62, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "oven", labelSv: "Spis", nominalHeightM: 0.88, minConfidence: 0.42, minNamedConfidence: 0.48, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+        case "potted plant":
+            return ClassProfile(canonicalKey: "plant", labelSv: "Krukväxt", nominalHeightM: 0.58, minConfidence: 0.42, minNamedConfidence: 0.48, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+        case "backpack":
+            return ClassProfile(canonicalKey: "bag", labelSv: "Väska", nominalHeightM: 0.48, minConfidence: 0.44, minNamedConfidence: 0.50, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         default:
             return nil
         }
@@ -1523,6 +1716,55 @@ final class YoloCoreMLDetector {
             &buf
         )
         depthInputBuffer = buf
+    }
+
+    /// Synchronously copies a non-planar 32BGRA camera CVPixelBuffer into a private reusable IOSurface buffer
+    /// (<0.15 ms on A15) so AVCaptureVideoDataOutput's pixel buffer is returned to the camera pool immediately
+    /// instead of being held for ~195 ms during asynchronous Metal GPU 3D-depth inference.
+    private func copyCameraBufferForDepth(_ src: CVPixelBuffer) -> CVPixelBuffer? {
+        let w = CVPixelBufferGetWidth(src)
+        let h = CVPixelBufferGetHeight(src)
+        let fmt = CVPixelBufferGetPixelFormatType(src)
+        guard w > 0, h > 0, !CVPixelBufferIsPlanar(src) else { return nil }
+
+        if depthSourceCopyBuffer == nil
+            || CVPixelBufferGetWidth(depthSourceCopyBuffer!) != w
+            || CVPixelBufferGetHeight(depthSourceCopyBuffer!) != h
+            || CVPixelBufferGetPixelFormatType(depthSourceCopyBuffer!) != fmt {
+            var newBuf: CVPixelBuffer?
+            let attrs: [String: Any] = [
+                kCVPixelBufferCGImageCompatibilityKey as String: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+            ]
+            let status = CVPixelBufferCreate(kCFAllocatorDefault, w, h, fmt, attrs as CFDictionary, &newBuf)
+            guard status == kCVReturnSuccess else { return nil }
+            depthSourceCopyBuffer = newBuf
+        }
+
+        guard let dst = depthSourceCopyBuffer else { return nil }
+        CVPixelBufferLockBaseAddress(src, .readOnly)
+        CVPixelBufferLockBaseAddress(dst, [])
+        defer {
+            CVPixelBufferUnlockBaseAddress(dst, [])
+            CVPixelBufferUnlockBaseAddress(src, .readOnly)
+        }
+
+        guard let srcBase = CVPixelBufferGetBaseAddress(src),
+              let dstBase = CVPixelBufferGetBaseAddress(dst)
+        else { return nil }
+
+        let srcBpr = CVPixelBufferGetBytesPerRow(src)
+        let dstBpr = CVPixelBufferGetBytesPerRow(dst)
+        if srcBpr == dstBpr {
+            memcpy(dstBase, srcBase, srcBpr * h)
+        } else {
+            let rowBytes = min(srcBpr, dstBpr)
+            for y in 0..<h {
+                memcpy(dstBase.advanced(by: y * dstBpr), srcBase.advanced(by: y * srcBpr), rowBytes)
+            }
+        }
+        return dst
     }
 
     private func runYoloWarmup(model: LoadedYoloModel) {

@@ -10,8 +10,10 @@ private final class CrossLayerSyncState {
     private let lock = NSLock()
 
     private var isSessionRunning = false
+    private var sessionStartedAt: Double = 0
     private var localAlertLockUntil: Double = 0
     private var lastCloudAudioTime: Double = 0
+    private var awaitingCloudReplyUntil: Double = 0
     private var lastCloudPromptSentAt: Double = 0
     private var lastWalkAheadPromptAt: Double = 0
     private var lastStopEventAt: Double = 0
@@ -20,19 +22,26 @@ private final class CrossLayerSyncState {
     private var latestLiveJpeg: Data?
     private var latestObstacles: [YoloObstacle] = []
     private var cloudTurnTranscript = ""
+    private var latestCameraFrameAt: Double = 0
 
-    // Microphone VAD gate state
+    // Microphone Full-Duplex, 300ms Pre-Roll First-Syllable Buffer & Forced-Dictation VAD gate state (only called on micEmitQueue!)
     private var micGateOpen = false
     private var micLastVoiceAt: Double = 0
     private var micBargeInStreak = 0
+    private var forcedDictationUntil: Double = 0
+    private var forcedDictationHeardVoice = false
+    private var micPreRollChunks: [Data] = []
 
-    func resetForSessionStart() {
+    func resetForSessionStart(now: Double = CACurrentMediaTime()) {
         lock.lock()
         isSessionRunning = true
+        sessionStartedAt = now
         localAlertLockUntil = 0
         lastCloudAudioTime = 0
-        lastCloudPromptSentAt = 0
-        lastWalkAheadPromptAt = 0
+        awaitingCloudReplyUntil = 0
+        // Seed prompt timestamps to `now` so walk_ahead NEVER fires prematurely during startup!
+        lastCloudPromptSentAt = now
+        lastWalkAheadPromptAt = now
         lastStopEventAt = 0
         stopAfterPromptGeneration &+= 1
         didSendStartupNarration = false
@@ -42,15 +51,23 @@ private final class CrossLayerSyncState {
         micGateOpen = false
         micLastVoiceAt = 0
         micBargeInStreak = 0
+        forcedDictationUntil = 0
+        forcedDictationHeardVoice = false
+        micPreRollChunks.removeAll(keepingCapacity: true)
+        latestCameraFrameAt = now
         lock.unlock()
     }
 
     func markSessionStopped() {
         lock.lock()
         isSessionRunning = false
+        awaitingCloudReplyUntil = 0
         stopAfterPromptGeneration &+= 1
         micGateOpen = false
         micBargeInStreak = 0
+        forcedDictationUntil = 0
+        forcedDictationHeardVoice = false
+        micPreRollChunks.removeAll(keepingCapacity: true)
         lock.unlock()
     }
 
@@ -58,10 +75,28 @@ private final class CrossLayerSyncState {
         lock.lock()
         localAlertLockUntil = max(localAlertLockUntil, now + lockSeconds)
         lastStopEventAt = now
+        awaitingCloudReplyUntil = 0
         stopAfterPromptGeneration &+= 1
         cloudTurnTranscript = ""
         micGateOpen = false
         micBargeInStreak = 0
+        forcedDictationUntil = 0
+        forcedDictationHeardVoice = false
+        micPreRollChunks.removeAll(keepingCapacity: true)
+        lock.unlock()
+    }
+
+    /// Opens an immediate, ultra-sensitive 7.5s dictation window so the user can ask a question in a calm normal voice without shouting.
+    func activateForcedDictationWindow(durationSec: Double = 7.5, now: Double = CACurrentMediaTime()) {
+        lock.lock()
+        awaitingCloudReplyUntil = 0
+        lastCloudAudioTime = 0
+        cloudTurnTranscript = ""
+        micBargeInStreak = 0
+        micGateOpen = false
+        forcedDictationHeardVoice = false
+        micPreRollChunks.removeAll(keepingCapacity: true)
+        forcedDictationUntil = now + durationSec
         lock.unlock()
     }
 
@@ -85,6 +120,19 @@ private final class CrossLayerSyncState {
         lock.unlock()
     }
 
+    func markCameraFrameArrived(now: Double = CACurrentMediaTime()) {
+        lock.lock()
+        latestCameraFrameAt = now
+        lock.unlock()
+    }
+
+    func secondsSinceLastCameraFrame(now: Double = CACurrentMediaTime()) -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        guard latestCameraFrameAt > 0 else { return 0 }
+        return max(0, now - latestCameraFrameAt)
+    }
+
     func takeStartupNarrationSlot() -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -98,6 +146,7 @@ private final class CrossLayerSyncState {
         defer { lock.unlock() }
         guard isSessionRunning, now >= localAlertLockUntil else { return false }
         lastCloudAudioTime = now
+        awaitingCloudReplyUntil = 0
         return true
     }
 
@@ -111,6 +160,7 @@ private final class CrossLayerSyncState {
     func flushCloudTranscript() -> String {
         lock.lock()
         defer { lock.unlock() }
+        awaitingCloudReplyUntil = 0
         let result = cloudTurnTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         cloudTurnTranscript = ""
         return result
@@ -118,73 +168,141 @@ private final class CrossLayerSyncState {
 
     func clearCloudTranscript() {
         lock.lock()
+        awaitingCloudReplyUntil = 0
         cloudTurnTranscript = ""
         lock.unlock()
     }
 
     enum MicGateAction {
         case ignore
-        case sendAudio
-        case bargeInAndSendAudio
+        case sendAudio([Data])
+        case bargeInAndSendAudio([Data])
         case sendStreamEnd
     }
 
-    func evaluateMicChunk(rms: Float, cloudPlaying: Bool, liveReady: Bool, now: Double = CACurrentMediaTime()) -> MicGateAction {
+    private func pushPreRollLocked(_ chunk: Data) {
+        micPreRollChunks.append(chunk)
+        if micPreRollChunks.count > 3 {
+            micPreRollChunks.removeFirst(micPreRollChunks.count - 3)
+        }
+    }
+
+    private func drainPreRollPlusCurrentLocked(_ chunk: Data) -> [Data] {
+        if micPreRollChunks.isEmpty {
+            return [chunk]
+        }
+        var out = micPreRollChunks
+        micPreRollChunks.removeAll(keepingCapacity: true)
+        out.append(chunk)
+        return out
+    }
+
+    func evaluateMicChunk(
+        pcmChunk: Data,
+        rms: Float,
+        cloudPlaying: Bool,
+        localPlaying: Bool,
+        liveReady: Bool,
+        externalHeadsetOrGlasses: Bool,
+        voiceProcActive: Bool,
+        now: Double = CACurrentMediaTime()
+    ) -> MicGateAction {
         lock.lock()
         defer { lock.unlock() }
 
+        let inForcedDictation = now < forcedDictationUntil
+        let inStartupQuiet = !inForcedDictation && sessionStartedAt > 0 && (now - sessionStartedAt) < 2.5
         let localLocked = now < localAlertLockUntil
-        let inCloudEchoTail = !cloudPlaying && lastCloudAudioTime > 0 && (now - lastCloudAudioTime) < 0.55
 
-        if !isSessionRunning || localLocked || !liveReady {
+        // NEVER leak start chime, local Swedish alerts, or dictation earcon into Gemini Live!
+        if !isSessionRunning || inStartupQuiet || localLocked || localPlaying || !liveReady {
             let wasOpen = micGateOpen
             micGateOpen = false
             micBargeInStreak = 0
+            micPreRollChunks.removeAll(keepingCapacity: true)
             return wasOpen ? .sendStreamEnd : .ignore
         }
 
+        // Priority A: Explicit Tap-to-Dictate window ("Fråga med rösten") — zero barge-in barrier, whisper-sensitive!
+        if inForcedDictation {
+            if !micGateOpen {
+                micGateOpen = true
+                micLastVoiceAt = now
+            }
+            if rms >= 0.011 {
+                forcedDictationHeardVoice = true
+                micLastVoiceAt = now
+            }
+            if forcedDictationHeardVoice && (now - micLastVoiceAt) >= 1.05 {
+                micGateOpen = false
+                forcedDictationUntil = 0
+                forcedDictationHeardVoice = false
+                micPreRollChunks.removeAll(keepingCapacity: true)
+                return .sendStreamEnd
+            }
+            return .sendAudio([pcmChunk])
+        }
+
+        // Priority B: True Full-Duplex Barge-In while Gemini Live is speaking (with 300ms pre-roll so first word is NEVER clipped!):
         if cloudPlaying {
-            // Hardware VoiceProcessingIO cancels loudspeaker echo; require clear speech (>= 0.045 RMS for 200 ms) to barge in.
-            if rms >= 0.045 {
+            let bargeThreshold: Float = externalHeadsetOrGlasses ? 0.024 : (voiceProcActive ? 0.048 : 0.075)
+            let requiredChunks: Int = externalHeadsetOrGlasses ? 2 : (voiceProcActive ? 3 : 4)
+            if rms >= bargeThreshold {
                 micBargeInStreak += 1
-                if micBargeInStreak >= 2 {
+                pushPreRollLocked(pcmChunk)
+                if micBargeInStreak >= requiredChunks {
                     micGateOpen = true
                     micLastVoiceAt = now
                     micBargeInStreak = 0
-                    return .bargeInAndSendAudio
+                    awaitingCloudReplyUntil = 0
+                    let burst = micPreRollChunks
+                    micPreRollChunks.removeAll(keepingCapacity: true)
+                    return .bargeInAndSendAudio(burst)
                 }
             } else {
                 micBargeInStreak = 0
+                micPreRollChunks.removeAll(keepingCapacity: true)
             }
             return .ignore
         }
 
         micBargeInStreak = 0
 
+        let echoTailSec: Double = externalHeadsetOrGlasses ? 0.0 : (voiceProcActive ? 0.30 : 0.65)
+        let inCloudEchoTail = echoTailSec > 0 && lastCloudAudioTime > 0 && (now - lastCloudAudioTime) < echoTailSec
         if inCloudEchoTail && !micGateOpen {
+            micPreRollChunks.removeAll(keepingCapacity: true)
             return .ignore
         }
 
-        if rms >= 0.015 {
+        let openThreshold: Float = externalHeadsetOrGlasses ? 0.014 : 0.017
+        if rms >= openThreshold {
+            let openingNow = !micGateOpen
             micGateOpen = true
             micLastVoiceAt = now
-            return .sendAudio
+            let chunks = openingNow ? drainPreRollPlusCurrentLocked(pcmChunk) : [pcmChunk]
+            return .sendAudio(chunks)
         }
 
         if micGateOpen {
-            if (now - micLastVoiceAt) <= 0.90 {
-                return .sendAudio
+            if (now - micLastVoiceAt) <= 0.95 {
+                return .sendAudio([pcmChunk])
             } else {
                 micGateOpen = false
+                micPreRollChunks.removeAll(keepingCapacity: true)
                 return .sendStreamEnd
             }
         }
 
+        // Keep rolling 300ms silent/onset pre-roll so soft Swedish consonants ("Hur...", "Vad...", "Hitta...") are never clipped!
+        pushPreRollLocked(pcmChunk)
         return .ignore
     }
 
     struct PromptSnapshot {
+        let sessionAgeSec: Double
         let localLocked: Bool
+        let awaitingReply: Bool
         let sinceStop: Double
         let sinceCloudAudio: Double
         let sinceLastPrompt: Double
@@ -198,7 +316,9 @@ private final class CrossLayerSyncState {
         lock.lock()
         defer { lock.unlock() }
         return PromptSnapshot(
+            sessionAgeSec: sessionStartedAt > 0 ? (now - sessionStartedAt) : 0,
             localLocked: now < localAlertLockUntil,
+            awaitingReply: now < awaitingCloudReplyUntil,
             sinceStop: lastStopEventAt > 0 ? (now - lastStopEventAt) : 99.0,
             sinceCloudAudio: lastCloudAudioTime > 0 ? (now - lastCloudAudioTime) : 99.0,
             sinceLastPrompt: lastCloudPromptSentAt > 0 ? (now - lastCloudPromptSentAt) : 99.0,
@@ -215,6 +335,7 @@ private final class CrossLayerSyncState {
             localAlertLockUntil = 0
         }
         lastCloudPromptSentAt = now
+        awaitingCloudReplyUntil = now + 5.5
         if isWalkAhead {
             lastWalkAheadPromptAt = now
         }
@@ -248,6 +369,17 @@ final class GuideCoordinator: ObservableObject {
     private var latestMicRms: Float = 0
     private var latestPitchDeg: Double = 0
     private var lastHandledTurnResetCount: Int = 0
+    private var isCameraPausedBySystem = false
+    private var lastCameraPauseWarnedAt: Double = 0
+    private var pendingGoAwayRotation = false
+    private var manualTorchOverride: Bool? = nil
+    private var autoTorchActive = false
+    private var activeFinderLabelSv: String? = nil
+    private var finderExpiresAt: Double = 0
+    private var lastFinderPingAt: Double = 0
+    private var lastFinderHapticAt: Double = 0
+    private var finderReachedStreak: Int = 0
+    private var foregroundObserver: NSObjectProtocol?
 
     init() {
         stateCancellable = stateMachine.objectWillChange.sink { [weak self] _ in
@@ -260,8 +392,17 @@ final class GuideCoordinator: ObservableObject {
         configureAudioCallbacks()
         configureLiveCallbacks()
         configureVisionAndControlCallbacks()
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isActive else { return }
+                self.cameraSession.resumeIfNeeded()
+            }
+        }
 
-        // Preload CoreML YOLO11s-384 + DepthAnythingV2 in background so starting a walk is instant
         yoloDetector.loadModelAsync { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -287,35 +428,167 @@ final class GuideCoordinator: ObservableObject {
         }
     }
 
-    /// Manual VoiceOver button: immediately asks Layer 1 (Gemini Live) to describe the current view.
+    /// Manual VoiceOver button: captures a sharp 960px frame + local Apple Vision OCR/finger check and asks Gemini Live to describe.
     func describeNow() {
         guard isActive else { return }
         let now = CACurrentMediaTime()
         let snap = shared.snapshotForPrompt(now: now)
 
-        // Strict safety invariant: never override an active local acuteStop/caution
         if snap.localLocked { return }
 
         guard liveClient.isLiveReady else {
-            audioEngine.speakLocal("Molnbeskrivningen återansluter. Lokal hindervarning är aktiv.", urgent: false)
+            cameraSession.captureSnapshot(maxDim: 960.0, quality: 0.70, runLocalVision: true) { [weak self] _, vision in
+                DispatchQueue.main.async {
+                    guard let self, self.isActive else { return }
+                    if let txt = vision?.recognizedText, !txt.isEmpty {
+                        self.audioEngine.speakLocal("Offline. Text framför dig: \(txt)", urgent: false)
+                    } else if let bc = vision?.barcodeSummary, !bc.isEmpty {
+                        self.audioEngine.speakLocal("Offline. \(bc)", urgent: false)
+                    } else if let hands = vision?.handCount, hands > 0 {
+                        self.audioEngine.speakLocal("Offline. \(vision?.extendedFingerCount ?? 0) fingrar synliga. Lokal hindervarning är aktiv.", urgent: false)
+                    } else {
+                        self.audioEngine.speakLocal("Molnbeskrivningen återansluter. Lokal hindervarning är aktiv.", urgent: false)
+                    }
+                }
+            }
             return
         }
 
         audioEngine.preemptCloudAudioImmediately()
-        if let freshJpeg = snap.jpeg {
-            liveClient.sendVideoFrame(freshJpeg, force: true)
+        liveClient.sendLocalPreempt()
+        cameraSession.captureSnapshot(maxDim: 960.0, quality: 0.70, runLocalVision: true) { [weak self] hiJpeg, vision in
+            DispatchQueue.main.async {
+                guard let self, self.isActive, self.liveClient.isLiveReady else { return }
+                let sendTime = CACurrentMediaTime()
+                let freshSnap = self.shared.snapshotForPrompt(now: sendTime)
+                guard !freshSnap.localLocked else { return }
+                if let jpeg = hiJpeg ?? freshSnap.jpeg {
+                    self.liveClient.sendVideoFrame(jpeg, force: true)
+                }
+                let motion = self.controlLayer.currentMotionEstimate()
+                let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: sendTime)
+                var extra: [String: Any] = [:]
+                if let ocr = vision?.recognizedText, !ocr.isEmpty {
+                    extra["localOcrText"] = ocr
+                }
+                if let bc = vision?.barcodeSummary, !bc.isEmpty {
+                    extra["barcodeSummary"] = bc
+                }
+                if let v = vision, v.handCount > 0 {
+                    extra["handSummary"] = "\(v.handCount) hand, ca \(v.extendedFingerCount) utsträckta fingrar"
+                }
+                self.shared.markPromptSent(now: sendTime)
+                self.liveClient.sendTurnPrompt(
+                    type: "describe_now",
+                    pitchDeg: motion.pitchDeg,
+                    speedMps: motion.walkingSpeedMps,
+                    motionState: motion.state.rawValue,
+                    syncContext: syncCtx,
+                    extra: extra
+                )
+                self.metrics.recordEvent("live_describe_now", detail: "hi_res_960")
+            }
         }
-        let motion = controlLayer.currentMotionEstimate()
-        let syncCtx = controlLayer.buildSyncContext(obstacles: snap.obstacles, now: now)
-        shared.markPromptSent(now: now)
-        liveClient.sendTurnPrompt(
-            type: "describe_now",
-            pitchDeg: motion.pitchDeg,
-            speedMps: motion.walkingSpeedMps,
-            motionState: motion.state.rawValue,
-            syncContext: syncCtx
-        )
-        metrics.recordEvent("live_describe_now", detail: "manual_button")
+    }
+
+    /// Dedicated VoiceOver "Fråga med rösten" Tap-to-Dictate action:
+    /// Immediately silences any active cloud narration, plays a crisp listening pip, and opens a 7.5s whisper-sensitive
+    /// microphone window so the user can ask any question ("Vad visas på tv:n?", "Hur många fingrar?", "Var är dörren?") in a calm voice.
+    func startVoiceDictation() {
+        guard isActive else { return }
+        let now = CACurrentMediaTime()
+        let snap = shared.snapshotForPrompt(now: now)
+        if snap.localLocked { return }
+
+        guard liveClient.isLiveReady else {
+            audioEngine.speakLocal("Molnrösten återansluter. Prova Läs text för lokal läsning offline.", urgent: false)
+            return
+        }
+
+        audioEngine.preemptCloudAudioImmediately()
+        liveClient.sendLocalPreempt()
+        shared.activateForcedDictationWindow(durationSec: 7.5, now: now)
+        audioEngine.triggerStartHaptic()
+        audioEngine.playDictationReadyPip()
+        stateMachine.transition(to: .listening, message: "Lyssnar på din fråga — tala i vanlig samtalston...")
+        // Push a crisp 960px frame right as the user starts asking their question so TV/fingers/objects are razor-sharp!
+        cameraSession.captureSnapshot(maxDim: 960.0, quality: 0.70, runLocalVision: false) { [weak self] hiJpeg, _ in
+            if let hiJpeg {
+                self?.liveClient.sendVideoFrame(hiJpeg, force: true)
+            }
+        }
+        metrics.recordEvent("dictation_started", detail: "tap_to_dictate")
+    }
+
+    /// Dedicated "Läs text" action: captures a sharp 1024px frame and runs 100% offline Apple Vision Swedish/English OCR
+    /// + 21-point 3D finger counting (~45 ms). Works completely offline AND enriches Gemini 4.0 Live when online (signs, TV subtitles, mail, labels).
+    func readTextAndDetailsNow() {
+        guard isActive else { return }
+        let now = CACurrentMediaTime()
+        let snap = shared.snapshotForPrompt(now: now)
+        if snap.localLocked { return }
+
+        audioEngine.preemptCloudAudioImmediately()
+        if liveClient.isLiveReady {
+            liveClient.sendLocalPreempt()
+        }
+        audioEngine.triggerStartHaptic()
+
+        cameraSession.captureSnapshot(maxDim: 1024.0, quality: 0.72, runLocalVision: true) { [weak self] hiJpeg, vision in
+            DispatchQueue.main.async {
+                guard let self, self.isActive else { return }
+                let sendTime = CACurrentMediaTime()
+                let freshSnap = self.shared.snapshotForPrompt(now: sendTime)
+                guard !freshSnap.localLocked else { return }
+
+                let ocrText = vision?.recognizedText ?? ""
+                let barcodeText = vision?.barcodeSummary ?? ""
+                let hands = vision?.handCount ?? 0
+                let fingers = vision?.extendedFingerCount ?? 0
+
+                if !self.liveClient.isLiveReady {
+                    if !ocrText.isEmpty && !barcodeText.isEmpty {
+                        self.audioEngine.speakLocal("\(ocrText). \(barcodeText)", urgent: false)
+                    } else if !ocrText.isEmpty {
+                        self.audioEngine.speakLocal(ocrText, urgent: false)
+                    } else if !barcodeText.isEmpty {
+                        self.audioEngine.speakLocal(barcodeText, urgent: false)
+                    } else if hands > 0 {
+                        self.audioEngine.speakLocal("\(fingers) fingrar synliga. Ingen tydlig text i bild.", urgent: false)
+                    } else {
+                        self.audioEngine.speakLocal("Ingen tydlig text syns i kameran.", urgent: false)
+                    }
+                    self.metrics.recordEvent("local_ocr_offline", detail: "chars=\(ocrText.count) bc=\(barcodeText.count) hands=\(hands)")
+                    return
+                }
+
+                if let jpeg = hiJpeg ?? freshSnap.jpeg {
+                    self.liveClient.sendVideoFrame(jpeg, force: true)
+                }
+                let motion = self.controlLayer.currentMotionEstimate()
+                let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: sendTime)
+                var extra: [String: Any] = [:]
+                if !ocrText.isEmpty {
+                    extra["localOcrText"] = ocrText
+                }
+                if !barcodeText.isEmpty {
+                    extra["barcodeSummary"] = barcodeText
+                }
+                if hands > 0 {
+                    extra["handSummary"] = "\(hands) hand, ca \(fingers) utsträckta fingrar"
+                }
+                self.shared.markPromptSent(now: sendTime)
+                self.liveClient.sendTurnPrompt(
+                    type: "read_text",
+                    pitchDeg: motion.pitchDeg,
+                    speedMps: motion.walkingSpeedMps,
+                    motionState: motion.state.rawValue,
+                    syncContext: syncCtx,
+                    extra: extra
+                )
+                self.metrics.recordEvent("live_read_text", detail: "ocrChars=\(ocrText.count) bc=\(barcodeText.count) hands=\(hands)")
+            }
+        }
     }
 
     func startSession() {
@@ -330,7 +603,17 @@ final class GuideCoordinator: ObservableObject {
         stateMachine.lastCloudTranscript = ""
         controlLayer.reset()
         yoloDetector.resetTracking()
+        yoloDetector.setFinderTarget(nil)
         lastHandledTurnResetCount = 0
+        isCameraPausedBySystem = false
+        lastCameraPauseWarnedAt = 0
+        pendingGoAwayRotation = false
+        manualTorchOverride = nil
+        autoTorchActive = false
+        activeFinderLabelSv = nil
+        finderExpiresAt = 0
+        lastFinderPingAt = 0
+        finderReachedStreak = 0
         shared.resetForSessionStart()
 
         Task {
@@ -346,7 +629,6 @@ final class GuideCoordinator: ObservableObject {
                 return
             }
 
-            // Ensure CoreML YOLO11s-384 + DepthAnythingV2 models are loaded and warmed up
             let yoloStats: YoloPerformanceStats? = await withCheckedContinuation { continuation in
                 yoloDetector.loadModelAsync { result in
                     switch result {
@@ -382,6 +664,7 @@ final class GuideCoordinator: ObservableObject {
                     case .success:
                         self.controlLayer.reset()
                         self.lastHandledTurnResetCount = 0
+                        self.shared.resetForSessionStart()
                         UIApplication.shared.isIdleTimerDisabled = true
                         self.startLockTimer()
                         self.startMetricsTimer()
@@ -421,6 +704,8 @@ final class GuideCoordinator: ObservableObject {
 
     func stopSession() {
         shared.markSessionStopped()
+        isCameraPausedBySystem = false
+        pendingGoAwayRotation = false
 
         lockTimer?.invalidate()
         lockTimer = nil
@@ -435,12 +720,17 @@ final class GuideCoordinator: ObservableObject {
         cameraSession.liveStreamingEnabled = false
         audioEngine.preemptCloudAudioImmediately()
         audioEngine.playShutdownChime()
+        audioEngine.speakLocal("Ledsagare avstängd.", urgent: false, delaySeconds: 0.22)
         cameraSession.stop()
+        yoloDetector.setFinderTarget(nil)
         yoloDetector.resetTracking()
         controlLayer.reset()
         lastHandledTurnResetCount = 0
+        activeFinderLabelSv = nil
+        finderExpiresAt = 0
+        finderReachedStreak = 0
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.50) { [weak self] in
             guard let self, !self.isActive else { return }
             self.audioEngine.stop()
         }
@@ -462,7 +752,7 @@ final class GuideCoordinator: ObservableObject {
         stateMachine.transition(to: .idle, message: "Avstängd. Loggen är skickad automatiskt.")
     }
 
-    /// Manual local safety preemption test (<10 ms cloud preemption + alert tone + Taptic Engine kick).
+    /// Manual local safety preemption test (<1 ms ring-buffer cloud preemption + alert tone + Taptic Engine kick).
     func testAcuteStop() {
         guard isActive else { return }
         let t0 = CACurrentMediaTime()
@@ -479,7 +769,6 @@ final class GuideCoordinator: ObservableObject {
         }
     }
 
-    /// Standalone speaker diagnostic test without camera or VoiceProcessingIO.
     func testStandaloneSpeaker() {
         if !isActive && metrics.buildSummary() == nil {
             metrics.beginSession(hasLiDAR: stateMachine.hasLiDAR)
@@ -523,21 +812,30 @@ final class GuideCoordinator: ObservableObject {
             }
         }
 
-        // Smart VAD + echo-tail gate for 16 kHz Int16 mono microphone streaming to Layer 1 (Gemini Live)
+        // Delivered on `micEmitQueue` (NEVER on CoreAudio IO thread!)
         audioEngine.onMicPcm16kChunk = { pcm16k, rms in
             let action = shared.evaluateMicChunk(
+                pcmChunk: pcm16k,
                 rms: rms,
                 cloudPlaying: audio.isCloudAudioPlaying,
-                liveReady: live.isLiveReady
+                localPlaying: audio.isLocalAudioPlaying,
+                liveReady: live.isLiveReady,
+                externalHeadsetOrGlasses: audio.isExternalHeadsetOrGlassesRoute,
+                voiceProcActive: audio.voiceProcessingEnabled
             )
             switch action {
             case .ignore:
                 break
-            case .sendAudio:
-                live.sendAudioPcm16k(pcm16k)
-            case .bargeInAndSendAudio:
+            case .sendAudio(let chunks):
+                for ch in chunks {
+                    live.sendAudioPcm16k(ch)
+                }
+            case .bargeInAndSendAudio(let chunks):
                 audio.preemptCloudAudioImmediately()
-                live.sendAudioPcm16k(pcm16k)
+                live.sendLocalPreempt()
+                for ch in chunks {
+                    live.sendAudioPcm16k(ch)
+                }
             case .sendStreamEnd:
                 live.sendAudioStreamEnd()
             }
@@ -573,13 +871,21 @@ final class GuideCoordinator: ObservableObject {
         }
 
         liveClient.onReady = { [weak self] isReconnect in
-            guard !isReconnect, shared.takeStartupNarrationSlot() else { return }
-            // Let the local "Ledsagare aktiv." greeting finish, then give an opening room description!
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                guard let self, self.isActive else { return }
+            if isReconnect {
+                // Immediately push latest JPEG so reconnected Gemini Live session has current visual context!
+                let snap = shared.snapshotForPrompt()
+                if let jpeg = snap.jpeg {
+                    live.sendVideoFrame(jpeg, force: true)
+                }
+                return
+            }
+            guard shared.takeStartupNarrationSlot() else { return }
+            // Wait 2.2s so start chime + "Ledsagare aktiv." finish cleanly, then give ONE calm opening room description!
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+                guard let self, self.isActive, self.liveClient.isLiveReady else { return }
                 let now = CACurrentMediaTime()
                 let snap = self.shared.snapshotForPrompt(now: now)
-                guard !snap.localLocked else { return }
+                guard !snap.localLocked, !snap.awaitingReply, !self.audioEngine.isCloudAudioPlaying else { return }
                 if let jpeg = snap.jpeg {
                     self.liveClient.sendVideoFrame(jpeg, force: true)
                 }
@@ -596,7 +902,7 @@ final class GuideCoordinator: ObservableObject {
             }
         }
 
-        // Incoming 24 kHz Gemini Live PCM -> hardware-AEC AVAudioEngine (strictly gated by local alert lock!)
+        // Incoming 24 kHz Gemini Live PCM -> crash-proof AVAudioSourceNode ring buffer
         liveClient.onAudioPcm24k = { [weak self] pcm24k in
             guard shared.acceptIncomingCloudAudio() else { return }
             audio.playCloudPcm24k(pcm24k)
@@ -635,6 +941,13 @@ final class GuideCoordinator: ObservableObject {
                 if self.stateMachine.state == .describing {
                     self.stateMachine.transition(to: .listening, message: "Aktiv. Lokal hindervarning och Gemini Live är igång.")
                 }
+                if self.pendingGoAwayRotation && self.isActive {
+                    self.pendingGoAwayRotation = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                        guard let self, self.isActive else { return }
+                        self.liveClient.rotateSessionCleanly()
+                    }
+                }
             }
         }
 
@@ -653,12 +966,74 @@ final class GuideCoordinator: ObservableObject {
             audio.triggerCautionHaptic()
         }
 
-        liveClient.onToolCall = { [weak self] callId, name in
+        liveClient.onBookmarkCaptured = { [weak self] note in
+            audio.triggerBookmarkHaptic()
+            DispatchQueue.main.async {
+                self?.metrics.recordEvent("bookmark_ok", detail: String(note.prefix(64)))
+            }
+        }
+
+        liveClient.onGoAway = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.isActive else { return }
+                if !self.audioEngine.isCloudAudioPlaying {
+                    self.pendingGoAwayRotation = false
+                    self.liveClient.rotateSessionCleanly()
+                } else {
+                    self.pendingGoAwayRotation = true
+                }
+            }
+        }
+
+        liveClient.onToolCall = { [weak self] callId, name, args in
             if name == "end_navigation_session" {
                 live.sendToolResponse(id: callId, name: name, response: ["result": "Session avslutad"])
-                DispatchQueue.main.async {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) { [weak self] in
                     if let self, self.isActive {
                         self.stopSession()
+                    }
+                }
+            } else if name == "set_flashlight" {
+                let wantOn = (args["enabled"] as? Bool) ?? true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isActive else { return }
+                    self.manualTorchOverride = wantOn
+                    self.autoTorchActive = wantOn
+                    self.cameraSession.setTorch(enabled: wantOn, level: 0.45) { actual in
+                        live.sendToolResponse(
+                            id: callId,
+                            name: name,
+                            response: ["result": actual ? "Lampan är tänd" : "Lampan är släckt"]
+                        )
+                    }
+                    self.metrics.recordEvent("voice_torch", detail: wantOn ? "on" : "off")
+                }
+            } else if name == "set_object_finder" {
+                let rawTarget = (args["target"] as? String) ?? "off"
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isActive else { return }
+                    if let labelSv = self.yoloDetector.setFinderTarget(rawTarget) {
+                        self.activeFinderLabelSv = labelSv
+                        self.finderExpiresAt = CACurrentMediaTime() + 30.0
+                        self.lastFinderPingAt = 0
+                        self.finderReachedStreak = 0
+                        self.metrics.recordEvent("object_finder_on", detail: "\(rawTarget)->\(labelSv)")
+                        live.sendToolResponse(
+                            id: callId,
+                            name: name,
+                            response: ["result": "Ljudfyr aktiv i 30 sekunder mot \(labelSv)"]
+                        )
+                    } else {
+                        self.yoloDetector.setFinderTarget(nil)
+                        self.activeFinderLabelSv = nil
+                        self.finderExpiresAt = 0
+                        self.finderReachedStreak = 0
+                        self.metrics.recordEvent("object_finder_off", detail: rawTarget)
+                        live.sendToolResponse(
+                            id: callId,
+                            name: name,
+                            response: ["result": "Ljudfyr avstängd"]
+                        )
                     }
                 }
             }
@@ -678,6 +1053,63 @@ final class GuideCoordinator: ObservableObject {
             }
         }
 
+        // Priority 4 (strictly below Stop, Caution, and Speech): 30 FPS 3D Stereo Acoustic Object/Opening Homing Beacon ("Ljudfyr")
+        yoloDetector.onFinderMatch = { [weak self] match in
+            DispatchQueue.main.async {
+                guard let self, self.isActive, let activeLabel = self.activeFinderLabelSv else { return }
+                let now = CACurrentMediaTime()
+                if now >= self.finderExpiresAt {
+                    self.yoloDetector.setFinderTarget(nil)
+                    self.activeFinderLabelSv = nil
+                    self.finderExpiresAt = 0
+                    self.finderReachedStreak = 0
+                    return
+                }
+                // Never interfere with acute stop, caution, local speech, or cloud speech!
+                guard !self.stateMachine.isLocalWarningLocked,
+                      !self.audioEngine.isLocalAudioPlaying,
+                      !self.audioEngine.isCloudAudioPlaying else { return }
+
+                guard let m = match else {
+                    self.finderReachedStreak = 0
+                    return
+                }
+
+                let reachThresholdM: Double = ["cup", "bottle", "bowl", "remote", "cell phone", "book"].contains(m.targetKey) ? 0.52 : 0.85
+                if m.targetKey != "open_path" && m.centeredness >= 0.72 && m.distanceM <= reachThresholdM {
+                    self.finderReachedStreak += 1
+                    if self.finderReachedStreak >= 3 {
+                        self.yoloDetector.setFinderTarget(nil)
+                        self.activeFinderLabelSv = nil
+                        self.finderExpiresAt = 0
+                        self.finderReachedStreak = 0
+                        self.audioEngine.triggerBookmarkHaptic()
+                        self.audioEngine.playFinderLockedChime(pan: m.pan)
+                        self.audioEngine.speakLocal("Framme vid \(activeLabel).", urgent: false, delaySeconds: 0.14, pan: m.pan)
+                        self.metrics.recordEvent("object_finder_reached", detail: "\(m.targetKey) d=\(String(format: "%.2f", m.distanceM))m")
+                        return
+                    }
+                } else {
+                    self.finderReachedStreak = 0
+                }
+
+                let proximity = Float(max(0.0, min(1.0, 1.0 - (m.distanceM - 0.35) / 2.8)))
+                let interval = 0.78 - 0.34 * Double(m.centeredness) - 0.16 * Double(proximity)
+                if (now - self.lastFinderPingAt) >= max(0.26, interval) {
+                    self.lastFinderPingAt = now
+                    self.audioEngine.playFinderBeaconPing(
+                        pan: m.pan,
+                        centeredness: m.centeredness,
+                        proximity: proximity
+                    )
+                    if m.centeredness >= 0.82 && (now - self.lastFinderHapticAt) >= 0.85 {
+                        self.lastFinderHapticAt = now
+                        self.audioEngine.triggerBookmarkHaptic()
+                    }
+                }
+            }
+        }
+
         cameraSession.onFpsUpdate = { [weak self] fps, worstMs in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -687,7 +1119,7 @@ final class GuideCoordinator: ObservableObject {
             }
         }
 
-        // Background 1.5 Hz JPEG stream -> Layer 1 (Gemini Live)
+        // Background ~1.2 Hz JPEG stream -> Layer 1 (Gemini Live)
         cameraSession.onLiveJpegFrame = { jpegData in
             if shared.storeLiveJpeg(jpegData) {
                 live.sendVideoFrame(jpegData)
@@ -711,6 +1143,8 @@ final class GuideCoordinator: ObservableObject {
                     )
                     self.scheduleTurnViewPrompt()
                 }
+                // Stream sharp 768px frames when stationary/slow (watching TV, counting fingers, reading), 576px when briskly walking
+                self.cameraSession.highDetailLiveStream = (estimate.state != .walking || estimate.walkingSpeedMps < 1.05)
                 let now = Date()
                 guard now.timeIntervalSince(self.lastMotionUiUpdate) >= 0.25 else { return }
                 self.lastMotionUiUpdate = now
@@ -721,8 +1155,43 @@ final class GuideCoordinator: ObservableObject {
             }
         }
 
+        cameraSession.onCameraInterruption = { [weak self] isInterrupted, reason in
+            DispatchQueue.main.async {
+                guard let self, self.isActive else { return }
+                let now = CACurrentMediaTime()
+                if isInterrupted {
+                    self.isCameraPausedBySystem = true
+                    self.metrics.recordEvent("camera_paused", detail: reason)
+                    self.stateMachine.cameraFps = 0
+                    if (now - self.lastCameraPauseWarnedAt) >= 12.0 {
+                        self.lastCameraPauseWarnedAt = now
+                        self.audioEngine.preemptCloudAudioImmediately()
+                        self.audioEngine.triggerCautionHaptic()
+                        self.audioEngine.speakLocal("Varning! Kameran pausades. Lås upp skärmen.", urgent: true)
+                    }
+                } else {
+                    let wasPaused = self.isCameraPausedBySystem
+                    self.isCameraPausedBySystem = false
+                    self.shared.markCameraFrameArrived(now: now)
+                    self.metrics.recordEvent("camera_resumed", detail: reason)
+                    if wasPaused {
+                        self.audioEngine.speakLocal("Kameran är aktiv igen.", urgent: false)
+                    }
+                }
+            }
+        }
+
         // Layer 2: Non-queuing camera frame -> CoreML YOLO11s-384 (ANE) + async DepthAnythingV2 (GPU)
-        cameraSession.onFrame = { pixelBuffer, timestamp in
+        cameraSession.onFrame = { [weak self] pixelBuffer, timestamp in
+            shared.markCameraFrameArrived(now: timestamp)
+            if let self, self.isCameraPausedBySystem {
+                DispatchQueue.main.async {
+                    guard self.isActive, self.isCameraPausedBySystem else { return }
+                    self.isCameraPausedBySystem = false
+                    self.metrics.recordEvent("camera_resumed", detail: "frames_flowing")
+                    self.audioEngine.speakLocal("Kameran är aktiv igen.", urgent: false)
+                }
+            }
             yolo.processFrame(pixelBuffer, timestamp: timestamp)
         }
 
@@ -749,8 +1218,9 @@ final class GuideCoordinator: ObservableObject {
 
             if decision.shouldSpeakNow, let msg = decision.spokenMessage {
                 let currentWalkSpeed = control.currentMotionEstimate().walkingSpeedMps
+                let stereoPan = DuplexAudioEngine.panForDirectionSv(decision.directionSv)
                 if decision.level == .acuteStop {
-                    // HARD PREEMPTION IN <1 MS BEFORE HOPPING TO MAIN THREAD!
+                    // HARD <0.01 MS PREEMPTION VIA RING BUFFER BEFORE HOPPING TO MAIN THREAD!
                     shared.markLocalPreempt(lockSeconds: 2.4, now: tDecisionStart)
                     audio.preemptCloudAudioImmediately()
                     live.sendLocalPreempt()
@@ -759,9 +1229,14 @@ final class GuideCoordinator: ObservableObject {
                     DispatchQueue.main.async {
                         guard let self, self.isActive else { return }
                         self.stateMachine.transition(to: .acuteStop, message: msg, lockSeconds: 2.2)
-                        self.audioEngine.triggerStopHaptic()
-                        self.audioEngine.playStopAlertTone()
-                        self.audioEngine.speakLocal(msg, urgent: true)
+                        let isStairHazard = decision.obstacleLabelSv?.contains("Trappa") == true
+                        if isStairHazard {
+                            self.audioEngine.triggerStairsStopHaptic()
+                        } else {
+                            self.audioEngine.triggerStopHaptic()
+                        }
+                        self.audioEngine.playStopAlertTone(pan: stereoPan)
+                        self.audioEngine.speakLocal(msg, urgent: true, pan: stereoPan)
 
                         let tag = decision.sourceTag ?? "?"
                         let labelSv = decision.obstacleLabelSv ?? "Hinder"
@@ -781,7 +1256,6 @@ final class GuideCoordinator: ObservableObject {
                         self.metrics.recordAutoAlert(level: .acuteStop, detail: detail, preemptMs: preemptMs)
                         self.flushTelemetry(eventTag: "ios_stop", eventDetail: detail, includeSnapshot: true)
 
-                        // Follow up calmly with Gemini Live after 1.9s so it names the exact object Lars stopped for!
                         self.scheduleYoloAfterStopPrompt(labelSv: labelSv, directionSv: dirSv, approxMeters: distM)
                     }
                 } else if decision.level == .caution {
@@ -793,7 +1267,8 @@ final class GuideCoordinator: ObservableObject {
                         guard let self, self.isActive else { return }
                         if self.stateMachine.transition(to: .caution, message: msg, lockSeconds: 1.5) {
                             self.audioEngine.triggerCautionHaptic()
-                            self.audioEngine.speakLocal(msg, urgent: false)
+                            self.audioEngine.playCautionPing(pan: stereoPan)
+                            self.audioEngine.speakLocal(msg, urgent: false, delaySeconds: 0.07, pan: stereoPan)
                             let tag = decision.sourceTag ?? "?"
                             let detail = String(
                                 format: "%@:%@ %@ d=%.1fm ttc=%.1fs v=%.2f conf=%.2f",
@@ -811,6 +1286,16 @@ final class GuideCoordinator: ObservableObject {
                         }
                     }
                 }
+            } else if let safetyNotice = decision.safetyNoticeMessage {
+                DispatchQueue.main.async {
+                    guard let self,
+                          self.isActive,
+                          !self.stateMachine.isLocalWarningLocked,
+                          !self.audioEngine.isCloudAudioPlaying else { return }
+                    self.audioEngine.triggerCautionHaptic()
+                    self.audioEngine.speakLocal(safetyNotice, urgent: false)
+                    self.metrics.recordEvent("safety_notice", detail: safetyNotice)
+                }
             } else if decision.shouldWarnFingerOnLens {
                 DispatchQueue.main.async {
                     guard let self,
@@ -819,6 +1304,34 @@ final class GuideCoordinator: ObservableObject {
                           !self.audioEngine.isCloudAudioPlaying else { return }
                     self.audioEngine.speakLocal("Ett finger skymmer nederkanten av kameran.", urgent: false)
                     self.metrics.recordEvent("finger_on_lens", detail: "bottom_edge_occluded")
+                }
+            }
+
+            if let torchWant = decision.torchRequest {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isActive, self.manualTorchOverride == nil else { return }
+                    if torchWant && !self.autoTorchActive {
+                        self.autoTorchActive = true
+                        self.cameraSession.setTorch(enabled: true, level: 0.35) { [weak self] ok in
+                            guard let self, ok else { return }
+                            DispatchQueue.main.async {
+                                self.metrics.recordEvent("auto_torch", detail: "on_dark_room")
+                                if !self.stateMachine.isLocalWarningLocked && !self.audioEngine.isCloudAudioPlaying {
+                                    self.audioEngine.speakLocal("Mörkt rum, tänder lampan.", urgent: false)
+                                }
+                            }
+                        }
+                    } else if !torchWant && self.autoTorchActive {
+                        self.autoTorchActive = false
+                        self.cameraSession.setTorch(enabled: false)
+                        self.metrics.recordEvent("auto_torch", detail: "off_bright_room")
+                    }
+                }
+            }
+
+            if decision.didPassDoorway && !decision.shouldSpeakNow {
+                DispatchQueue.main.async {
+                    self?.scheduleNewRoomPrompt()
                 }
             }
 
@@ -836,13 +1349,43 @@ final class GuideCoordinator: ObservableObject {
         }
     }
 
-    private func scheduleTurnViewPrompt() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
+    private func scheduleNewRoomPrompt() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
             guard let self, self.isActive, self.liveClient.isLiveReady else { return }
             let now = CACurrentMediaTime()
             let snap = self.shared.snapshotForPrompt(now: now)
-            guard !snap.localLocked,
-                  snap.sinceLastPrompt >= 2.2,
+            guard snap.sessionAgeSec >= 5.0,
+                  !snap.localLocked,
+                  !snap.awaitingReply,
+                  snap.sinceLastPrompt >= 4.5,
+                  !self.audioEngine.isCloudAudioPlaying else { return }
+
+            if let jpeg = snap.jpeg {
+                self.liveClient.sendVideoFrame(jpeg, force: true)
+            }
+            let motion = self.controlLayer.currentMotionEstimate()
+            let syncCtx = self.controlLayer.buildSyncContext(obstacles: snap.obstacles, now: now)
+            self.shared.markPromptSent(now: now)
+            self.liveClient.sendTurnPrompt(
+                type: "new_room",
+                pitchDeg: motion.pitchDeg,
+                speedMps: motion.walkingSpeedMps,
+                motionState: motion.state.rawValue,
+                syncContext: syncCtx
+            )
+            self.metrics.recordEvent("doorway_new_room", detail: "auto_room_overview")
+        }
+    }
+
+    private func scheduleTurnViewPrompt() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+            guard let self, self.isActive, self.liveClient.isLiveReady else { return }
+            let now = CACurrentMediaTime()
+            let snap = self.shared.snapshotForPrompt(now: now)
+            guard snap.sessionAgeSec >= 4.5,
+                  !snap.localLocked,
+                  !snap.awaitingReply,
+                  snap.sinceLastPrompt >= 3.0,
                   !self.audioEngine.isCloudAudioPlaying else { return }
 
             if let jpeg = snap.jpeg {
@@ -901,18 +1444,21 @@ final class GuideCoordinator: ObservableObject {
     }
 
     private func maybeSendWalkAheadPrompt() {
-        guard isActive, liveClient.isLiveReady, !audioEngine.isCloudAudioPlaying else { return }
+        guard isActive, liveClient.isLiveReady, !audioEngine.isCloudAudioPlaying, !audioEngine.isLocalAudioPlaying else { return }
         let motion = controlLayer.currentMotionEstimate()
         guard motion.state == .walking, motion.walkingSpeedMps >= 0.35, motion.isCameraAimedForward else { return }
 
         let now = CACurrentMediaTime()
         let snap = shared.snapshotForPrompt(now: now)
 
-        guard !snap.localLocked,
+        // Never collide with startup narration, active replies, or recent local stops
+        guard snap.sessionAgeSec >= 8.0,
+              !snap.localLocked,
+              !snap.awaitingReply,
               snap.sinceStop >= 4.0,
-              snap.sinceCloudAudio >= 4.5,
-              snap.sinceLastPrompt >= 6.0,
-              snap.sinceWalkAhead >= 7.5 else { return }
+              snap.sinceCloudAudio >= 5.0,
+              snap.sinceLastPrompt >= 6.5,
+              snap.sinceWalkAhead >= 8.0 else { return }
 
         if let jpeg = snap.jpeg {
             liveClient.sendVideoFrame(jpeg, force: true)
@@ -993,6 +1539,24 @@ final class GuideCoordinator: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.stateMachine.thermalLabelSv = MetricsRecorder.thermalLabelSv(ProcessInfo.processInfo.thermalState)
+
+                // Active camera-frame watchdog: catches silent camera freeze if user accidentally locks screen while walking!
+                if self.isActive && self.stateMachine.state != .loading {
+                    let now = CACurrentMediaTime()
+                    let frameStaleSec = self.shared.secondsSinceLastCameraFrame(now: now)
+                    if frameStaleSec >= 3.5 {
+                        self.isCameraPausedBySystem = true
+                        self.stateMachine.cameraFps = 0
+                        if (now - self.lastCameraPauseWarnedAt) >= 18.0 {
+                            self.lastCameraPauseWarnedAt = now
+                            self.metrics.recordEvent("camera_watchdog", detail: String(format: "stale=%.1fs", frameStaleSec))
+                            self.audioEngine.preemptCloudAudioImmediately()
+                            self.audioEngine.triggerCautionHaptic()
+                            self.audioEngine.speakLocal("Varning! Kameran pausades. Lås upp skärmen.", urgent: true)
+                        }
+                    }
+                }
+
                 self.metrics.recordSample(
                     fps: self.stateMachine.cameraFps,
                     worstFrameMs: self.stateMachine.worstFrameMs,
@@ -1007,7 +1571,6 @@ final class GuideCoordinator: ObservableObject {
 
     private func startUploadTimer() {
         uploadTimer?.invalidate()
-        // Stream full photo + raw top-5 YOLO + 3D depth heartbeat every 15s during the walk
         uploadTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isActive else { return }

@@ -5,9 +5,9 @@ struct ContentView: View {
 
     var body: some View {
         NavigationView {
-            VStack(spacing: 16) {
+            VStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Ledsagare Native — v0.5.0")
+                    Text("Ledsagare Native — v0.5.4")
                         .font(.title2.bold())
                         .foregroundColor(.white)
 
@@ -33,9 +33,9 @@ struct ContentView: View {
                 .cornerRadius(16)
                 .accessibilityElement(children: .combine)
 
-                // Live 3-layer benchmark & obstacle readout (VoiceOver-combined)
+                // Live 3-layer benchmark & obstacle readout (hidden from VoiceOver while actively walking so swipe only hits primary controls)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Hårdvarukontroll (v0.5.0)")
+                    Text("Hårdvarukontroll (v0.5.4)")
                         .font(.subheadline.bold())
                         .foregroundColor(.yellow)
 
@@ -53,22 +53,55 @@ struct ContentView: View {
                 .background(Color.white.opacity(0.06))
                 .cornerRadius(14)
                 .accessibilityElement(children: .combine)
+                .accessibilityHidden(coordinator.isActive)
 
                 Spacer()
 
                 if coordinator.isActive {
+                    HStack(spacing: 12) {
+                        Button(action: {
+                            coordinator.startVoiceDictation()
+                        }) {
+                            Text("Fråga med rösten")
+                                .font(.headline.bold())
+                                .multilineTextAlignment(.center)
+                                .foregroundColor(.black)
+                                .frame(maxWidth: .infinity, minHeight: 70)
+                                .padding(.horizontal, 8)
+                                .background(Color.yellow)
+                                .cornerRadius(18)
+                        }
+                        .accessibilityLabel("Fråga med rösten")
+                        .accessibilityHint("Tystar pågående tal och lyssnar direkt på din fråga i vanlig samtalston")
+
+                        Button(action: {
+                            coordinator.readTextAndDetailsNow()
+                        }) {
+                            Text("Läs text")
+                                .font(.headline.bold())
+                                .multilineTextAlignment(.center)
+                                .foregroundColor(.black)
+                                .frame(maxWidth: .infinity, minHeight: 70)
+                                .padding(.horizontal, 8)
+                                .background(Color.white)
+                                .cornerRadius(18)
+                        }
+                        .accessibilityLabel("Läs skylt och text")
+                        .accessibilityHint("Läser skyltar, tv-text, husnummer och förpackningar i hög skärpa, även offline")
+                    }
+
                     Button(action: {
                         coordinator.describeNow()
                     }) {
                         Text("Beskriv nu")
                             .font(.title2.bold())
                             .foregroundColor(.black)
-                            .frame(maxWidth: .infinity, minHeight: 74)
+                            .frame(maxWidth: .infinity, minHeight: 70)
                             .background(Color.cyan)
                             .cornerRadius(20)
                     }
                     .accessibilityLabel("Beskriv nu")
-                    .accessibilityHint("Ber Gemini Live att genast beskriva vad som finns framför dig")
+                    .accessibilityHint("Ber Gemini Live att genast beskriva omgivningen, tv-skärmen eller det du pekar på")
                 }
 
                 // Primary giant accessible Start / Stop button
@@ -78,7 +111,7 @@ struct ContentView: View {
                     Text(coordinator.isActive ? "Stoppa Ledsagare" : "Starta Ledsagare")
                         .font(.title.bold())
                         .foregroundColor(.black)
-                        .frame(maxWidth: .infinity, minHeight: 108)
+                        .frame(maxWidth: .infinity, minHeight: 102)
                         .background(coordinator.isActive ? Color.orange : Color.green)
                         .cornerRadius(24)
                 }
@@ -88,6 +121,17 @@ struct ContentView: View {
             .padding(20)
             .background(Color.black.ignoresSafeArea())
             .navigationBarHidden(true)
+        }
+        .accessibilityAction(.magicTap) {
+            if coordinator.isActive {
+                if coordinator.stateMachine.state == .describing {
+                    coordinator.startVoiceDictation()
+                } else {
+                    coordinator.describeNow()
+                }
+            } else {
+                coordinator.toggleSession()
+            }
         }
         .preferredColorScheme(.dark)
     }

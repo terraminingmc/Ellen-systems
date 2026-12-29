@@ -1,6 +1,6 @@
 import Foundation
 
-/// Background fire-and-forget telemetry & photo uploader for Ledsagare Native v0.4.0.
+/// Background fire-and-forget telemetry & photo uploader for Ledsagare Native v0.5.4.
 /// Streams full walk events, raw top-5 YOLO detections, 3D depth metrics, gait/audio telemetry,
 /// and 480px JPEG snapshots to the published backend without ever blocking local offline safety.
 final class TelemetryUploader {

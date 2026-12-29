@@ -57,6 +57,10 @@ struct ControlDecision: Sendable {
     let confidence: Double?
     let shouldSpeakNow: Bool
     let shouldWarnFingerOnLens: Bool
+    let safetyNoticeMessage: String?
+    let didPassDoorway: Bool
+    /// `true` = dark unlit room detected (turn on gentle torch), `false` = bright daylight/lit room returned (turn off auto-torch), `nil` = no change.
+    let torchRequest: Bool?
 
     init(
         level: Level,
@@ -68,7 +72,10 @@ struct ControlDecision: Sendable {
         timeToCollisionSec: Double?,
         confidence: Double?,
         shouldSpeakNow: Bool,
-        shouldWarnFingerOnLens: Bool = false
+        shouldWarnFingerOnLens: Bool = false,
+        safetyNoticeMessage: String? = nil,
+        didPassDoorway: Bool = false,
+        torchRequest: Bool? = nil
     ) {
         self.level = level
         self.spokenMessage = spokenMessage
@@ -80,6 +87,9 @@ struct ControlDecision: Sendable {
         self.confidence = confidence
         self.shouldSpeakNow = shouldSpeakNow
         self.shouldWarnFingerOnLens = shouldWarnFingerOnLens
+        self.safetyNoticeMessage = safetyNoticeMessage
+        self.didPassDoorway = didPassDoorway
+        self.torchRequest = torchRequest
     }
 }
 
@@ -176,9 +186,24 @@ final class ObstacleControlLayer {
     private var depthBarrierClearStreak = 0
     private var depthBarrierLocked = false
     private var depthBarrierWarnedAt: Double = 0
+    private var depthCautionStreak = 0
+    private var depthCautionClearStreak = 0
+    private var depthCautionLocked = false
+    private var depthCautionWarnedAt: Double = 0
     private var lastKitchenContextTime: Double = 0
     private var fingerOcclusionStreak = 0
     private var lastFingerWarnedAt: Double = 0
+    private var blockedLensStreak = 0
+    private var lastBlockedLensWarnedAt: Double = 0
+    private var aimDownWalkSince: Double = 0
+    private var lastAimForwardWarnedAt: Double = 0
+    private var pendingAimForwardNotice = false
+    private var doorwayJambStreak = 0
+    private var armedDoorwayExitUntil: Double = 0
+    private var lastDoorwayTriggeredAt: Double = 0
+    private var darkRoomStreak = 0
+    private var brightRoomStreak = 0
+    private var lastAutoTorchChangedAt: Double = 0
 
     // Per-track hysteresis & anti-repeat state
     private var sessionStartTime: Double = 0
@@ -235,9 +260,24 @@ final class ObstacleControlLayer {
         depthBarrierClearStreak = 0
         depthBarrierLocked = false
         depthBarrierWarnedAt = 0
+        depthCautionStreak = 0
+        depthCautionClearStreak = 0
+        depthCautionLocked = false
+        depthCautionWarnedAt = 0
         lastKitchenContextTime = 0
         fingerOcclusionStreak = 0
         lastFingerWarnedAt = 0
+        blockedLensStreak = 0
+        lastBlockedLensWarnedAt = 0
+        aimDownWalkSince = 0
+        lastAimForwardWarnedAt = 0
+        pendingAimForwardNotice = false
+        doorwayJambStreak = 0
+        armedDoorwayExitUntil = 0
+        lastDoorwayTriggeredAt = 0
+        darkRoomStreak = 0
+        brightRoomStreak = 0
+        lastAutoTorchChangedAt = 0
         sessionStartTime = CACurrentMediaTime()
         trackMemory.removeAll(keepingCapacity: true)
         lastStoppedStaticRegion = nil
@@ -411,13 +451,42 @@ final class ObstacleControlLayer {
             lastTurnTime = now
         }
 
-        guard isCameraAimedForward else {
-            return makeEstimateLocked()
-        }
-
         // Low-pass filter signed vertical acceleration (~3.5 Hz cutoff isolates 1.1–2.4 Hz human walking cadence)
         let alphaLP = min(0.45, max(0.15, dtSec / (0.045 + dtSec)))
         vertSmoothMps2 = vertSmoothMps2 * (1.0 - alphaLP) + reading.signedVerticalAccelMps2 * alphaLP
+
+        // Rolling 1.4s RMS vertical gait energy (evaluated even when phone is lowered flat so we can gently remind walking users)
+        recentVertSqWindow.append((t: now, vSq: vertSmoothMps2 * vertSmoothMps2))
+        let energyCutoff = now - 1.4
+        if let firstValid = recentVertSqWindow.firstIndex(where: { $0.t >= energyCutoff }) {
+            if firstValid > 0 {
+                recentVertSqWindow.removeFirst(firstValid)
+            }
+        } else {
+            recentVertSqWindow.removeAll(keepingCapacity: true)
+        }
+        if !recentVertSqWindow.isEmpty {
+            let sumSq = recentVertSqWindow.reduce(0.0) { $0 + $1.vSq }
+            vertEnergyRms = sqrt(sumSq / Double(recentVertSqWindow.count))
+        } else {
+            vertEnergyRms = 0
+        }
+
+        if !isCameraAimedForward {
+            if absYaw < 40.0 && vertEnergyRms >= 0.34 {
+                if aimDownWalkSince == 0 {
+                    aimDownWalkSince = now
+                } else if (now - aimDownWalkSince) >= 2.2 && (now - lastAimForwardWarnedAt) >= 25.0 {
+                    lastAimForwardWarnedAt = now
+                    aimDownWalkSince = now
+                    pendingAimForwardNotice = true
+                }
+            } else {
+                aimDownWalkSince = 0
+            }
+            return makeEstimateLocked()
+        }
+        aimDownWalkSince = 0
 
         // Signed zero-crossing footstep detector (-0.24 / +0.42 m/s²)
         if vertSmoothMps2 <= stepArmThresholdMps2 {
@@ -437,23 +506,6 @@ final class ObstacleControlLayer {
 
         let stepCutoff = now - stepWindowSec
         recentStepTimes.removeAll { $0 < stepCutoff }
-
-        // Rolling 1.4s RMS vertical gait energy
-        recentVertSqWindow.append((t: now, vSq: vertSmoothMps2 * vertSmoothMps2))
-        let energyCutoff = now - 1.4
-        if let firstValid = recentVertSqWindow.firstIndex(where: { $0.t >= energyCutoff }) {
-            if firstValid > 0 {
-                recentVertSqWindow.removeFirst(firstValid)
-            }
-        } else {
-            recentVertSqWindow.removeAll(keepingCapacity: true)
-        }
-        if !recentVertSqWindow.isEmpty {
-            let sumSq = recentVertSqWindow.reduce(0.0) { $0 + $1.vSq }
-            vertEnergyRms = sqrt(sumSq / Double(recentVertSqWindow.count))
-        } else {
-            vertEnergyRms = 0
-        }
 
         // Determine locomotion state: active 90°/180° turn takes priority over small pivoting shuffle steps!
         let turningNow = (now - lastTurnTime) <= 0.32
@@ -481,9 +533,12 @@ final class ObstacleControlLayer {
             currentState = .turning
             // Clear partial depth/visual streaks mid-turn so swept walls never accumulate into false stops
             depthBarrierStreak = 0
+            depthCautionStreak = 0
             depthDropStreak = 0
             depthUpStairStreak = 0
             visualBarrierStreak = 0
+            doorwayJambStreak = 0
+            armedDoorwayExitUntil = 0
         } else if walkingNow {
             currentState = .walking
         } else {
@@ -556,8 +611,25 @@ final class ObstacleControlLayer {
             depthDropStreak = 0
             depthUpStairStreak = 0
             depthBarrierStreak = 0
-            return Self.emptyDecision()
+            depthCautionStreak = 0
+            doorwayJambStreak = 0
+            armedDoorwayExitUntil = 0
+            let notice: String? = pendingAimForwardNotice ? "Rikta kameran framåt." : nil
+            pendingAimForwardNotice = false
+            return ControlDecision(
+                level: .none,
+                spokenMessage: nil,
+                obstacleLabelSv: nil,
+                sourceTag: nil,
+                directionSv: nil,
+                distanceM: nil,
+                timeToCollisionSec: nil,
+                confidence: nil,
+                shouldSpeakNow: false,
+                safetyNoticeMessage: notice
+            )
         }
+        pendingAimForwardNotice = false
 
         let inStartupGrace = sessionStartTime > 0 && (now - sessionStartTime) < startupStaticGraceSec
         let inPostTurnSettle = now < postTurnSettleUntil
@@ -577,9 +649,46 @@ final class ObstacleControlLayer {
         let cautLeft = 0.30 + turnShift
         let cautRight = 0.70 + turnShift
 
-        // Track persistent finger-on-bottom-of-lens occlusion (calm non-urgent alert, 45s cooldown)
+        // Track covered-lens vs unlit dark room (auto-torch assist for blind users walking in unlit rooms!) and finger-on-bottom-of-lens
         var triggerFingerAlert = false
+        var safetyNotice: String? = nil
+        var pendingTorchRequest: Bool? = nil
         if let vm = visualMetrics, !inStartupGrace, !isTurning {
+            let trulyCoveredLens = vm.isDarkOrBlocked && vm.centerMeanLuma < 11.0 && vm.centerLumaStd < 3.2
+            let dimUnlitRoom = !trulyCoveredLens && vm.centerMeanLuma < 22.0 && vm.centerLumaStd >= 3.0
+
+            if isActivelyWalking && trulyCoveredLens {
+                blockedLensStreak += 1
+                if blockedLensStreak >= 3 && (now - lastBlockedLensWarnedAt) >= 25.0 {
+                    lastBlockedLensWarnedAt = now
+                    blockedLensStreak = 0
+                    safetyNotice = "Kameran är skymd."
+                }
+            } else {
+                blockedLensStreak = 0
+            }
+
+            if dimUnlitRoom {
+                darkRoomStreak += 1
+                brightRoomStreak = 0
+                if darkRoomStreak >= 5 && (now - lastAutoTorchChangedAt) >= 12.0 {
+                    lastAutoTorchChangedAt = now
+                    darkRoomStreak = 0
+                    pendingTorchRequest = true
+                }
+            } else if vm.centerMeanLuma >= 118.0 {
+                brightRoomStreak += 1
+                darkRoomStreak = 0
+                if brightRoomStreak >= 15 && (now - lastAutoTorchChangedAt) >= 25.0 {
+                    lastAutoTorchChangedAt = now
+                    brightRoomStreak = 0
+                    pendingTorchRequest = false
+                }
+            } else {
+                darkRoomStreak = max(0, darkRoomStreak - 1)
+                brightRoomStreak = 0
+            }
+
             if vm.bottomLensOccludedByFinger {
                 fingerOcclusionStreak += 1
                 if fingerOcclusionStreak >= 6 && (now - lastFingerWarnedAt) >= 45.0 {
@@ -592,10 +701,26 @@ final class ObstacleControlLayer {
             }
         } else {
             fingerOcclusionStreak = 0
+            blockedLensStreak = 0
+            darkRoomStreak = 0
+            brightRoomStreak = 0
         }
 
-        // Step 1: Collect verified YOLO obstacles & kitchen context
-        let verifiedObstacles = obstacles
+        // Step 1: Filter low-confidence static floor boxes using true 3D floor-plane recession (keeps real distant 2.5m chairs/tables!)
+        let freshDepthForBoxes: DepthFrameMetrics? = (latestDepth != nil && (now - latestDepthTime) <= 1.8) ? latestDepth : nil
+        let verifiedObstacles: [YoloObstacle] = obstacles.filter { obs in
+            guard obs.isStaticFurniture, obs.confidence < 0.42, let dm = freshDepthForBoxes else {
+                return true
+            }
+            let isLowFloorBox = obs.boundingBox.maxY <= 0.58
+            let openAirAbove = dm.torsoToFloorRatio < 0.60 && dm.lowMidToFloorRatio < 0.85
+            guard isLowFloorBox && openAirAbove else { return true }
+            let ratios = dm.sampleBoxDepthRatios(visionBox: obs.boundingBox)
+            let recedesAlongNearFloorPlane = ratios.boxToFloor >= 0.72
+                && ratios.boxToFloor <= 1.08
+                && ratios.upperToFloor <= ratios.boxToFloor * 0.76
+            return !recedesAlongNearFloorPlane
+        }
         var centerHasFurniture = false
 
         for obs in verifiedObstacles {
@@ -614,16 +739,22 @@ final class ObstacleControlLayer {
 
         // Step 2: Evaluate fresh 3D Depth frame (when a new depth frame arrived this tick)
         var pendingDepthStop: ControlDecision?
+        var pendingDepthCaution: ControlDecision?
+        var didPassDoorwayThisTick = false
         if let dm = depthMetrics, !isTurning, !inStartupGrace {
-            pendingDepthStop = evaluateDepthFrameLocked(
+            let depthEval = evaluateDepthFrameLocked(
                 dm: dm,
                 isActivelyWalking: isActivelyWalking,
                 speedMps: speedMps,
                 canFireStop: canFireStop,
+                canFireCaution: canFireCaution,
                 centerHasFurniture: centerHasFurniture,
                 hasRecentKitchenContext: hasRecentKitchenContext,
                 now: now
             )
+            pendingDepthStop = depthEval.stop
+            pendingDepthCaution = depthEval.caution
+            didPassDoorwayThisTick = depthEval.passedDoorway
             // Priority 1A/1B: Downward & upward stairs ALWAYS take highest priority immediately!
             if let depthDecision = pendingDepthStop,
                depthDecision.obstacleLabelSv == "Trappa nedåt" || depthDecision.obstacleLabelSv == "Trappa uppåt" {
@@ -641,13 +772,14 @@ final class ObstacleControlLayer {
 
         struct Candidate {
             let obs: YoloObstacle
+            let effectiveDistM: Double
             let ttcSec: Double
             let directionSv: String
         }
 
         var bestStop: Candidate?
         var bestCaution: Candidate?
-        var closestInfo: (obs: YoloObstacle, ttc: Double, dir: String)?
+        var closestInfo: (obs: YoloObstacle, distM: Double, ttc: Double, dir: String)?
 
         for obs in verifiedObstacles {
             let box = obs.boundingBox
@@ -655,6 +787,20 @@ final class ObstacleControlLayer {
             let bw = Double(box.width)
             let bh = Double(box.height)
             let area = bw * bh
+
+            // Late-2026 3D-Depth + Bounding-Box Distance Fusion:
+            // When an obstacle (e.g. a chair tucked partly under a dining table) has a clipped vertical box height,
+            // pure pinhole height overestimates distance. If 3D depth inside the box proves its surface is closer
+            // than the ~1.05 m near-floor reference (`boxToFloor >= 1.18`), fuse the distance closer!
+            var effectiveDistM = obs.estimatedDistanceM
+            if let dm = freshDepthForBoxes, box.minY <= 0.55 {
+                let ratios = dm.sampleBoxDepthRatios(visionBox: box)
+                if ratios.boxToFloor >= 1.18 {
+                    let depthImpliedM = max(0.55, 1.12 / min(2.2, ratios.boxToFloor))
+                    let blended = (obs.estimatedDistanceM * 0.35) + (depthImpliedM * 0.65)
+                    effectiveDistM = min(obs.estimatedDistanceM, blended)
+                }
+            }
 
             let overlapStop = max(0.0, min(Double(box.maxX), stopRight) - max(Double(box.minX), stopLeft))
             let inStopCorridor = box.minY <= 0.60
@@ -668,11 +814,11 @@ final class ObstacleControlLayer {
 
             let expRate = obs.opticalExpansionRatePerSec
             let opticalTtc = expRate > 0.07 ? max(0.25, min(12.0, 1.0 / expRate)) : 99.0
-            let opticalClosingMps = opticalTtc < 12.0 ? min(12.0, obs.estimatedDistanceM / opticalTtc) : 0.0
+            let opticalClosingMps = opticalTtc < 12.0 ? min(12.0, effectiveDistM / opticalTtc) : 0.0
 
-            if closestInfo == nil || obs.estimatedDistanceM < closestInfo!.obs.estimatedDistanceM {
+            if closestInfo == nil || effectiveDistM < closestInfo!.distM {
                 let infoSpeed = max(0.5, max(speedMps, opticalClosingMps))
-                closestInfo = (obs, min(opticalTtc, obs.estimatedDistanceM / infoSpeed), dirSv)
+                closestInfo = (obs, effectiveDistM, min(opticalTtc, effectiveDistM / infoSpeed), dirSv)
             }
 
             var mem = trackMemory[obs.trackId] ?? TrackMemory()
@@ -710,7 +856,7 @@ final class ObstacleControlLayer {
                 let movingActorApproaching = obs.isMovingClass
                     && obs.confidence >= (obs.className == "person" ? 0.70 : 0.54)
                     && obs.consecutiveFrames >= 4
-                    && obs.estimatedDistanceM <= (obs.isVehicle ? 3.2 : 2.2)
+                    && effectiveDistM <= (obs.isVehicle ? 3.2 : 2.2)
                     && opticalTtc <= 1.8
                     && obs.totalGrowth >= 1.25
                     && (bh >= 0.32 || area >= 0.14)
@@ -721,8 +867,8 @@ final class ObstacleControlLayer {
                     && vertEnergyRms >= 0.22
                     && latestVisualMotionPercent >= 10.0
                     && obs.consecutiveFrames >= 3
-                    && obs.estimatedDistanceM <= 1.20
-                    && (opticalTtc <= 1.65 || (obs.estimatedDistanceM <= 0.90 && obs.totalGrowth >= 1.15))
+                    && effectiveDistM <= 1.20
+                    && (opticalTtc <= 1.65 || (effectiveDistM <= 0.90 && obs.totalGrowth >= 1.15))
                     && area <= 0.85
 
                 let fastBypass = obs.isVehicle && opticalTtc <= 1.2
@@ -731,7 +877,7 @@ final class ObstacleControlLayer {
                     if mem.stopStreak >= 2 {
                         let ttcVal = min(opticalTtc, 1.5)
                         if bestStop == nil || ttcVal < bestStop!.ttcSec {
-                            bestStop = Candidate(obs: obs, ttcSec: ttcVal, directionSv: dirSv)
+                            bestStop = Candidate(obs: obs, effectiveDistM: effectiveDistM, ttcSec: ttcVal, directionSv: dirSv)
                         }
                     }
                 } else {
@@ -750,10 +896,10 @@ final class ObstacleControlLayer {
             let closingSpeedMps = opticalClosingMps > speedMps
                 ? min(3.5, opticalClosingMps * 0.55 + speedMps * 0.45)
                 : speedMps
-            let kinematicTtc = obs.estimatedDistanceM / max(0.45, closingSpeedMps)
+            let kinematicTtc = effectiveDistM / max(0.45, closingSpeedMps)
             let fusedTtc = min(kinematicTtc, opticalTtc)
 
-            if fusedTtc > 4.6 && obs.estimatedDistanceM > cautionMetersEnter + 0.5 {
+            if fusedTtc > 4.6 && effectiveDistM > cautionMetersEnter + 0.5 {
                 mem.stopStreak = 0
                 mem.cautionStreak = 0
                 mem.clearStreak += 1
@@ -765,25 +911,25 @@ final class ObstacleControlLayer {
 
             let effStopTtc = obs.isMovingClass ? movingStopTtcEnter : staticStopTtcEnter
             let effStopMeters = obs.isMovingClass ? movingStopMetersEnter : staticStopMetersEnter
-            let clearlyApproaching = expRate >= 0.05 || obs.totalGrowth >= 1.06 || obs.estimatedDistanceM <= effStopMeters
+            let clearlyApproaching = expRate >= 0.05 || obs.totalGrowth >= 1.06 || effectiveDistM <= effStopMeters
 
             let inStopZone = inStopCorridor
-                && obs.estimatedDistanceM <= maxStopMeters
+                && effectiveDistM <= maxStopMeters
                 && clearlyApproaching
-                && (fusedTtc <= effStopTtc || obs.estimatedDistanceM <= effStopMeters)
+                && (fusedTtc <= effStopTtc || effectiveDistM <= effStopMeters)
 
             let inCautionZone = !inStopZone
                 && inCautionCorridor
                 && !inStartupGrace
-                && obs.estimatedDistanceM <= maxCautionMeters
-                && obs.estimatedDistanceM >= 1.05
-                && (fusedTtc <= cautionTtcEnter || obs.estimatedDistanceM <= min(2.0, cautionMetersEnter))
+                && effectiveDistM <= maxCautionMeters
+                && effectiveDistM >= 1.05
+                && (fusedTtc <= cautionTtcEnter || effectiveDistM <= min(2.0, cautionMetersEnter))
 
             let overlapsRecentStaticStop: Bool
             if !obs.isMovingClass, let prevRegion = lastStoppedStaticRegion, (now - prevRegion.at) <= 8.0 {
                 let regionOverlap = Self.iou(prevRegion.box, box) >= 0.18
                     || (cx >= Double(prevRegion.box.minX) - 0.14 && cx <= Double(prevRegion.box.maxX) + 0.14)
-                let steppedMuchCloser = obs.estimatedDistanceM <= prevRegion.minMeters * 0.72
+                let steppedMuchCloser = effectiveDistM <= prevRegion.minMeters * 0.72
                 overlapsRecentStaticStop = regionOverlap && !steppedMuchCloser
             } else {
                 overlapsRecentStaticStop = false
@@ -798,7 +944,7 @@ final class ObstacleControlLayer {
                     let sinceStop = now - mem.stopWarnedAt
                     if !obs.isMovingClass {
                         let escalated = sinceStop >= 4.5
-                            && obs.estimatedDistanceM <= mem.warnedMeters * 0.72
+                            && effectiveDistM <= mem.warnedMeters * 0.72
                             && obs.scale >= mem.warnedScale * 1.25
                         suppressed = !escalated
                     } else {
@@ -811,7 +957,7 @@ final class ObstacleControlLayer {
                 let fastVehicleBypass = obs.isVehicle && fusedTtc <= 1.2
                 if (canFireStop || fastVehicleBypass) && !suppressed && mem.stopStreak >= 2 {
                     if bestStop == nil || fusedTtc < bestStop!.ttcSec {
-                        bestStop = Candidate(obs: obs, ttcSec: fusedTtc, directionSv: dirSv)
+                        bestStop = Candidate(obs: obs, effectiveDistM: effectiveDistM, ttcSec: fusedTtc, directionSv: dirSv)
                     }
                 }
                 trackMemory[obs.trackId] = mem
@@ -828,7 +974,7 @@ final class ObstacleControlLayer {
                     || overlapsRecentStaticStop
                 if canFireCaution && !alreadyWarned && mem.cautionStreak >= 3 {
                     if bestCaution == nil || fusedTtc < bestCaution!.ttcSec {
-                        bestCaution = Candidate(obs: obs, ttcSec: fusedTtc, directionSv: dirSv)
+                        bestCaution = Candidate(obs: obs, effectiveDistM: effectiveDistM, ttcSec: fusedTtc, directionSv: dirSv)
                     }
                 }
             } else {
@@ -841,6 +987,7 @@ final class ObstacleControlLayer {
         // Priority 1C: Named YOLO ACUTE STOP (gives exact object name: Stol, Bord, Soffa, Person, Cykel, Bil...)
         if let stop = bestStop {
             let obs = stop.obs
+            let fusedM = stop.effectiveDistM
             lastGlobalStopTime = now
             lastGlobalCautionTime = now
             var mem = trackMemory[obs.trackId] ?? TrackMemory()
@@ -848,23 +995,19 @@ final class ObstacleControlLayer {
             mem.stopWarnedAt = now
             mem.cautionWarnedAt = now
             mem.warnedScale = obs.scale
-            mem.warnedMeters = obs.estimatedDistanceM
+            mem.warnedMeters = fusedM
             mem.lastTouchedAt = now
             trackMemory[obs.trackId] = mem
 
             if !obs.isMovingClass {
                 let minM: Double
                 if let prev = lastStoppedStaticRegion, (now - prev.at) <= 8.0, Self.iou(prev.box, obs.boundingBox) >= 0.18 {
-                    minM = min(prev.minMeters, obs.estimatedDistanceM)
+                    minM = min(prev.minMeters, fusedM)
                 } else {
-                    minM = obs.estimatedDistanceM
+                    minM = fusedM
                 }
                 lastStoppedStaticRegion = StoppedStaticRegion(box: obs.boundingBox, minMeters: minM, at: now)
             }
-
-            lastWarningLabelSv = obs.labelSv
-            lastWarningDirectionEn = stop.directionSv == "till vänster" ? "left" : (stop.directionSv == "till höger" ? "right" : "center")
-            lastWarningAt = now
 
             lastWarningLabelSv = obs.labelSv
             lastWarningDirectionEn = stop.directionSv == "till vänster" ? "left" : (stop.directionSv == "till höger" ? "right" : "center")
@@ -876,10 +1019,11 @@ final class ObstacleControlLayer {
                 obstacleLabelSv: obs.labelSv,
                 sourceTag: obs.sourceTag,
                 directionSv: stop.directionSv,
-                distanceM: (obs.estimatedDistanceM * 10).rounded() / 10,
+                distanceM: (fusedM * 10).rounded() / 10,
                 timeToCollisionSec: (min(9.9, max(0.2, stop.ttcSec)) * 10).rounded() / 10,
                 confidence: (Double(obs.confidence) * 100).rounded() / 100,
-                shouldSpeakNow: true
+                shouldSpeakNow: true,
+                torchRequest: pendingTorchRequest
             )
         }
 
@@ -937,19 +1081,20 @@ final class ObstacleControlLayer {
             visualBarrierStreak = 0
         }
 
-        // Priority 2: YOLO CAUTION (calm forward guidance while walking)
+        // Priority 2A: Named YOLO CAUTION (calm forward guidance while walking)
         if let caution = bestCaution {
             let obs = caution.obs
+            let fusedM = caution.effectiveDistM
             lastGlobalCautionTime = now
             var mem = trackMemory[obs.trackId] ?? TrackMemory()
             mem.riskState = 1
             mem.cautionWarnedAt = now
             mem.warnedScale = obs.scale
-            mem.warnedMeters = obs.estimatedDistanceM
+            mem.warnedMeters = fusedM
             mem.lastTouchedAt = now
             trackMemory[obs.trackId] = mem
 
-            let distText = Self.spokenMetersSv(obs.estimatedDistanceM)
+            let distText = Self.spokenMetersSv(fusedM)
             let msg = "\(obs.labelSv), \(caution.directionSv), \(distText)."
             lastWarningLabelSv = obs.labelSv
             lastWarningDirectionEn = caution.directionSv == "till vänster" ? "left" : (caution.directionSv == "till höger" ? "right" : "center")
@@ -960,14 +1105,21 @@ final class ObstacleControlLayer {
                 obstacleLabelSv: obs.labelSv,
                 sourceTag: obs.sourceTag,
                 directionSv: caution.directionSv,
-                distanceM: (obs.estimatedDistanceM * 10).rounded() / 10,
+                distanceM: (fusedM * 10).rounded() / 10,
                 timeToCollisionSec: (min(9.9, max(0.2, caution.ttcSec)) * 10).rounded() / 10,
                 confidence: (Double(obs.confidence) * 100).rounded() / 100,
-                shouldSpeakNow: true
+                shouldSpeakNow: true,
+                didPassDoorway: didPassDoorwayThisTick,
+                torchRequest: pendingTorchRequest
             )
         }
 
-        // Priority 3: Quiet UI / telemetry info (plus optional calm finger-on-lens flag)
+        // Priority 2B: 3D-Depth Medium-Range Caution (~1.8–2.0 m closed door or wall ahead before acute stop)
+        if let depthCaution = pendingDepthCaution {
+            return depthCaution
+        }
+
+        // Priority 3: Quiet UI / telemetry info (plus optional calm lens/aim notices, auto-torch request, or doorway trigger)
         if let info = closestInfo {
             return ControlDecision(
                 level: .info,
@@ -975,15 +1127,18 @@ final class ObstacleControlLayer {
                 obstacleLabelSv: info.obs.labelSv,
                 sourceTag: info.obs.sourceTag,
                 directionSv: info.dir,
-                distanceM: (info.obs.estimatedDistanceM * 10).rounded() / 10,
+                distanceM: (info.distM * 10).rounded() / 10,
                 timeToCollisionSec: (min(9.9, max(0.2, info.ttc)) * 10).rounded() / 10,
                 confidence: (Double(info.obs.confidence) * 100).rounded() / 100,
                 shouldSpeakNow: false,
-                shouldWarnFingerOnLens: triggerFingerAlert
+                shouldWarnFingerOnLens: triggerFingerAlert,
+                safetyNoticeMessage: safetyNotice,
+                didPassDoorway: didPassDoorwayThisTick,
+                torchRequest: pendingTorchRequest
             )
         }
 
-        if triggerFingerAlert {
+        if triggerFingerAlert || safetyNotice != nil || didPassDoorwayThisTick || pendingTorchRequest != nil {
             return ControlDecision(
                 level: .none,
                 spokenMessage: nil,
@@ -994,26 +1149,31 @@ final class ObstacleControlLayer {
                 timeToCollisionSec: nil,
                 confidence: nil,
                 shouldSpeakNow: false,
-                shouldWarnFingerOnLens: true
+                shouldWarnFingerOnLens: triggerFingerAlert,
+                safetyNoticeMessage: safetyNotice,
+                didPassDoorway: didPassDoorwayThisTick,
+                torchRequest: pendingTorchRequest
             )
         }
 
         return Self.emptyDecision()
     }
 
-    // MARK: - 3D Depth Evaluation (Simulator-Verified Stairs DOWN/UP + Solid Barriers)
+    // MARK: - 3D Depth Evaluation (Simulator-Verified Stairs DOWN/UP + Solid Barriers + Medium-Range Caution + Doorways)
 
     private func evaluateDepthFrameLocked(
         dm: DepthFrameMetrics,
         isActivelyWalking: Bool,
         speedMps: Double,
         canFireStop: Bool,
+        canFireCaution: Bool,
         centerHasFurniture: Bool,
         hasRecentKitchenContext: Bool,
         now: Double
-    ) -> ControlDecision? {
+    ) -> (stop: ControlDecision?, caution: ControlDecision?, passedDoorway: Bool) {
         // 1A: Downward stairs / stairwell drop-off
-        let pitchInStairRange = latestPitchDeg <= -14.0 && latestPitchDeg >= -55.0
+        // Supports BOTH chest-mounted harness (-3°..-13°) AND handheld forward/downward tilt (-14°..-58°)!
+        let pitchInStairRange = latestPitchDeg <= -3.0 && latestPitchDeg >= -58.0
         let dropCondition = !centerHasFurniture
             && pitchInStairRange
             && dm.hasDropOffTrough
@@ -1048,7 +1208,7 @@ final class ObstacleControlLayer {
             lastWarningLabelSv = "Trappa nedåt"
             lastWarningDirectionEn = "center"
             lastWarningAt = now
-            return ControlDecision(
+            let dec = ControlDecision(
                 level: .acuteStop,
                 spokenMessage: "Stanna! Trappa nedåt!",
                 obstacleLabelSv: "Trappa nedåt",
@@ -1059,6 +1219,7 @@ final class ObstacleControlLayer {
                 confidence: 0.90,
                 shouldSpeakNow: true
             )
+            return (dec, nil, false)
         }
 
         // 1B: Upward stairs (strictly rejects kitchen counters, tables, sinks & appliances)
@@ -1094,7 +1255,10 @@ final class ObstacleControlLayer {
             lastGlobalCautionTime = now
             let approxM = 1.2
             let ttc = max(0.5, approxM / max(0.55, speedMps))
-            return ControlDecision(
+            lastWarningLabelSv = "Trappa uppåt"
+            lastWarningDirectionEn = "center"
+            lastWarningAt = now
+            let dec = ControlDecision(
                 level: .acuteStop,
                 spokenMessage: "Stanna! Trappa uppåt!",
                 obstacleLabelSv: "Trappa uppåt",
@@ -1105,17 +1269,18 @@ final class ObstacleControlLayer {
                 confidence: 0.88,
                 shouldSpeakNow: true
             )
+            return (dec, nil, false)
         }
 
         // Never let generic barrier steal the alert while a downward stairwell trough is confirming
         if dropCondition || depthDropStreak > 0 {
             depthBarrierStreak = 0
-            return nil
+            depthCautionStreak = 0
+            return (nil, nil, false)
         }
 
         // 1D: Close solid barrier straight ahead (closed door, wall, wardrobe, dresser, kitchen counter)
         // Safety rule: NEVER promise "fritt till vänster/höger" because camera cannot see 90 deg sideways!
-        // Reject user's own outstretched arm/hand reaching along a side OR extending diagonally from one shoulder into lower-center
         let looksLikeSideHandReach = dm.right50 > dm.torso50 * 1.55
             || dm.left50 > dm.torso50 * 1.55
             || (dm.torsoToFloorRatio < 1.35
@@ -1127,6 +1292,32 @@ final class ObstacleControlLayer {
         let looksLikeOpenDoorway = dm.torso25 > 0
             && dm.torso25 < dm.floorNear50 * 0.76
             && dm.torso25 < dm.torso50 * 0.78
+
+        // Detect walking through a doorway frame (both side jambs close while center opens into next room)
+        let isDoorwayJambFrame = looksLikeOpenDoorway
+            && dm.left50 >= 0.36
+            && dm.right50 >= 0.36
+            && dm.left50 > dm.torso25 * 1.42
+            && dm.right50 > dm.torso25 * 1.42
+        var passedDoorway = false
+        if isActivelyWalking {
+            if isDoorwayJambFrame {
+                doorwayJambStreak += 1
+                if doorwayJambStreak >= 2 {
+                    armedDoorwayExitUntil = now + 3.5
+                }
+            } else {
+                if armedDoorwayExitUntil > now && (now - lastDoorwayTriggeredAt) >= 18.0 {
+                    passedDoorway = true
+                    lastDoorwayTriggeredAt = now
+                }
+                armedDoorwayExitUntil = 0
+                doorwayJambStreak = 0
+            }
+        } else {
+            doorwayJambStreak = 0
+            armedDoorwayExitUntil = 0
+        }
 
         let s0 = dm.strips.first ?? 0
         let s5 = dm.strips.last ?? 0
@@ -1149,6 +1340,7 @@ final class ObstacleControlLayer {
         if isActivelyWalking && barrierPresent {
             depthBarrierStreak += 1
             depthBarrierClearStreak = 0
+            depthCautionStreak = 0
         } else {
             depthBarrierStreak = 0
             if !barrierPresent {
@@ -1167,6 +1359,8 @@ final class ObstacleControlLayer {
             depthBarrierWarnedAt = now
             depthBarrierStreak = 0
             depthBarrierClearStreak = 0
+            depthCautionLocked = true
+            depthCautionStreak = 0
             lastGlobalStopTime = now
             lastGlobalCautionTime = now
             let approxM = dm.torsoToFloorRatio >= 1.15 ? 0.8 : 1.1
@@ -1176,7 +1370,7 @@ final class ObstacleControlLayer {
             lastWarningLabelSv = label
             lastWarningDirectionEn = "center"
             lastWarningAt = now
-            return ControlDecision(
+            let dec = ControlDecision(
                 level: .acuteStop,
                 spokenMessage: spoken,
                 obstacleLabelSv: label,
@@ -1187,9 +1381,67 @@ final class ObstacleControlLayer {
                 confidence: (min(0.95, 0.68 + dm.torsoNorm * 0.27) * 100).rounded() / 100,
                 shouldSpeakNow: true
             )
+            return (dec, nil, false)
         }
 
-        return nil
+        // 2B: Medium-range (~1.8–2.0 m) flat wall or closed door caution while walking (before acute stop threshold 0.82)
+        let mediumRangeWallOrDoor = !barrierPresent
+            && !centerHasFurniture
+            && !looksLikeSideHandReach
+            && !looksLikeForwardReachArm
+            && !looksLikeOpenDoorway
+            && dm.torsoToFloorRatio >= 0.72
+            && dm.torsoToFloorRatio < 0.82
+            && dm.lowMidToFloorRatio >= 0.84
+            && s0 > 0.05
+            && s5 >= s0 * 0.65
+            && dm.torso25 >= dm.torso50 * 0.86
+
+        if isActivelyWalking && mediumRangeWallOrDoor {
+            depthCautionStreak += 1
+            depthCautionClearStreak = 0
+        } else {
+            depthCautionStreak = 0
+            if dm.torsoToFloorRatio < 0.68 {
+                depthCautionClearStreak += 1
+                if depthCautionClearStreak >= 2 {
+                    depthCautionLocked = false
+                }
+            }
+        }
+
+        if canFireCaution
+            && !depthBarrierLocked
+            && !depthCautionLocked
+            && (now - depthBarrierWarnedAt) >= 5.0
+            && (now - depthCautionWarnedAt) >= 7.5
+            && depthCautionStreak >= 2 {
+            depthCautionLocked = true
+            depthCautionWarnedAt = now
+            depthCautionStreak = 0
+            depthCautionClearStreak = 0
+            lastGlobalCautionTime = now
+            let approxM = 1.8
+            let ttc = max(0.8, approxM / max(0.55, speedMps))
+            lastWarningLabelSv = "Vägg eller dörr"
+            lastWarningDirectionEn = "center"
+            lastWarningAt = now
+            let cautDec = ControlDecision(
+                level: .caution,
+                spokenMessage: "Vägg eller dörr framför, två meter.",
+                obstacleLabelSv: "Vägg eller dörr",
+                sourceTag: "d",
+                directionSv: "framför",
+                distanceM: approxM,
+                timeToCollisionSec: (ttc * 10).rounded() / 10,
+                confidence: 0.82,
+                shouldSpeakNow: true,
+                didPassDoorway: passedDoorway
+            )
+            return (nil, cautDec, passedDoorway)
+        }
+
+        return (nil, nil, passedDoorway)
     }
 
     /// Resets spatial locks & old-direction track memory after a real >= 60° (90°/180°) turn
@@ -1205,6 +1457,10 @@ final class ObstacleControlLayer {
         depthBarrierStreak = 0
         depthBarrierClearStreak = 0
         depthBarrierWarnedAt = 0
+        depthCautionLocked = false
+        depthCautionStreak = 0
+        depthCautionClearStreak = 0
+        depthCautionWarnedAt = 0
         depthDropLocked = false
         depthDropStreak = 0
         depthDropClearStreak = 0
@@ -1217,6 +1473,8 @@ final class ObstacleControlLayer {
         visualBarrierStreak = 0
         visualBarrierClearStreak = 0
         visualBarrierWarnedAt = 0
+        doorwayJambStreak = 0
+        armedDoorwayExitUntil = 0
         lastKitchenContextTime = 0
         // Allow immediate stop/caution in the brand-new heading direction once turn settles
         lastGlobalStopTime = min(lastGlobalStopTime, now - globalStopCooldownSec)

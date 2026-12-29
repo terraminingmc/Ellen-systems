@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Ledsagare Native v0.4.0 — Offline Vision + 3D Depth + Layer 3 Control Simulator
+ * Ledsagare Native v0.5.4 — Offline Vision + 3D Depth + Layer 3 Control Simulator
  *
  * Runs REAL ONNX neural networks (YOLO11 + MiDaS 3D depth normalized exactly like
  * Apple DepthAnythingV2SmallF16's relu/reduce_max [0..1] disparity output) against
@@ -41,26 +41,29 @@ const COCO_80 = [
   "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush",
 ];
 
-// Mirrors exact v0.5.0 Swift YoloCoreMLDetector COCO catalog (noisy hallucination classes removed; Gemini Live names everything!)
+// Mirrors exact v0.5.2 Swift YoloCoreMLDetector COCO catalog (noisy hallucination classes removed; indoor thresholds calibrated + backed by 3D-depth floor check!)
 const CLASS_CATALOG = {
-  person: { sv: "Person", h: 1.68, minC: 0.45, namedC: 0.48, moving: true, vehicle: false, furn: false },
+  person: { sv: "Person", h: 1.68, minC: 0.48, namedC: 0.52, moving: true, vehicle: false, furn: false },
   bicycle: { sv: "Cykel", h: 1.05, minC: 0.38, namedC: 0.42, moving: true, vehicle: true, furn: false },
   car: { sv: "Bil", h: 1.48, minC: 0.38, namedC: 0.42, moving: true, vehicle: true, furn: false },
   motorcycle: { sv: "Motorcykel", h: 1.15, minC: 0.40, namedC: 0.44, moving: true, vehicle: true, furn: false },
   bus: { sv: "Buss", h: 2.85, minC: 0.40, namedC: 0.44, moving: true, vehicle: true, furn: false },
   truck: { sv: "Lastbil", h: 2.55, minC: 0.40, namedC: 0.44, moving: true, vehicle: true, furn: false },
-  "fire hydrant": { sv: "Stolpe", h: 1.15, minC: 0.38, namedC: 0.42, moving: false, vehicle: false, furn: false },
-  "stop sign": { sv: "Skylt", h: 0.75, minC: 0.40, namedC: 0.44, moving: false, vehicle: false, furn: false },
-  "parking meter": { sv: "Stolpe", h: 1.15, minC: 0.40, namedC: 0.44, moving: false, vehicle: false, furn: false },
-  cat: { sv: "Katt", h: 0.30, minC: 0.44, namedC: 0.48, moving: true, vehicle: false, furn: false },
-  dog: { sv: "Hund", h: 0.55, minC: 0.42, namedC: 0.46, moving: true, vehicle: false, furn: false },
-  horse: { sv: "Häst", h: 1.65, minC: 0.46, namedC: 0.50, moving: true, vehicle: false, furn: false },
+  "traffic light": { sv: "Trafikljus", h: 1.20, minC: 0.45, namedC: 0.50, moving: false, vehicle: false, furn: false },
+  "fire hydrant": { sv: "Stolpe", h: 1.15, minC: 0.42, namedC: 0.46, moving: false, vehicle: false, furn: false },
+  "stop sign": { sv: "Skylt", h: 0.75, minC: 0.42, namedC: 0.46, moving: false, vehicle: false, furn: false },
+  "parking meter": { sv: "Stolpe", h: 1.15, minC: 0.42, namedC: 0.46, moving: false, vehicle: false, furn: false },
+  cat: { sv: "Katt", h: 0.30, minC: 0.46, namedC: 0.50, moving: true, vehicle: false, furn: false },
+  dog: { sv: "Hund", h: 0.55, minC: 0.44, namedC: 0.48, moving: true, vehicle: false, furn: false },
+  horse: { sv: "Häst", h: 1.65, minC: 0.48, namedC: 0.52, moving: true, vehicle: false, furn: false },
   skateboard: { sv: "Sparkcykel", h: 0.95, minC: 0.44, namedC: 0.48, moving: true, vehicle: true, furn: false },
-  chair: { sv: "Stol", h: 0.82, minC: 0.32, namedC: 0.36, moving: false, vehicle: false, furn: true },
-  couch: { sv: "Soffa", h: 0.85, minC: 0.34, namedC: 0.38, moving: false, vehicle: false, furn: true },
-  "dining table": { sv: "Bord", h: 0.74, minC: 0.32, namedC: 0.36, moving: false, vehicle: false, furn: true },
+  chair: { sv: "Stol", h: 0.82, minC: 0.34, namedC: 0.40, moving: false, vehicle: false, furn: true },
+  couch: { sv: "Soffa", h: 0.85, minC: 0.36, namedC: 0.42, moving: false, vehicle: false, furn: true },
+  "dining table": { sv: "Bord", h: 0.74, minC: 0.35, namedC: 0.40, moving: false, vehicle: false, furn: true },
   oven: { sv: "Spis", h: 0.88, minC: 0.42, namedC: 0.48, moving: false, vehicle: false, furn: true },
   refrigerator: { sv: "Kylskåp", h: 1.78, minC: 0.42, namedC: 0.48, moving: false, vehicle: false, furn: true },
+  "potted plant": { sv: "Krukväxt", h: 0.58, minC: 0.42, namedC: 0.48, moving: false, vehicle: false, furn: true },
+  backpack: { sv: "Väska", h: 0.48, minC: 0.44, namedC: 0.50, moving: false, vehicle: false, furn: true },
 };
 
 function probeImageSize(imgPath) {
@@ -475,27 +478,29 @@ async function runDepth(session, imgPath) {
   };
 }
 
-function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg }) {
+function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, isDarkOrBlocked = false }) {
   const m = depth.metrics;
   const isWalking = walkingSpeedMps >= 0.35;
 
-  // 1. Apply 3D depth floor-rug killer to YOLO detections (catches false "Säng"/"Soffa" on flat rugs!)
+  // 1. Apply 3D depth floor-plane recession cross-check (exact match to Swift ObstacleControlLayer v0.5.2!)
   const filteredDetections = [];
   const rugRejected = [];
   for (const det of detections) {
     const bd = depth.sampleBoxDepth(det.box);
-    const isLowFloorBox = det.box.y2 <= 0.62; // Vision bottom-left: entirely in lower 62% of frame
+    const isLowFloorBox = det.box.y2 <= 0.58;
     const openAirAbove = m.torsoToFloorRatio < 0.60 && m.lowMidToFloorRatio < 0.85;
-    const flatOnFloor = bd.upperToFloor <= 0.88 && bd.boxToFloor <= 1.08;
-    const isRugProne = det.clsName === "bed" || det.clsName === "sink" || det.clsName === "toilet";
-    if (!det.prof.moving && isRugProne && det.conf < 0.68 && isLowFloorBox && openAirAbove && flatOnFloor) {
+    const recedesAlongNearFloorPlane =
+      bd.boxToFloor >= 0.72 &&
+      bd.boxToFloor <= 1.08 &&
+      bd.upperToFloor <= bd.boxToFloor * 0.76;
+    if (det.prof.furn && det.conf < 0.42 && isLowFloorBox && openAirAbove && recedesAlongNearFloorPlane) {
       rugRejected.push({ ...det, bd });
       continue;
     }
     filteredDetections.push({ ...det, bd });
   }
 
-  // 2. Standing still -> MUST be 100% silent for static obstacles & depth!
+  // 2. Standing still -> MUST be 100% silent for static obstacles, depth, and dark/covered lens!
   if (!isWalking) {
     return { action: "silent (standing)", filteredDetections, rugRejected };
   }
@@ -508,11 +513,11 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg }) 
     return overlap >= 0.14 && cx >= 0.24 && cx <= 0.76 && d.box.y1 <= 0.65;
   });
   const hasKitchenContext = filteredDetections.some((d) =>
-    ["dining table", "oven", "sink", "refrigerator", "chair", "couch"].includes(d.clsName)
+    ["dining table", "oven", "refrigerator", "chair", "couch"].includes(d.clsName)
   );
 
-  // 4. Priority 1A: 3D Depth Stairs DOWN
-  const pitchInStairRange = pitchDeg <= -14 && pitchDeg >= -55;
+  // 4. Priority 1A: 3D Depth Stairs DOWN (v0.5.3: supports chest-mount -3..-14° as well as handheld -14..-58°!)
+  const pitchInStairRange = pitchDeg <= -3 && pitchDeg >= -58;
   if (
     !centerHasFurniture &&
     pitchInStairRange &&
@@ -528,16 +533,27 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg }) 
     return { action: "ACUTE_STOP: Stanna! Trappa uppåt!", filteredDetections, rugRejected };
   }
 
-  // 6. Priority 1C: YOLO Acute Stop (center corridor + close distance/TTC)
+  // Helper: v0.5.3 3D-Depth + YOLO Bounding-Box Distance Fusion
+  const fusedDistM = (d) => {
+    let eff = d.distM;
+    if (d.box.y1 <= 0.55 && d.bd && d.bd.boxToFloor >= 1.18) {
+      const depthImpliedM = Math.max(0.55, 1.12 / Math.min(2.2, d.bd.boxToFloor));
+      eff = Math.min(eff, Number((eff * 0.35 + depthImpliedM * 0.65).toFixed(2)));
+    }
+    return eff;
+  };
+
+  // 6. Priority 1C: YOLO Acute Stop (center corridor + close distance/TTC with 3D-depth box fusion)
   const staticStopMeters = Math.max(1.05, Math.min(1.50, 0.80 + walkingSpeedMps * 0.48));
   for (const d of filteredDetections) {
     const cx = (d.box.x1 + d.box.x2) * 0.5;
     const overlap = Math.max(0, Math.min(d.box.x2, 0.67) - Math.max(d.box.x1, 0.33));
     const inStopCorridor = d.box.y1 <= 0.60 && ((overlap >= 0.18 && cx >= 0.35 && cx <= 0.65) || overlap >= 0.27);
-    const ttc = d.distM / Math.max(0.45, walkingSpeedMps);
-    if (inStopCorridor && d.distM <= 1.55 && (ttc <= 1.55 || d.distM <= staticStopMeters)) {
+    const effDist = fusedDistM(d);
+    const ttc = effDist / Math.max(0.45, walkingSpeedMps);
+    if (inStopCorridor && effDist <= 1.55 && (ttc <= 1.55 || effDist <= staticStopMeters)) {
       return {
-        action: `ACUTE_STOP: Stanna! ${d.sv}! (d=${d.distM}m, ttc=${ttc.toFixed(1)}s, conf=${d.conf})`,
+        action: `ACUTE_STOP: Stanna! ${d.sv}! (d=${effDist}m, rawD=${d.distM}m, ttc=${ttc.toFixed(1)}s, conf=${d.conf})`,
         filteredDetections,
         rugRejected,
       };
@@ -556,8 +572,6 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg }) 
     m.torso25 > 0 &&
     m.torso25 < m.floorNear50 * 0.76 &&
     m.torso25 < m.torso50 * 0.78;
-  // Flat vertical wall/closed door: strips stay nearly constant from floor (s0) up to chest (s5 >= 0.72*s0)
-  // AND torsoToFloorRatio >= 0.82 && lowMidToFloorRatio >= 0.88 (even when a closer side dresser skews p95!)
   const flatSolidWallOrDoor =
     m.torsoToFloorRatio >= 0.82 &&
     m.lowMidToFloorRatio >= 0.88 &&
@@ -571,7 +585,8 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg }) 
     (m.torsoToFloorRatio >= 0.40 && m.lowMidToFloorRatio >= 1.05 && m.lowMid80 >= 0.56 && m.torsoNorm >= 0.35) ||
     (m.torsoToFloorRatio >= 0.70 && m.lowMidToFloorRatio >= 0.88 && m.lowMid80 >= 0.58 && m.torsoNorm >= 0.44);
 
-  if (!looksLikeSideHandReach && !looksLikeForwardReachArm && !looksLikeOpenDoorway && (broadTorsoBarrier || waistKneeBarrier)) {
+  const barrierPresent = !looksLikeSideHandReach && !looksLikeForwardReachArm && !looksLikeOpenDoorway && (broadTorsoBarrier || waistKneeBarrier);
+  if (barrierPresent) {
     const label = flatSolidWallOrDoor ? "Vägg eller dörr" : "Hinder";
     return {
       action: `ACUTE_STOP (3D-djup): Stanna! ${label} framför! (t2f=${m.torsoToFloorRatio}, lm2f=${m.lowMidToFloorRatio})`,
@@ -580,19 +595,46 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg }) 
     };
   }
 
-  // 8. Priority 2: YOLO Caution
+  // 8. Priority 2A: Named YOLO Caution (with 3D-depth box fusion)
   for (const d of filteredDetections) {
     const cx = (d.box.x1 + d.box.x2) * 0.5;
     const overlap = Math.max(0, Math.min(d.box.x2, 0.70) - Math.max(d.box.x1, 0.30));
     const inCaut = d.box.y1 <= 0.62 && ((overlap >= 0.15 && cx >= 0.31 && cx <= 0.69) || overlap >= 0.22);
-    if (inCaut && d.distM <= 2.30) {
+    const effDist = fusedDistM(d);
+    if (inCaut && effDist <= 2.30) {
       const dir = cx < 0.40 ? "till vänster" : cx > 0.60 ? "till höger" : "framför";
       return {
-        action: `CAUTION: ${d.sv}, ${dir}, ${d.distM}m (conf=${d.conf})`,
+        action: `CAUTION: ${d.sv}, ${dir}, ${effDist}m (conf=${d.conf})`,
         filteredDetections,
         rugRejected,
       };
     }
+  }
+
+  // 9. Priority 2B: 3D-Depth Medium-Range Caution (~1.8–2.0 m closed door or wall ahead before acute stop)
+  const mediumRangeWallOrDoor =
+    !barrierPresent &&
+    !centerHasFurniture &&
+    !looksLikeSideHandReach &&
+    !looksLikeForwardReachArm &&
+    !looksLikeOpenDoorway &&
+    m.torsoToFloorRatio >= 0.72 &&
+    m.torsoToFloorRatio < 0.82 &&
+    m.lowMidToFloorRatio >= 0.84 &&
+    m.strips[0] > 0.05 &&
+    m.strips[5] >= m.strips[0] * 0.65 &&
+    m.torso25 >= m.torso50 * 0.86;
+  if (mediumRangeWallOrDoor) {
+    return {
+      action: `CAUTION (3D-djup): Vägg eller dörr framför, två meter. (t2f=${m.torsoToFloorRatio})`,
+      filteredDetections,
+      rugRejected,
+    };
+  }
+
+  // 10. Covered/blocked lens safety notice while actively walking
+  if (isDarkOrBlocked) {
+    return { action: "SAFETY_NOTICE: Kameran är skymd.", filteredDetections, rugRejected };
   }
 
   return { action: "clear (walking freely)", filteredDetections, rugRejected };
@@ -604,7 +646,7 @@ async function main() {
     process.exit(1);
   }
 
-  console.log("=== Ledsagare Native v0.5.0 — Real ONNX Vision + 3D Depth Simulator ===");
+  console.log("=== Ledsagare Native v0.5.4 — Real ONNX Vision + 3D Depth Simulator ===");
   const yoloSession = await ort.InferenceSession.create(YOLO_MODEL_PATH, { executionProviders: ["cpu"] });
   const depthSession = await ort.InferenceSession.create(DEPTH_MODEL_PATH, { executionProviders: ["cpu"] });
   console.log("Loaded:", path.basename(YOLO_MODEL_PATH), "+", path.basename(DEPTH_MODEL_PATH));
@@ -823,7 +865,124 @@ async function main() {
   simulateTurn({ label: "7. Calm 90° Turn (56°/s for 1.6s + pivoting steps)", targetDeg: 90, yawDps: 56, durationSec: 1.6 });
   simulateTurn({ label: "8. Calm 180° U-Turn (64°/s for 2.8s after wall stop)", targetDeg: 180, yawDps: 64, durationSec: 2.8 });
 
-  console.log(`\n=== SIMULATOR RESULT: ${allPassed ? "ALL 8 SCENARIOS PASSED" : "NEEDS CALIBRATION"} ===`);
+  // Scenario 9: Medium-Range (~1.8 m) Closed Door / Wall 3D-Depth Caution Before Acute Stop
+  {
+    const mediumDoorDepth = {
+      metrics: {
+        p05: 0.18, p50: 0.62, p95: 1.0,
+        torso25: 0.68, torso50: 0.74, torso80: 0.78, torsoNorm: 0.38,
+        lowMid80: 0.84, floorNear50: 0.97,
+        torsoToFloorRatio: 0.76, lowMidToFloorRatio: 0.87,
+        left50: 0.74, right50: 0.75, freeSide: "unknown",
+        strips: [0.95, 0.88, 0.82, 0.78, 0.75, 0.71],
+        hvEdgeRatio: 0.92, stepRowPeaks: 1, hasDropOffTrough: false, hasRisingStepWall: false,
+      },
+      sampleBoxDepth: () => ({ box50: 0.74, upper50: 0.72, boxToFloor: 0.76, upperToFloor: 0.74 }),
+    };
+    const walkCaut = evaluateSceneControl({ detections: [], depth: mediumDoorDepth, walkingSpeedMps: 0.9, pitchDeg: -6 });
+    const standCaut = evaluateSceneControl({ detections: [], depth: mediumDoorDepth, walkingSpeedMps: 0.0, pitchDeg: -6 });
+    const cautPass = walkCaut.action.startsWith("CAUTION (3D-djup): Vägg eller dörr framför, två meter.") && standCaut.action.startsWith("silent");
+    if (!cautPass) allPassed = false;
+    console.log(`\n--- [${cautPass ? "PASS" : "FAIL"}] 9. Medium-Range (~1.8 m) 3D-Depth Closed Door Caution Before Acute Stop ---`);
+    console.log(`  Walking: ${walkCaut.action}`);
+    console.log(`  Standing: ${standCaut.action}`);
+  }
+
+  // Scenario 10: Covered / Blocked Camera Lens While Walking vs Standing Still
+  {
+    const openDepth = livingRoomDepth || {
+      metrics: {
+        p05: 0.1, p50: 0.4, p95: 1.0,
+        torso25: 0.3, torso50: 0.35, torso80: 0.45, torsoNorm: 0.25,
+        lowMid80: 0.5, floorNear50: 0.8,
+        torsoToFloorRatio: 0.44, lowMidToFloorRatio: 0.62,
+        left50: 0.4, right50: 0.4, freeSide: "unknown",
+        strips: [0.8, 0.65, 0.5, 0.4, 0.32, 0.25],
+        hvEdgeRatio: 1.0, stepRowPeaks: 1, hasDropOffTrough: false, hasRisingStepWall: false,
+      },
+      sampleBoxDepth: () => ({ box50: 0.4, upper50: 0.35, boxToFloor: 0.5, upperToFloor: 0.44 }),
+    };
+    const walkBlocked = evaluateSceneControl({ detections: [], depth: openDepth, walkingSpeedMps: 0.85, pitchDeg: -8, isDarkOrBlocked: true });
+    const standBlocked = evaluateSceneControl({ detections: [], depth: openDepth, walkingSpeedMps: 0.0, pitchDeg: -8, isDarkOrBlocked: true });
+    const blockedPass = walkBlocked.action === "SAFETY_NOTICE: Kameran är skymd." && standBlocked.action.startsWith("silent");
+    if (!blockedPass) allPassed = false;
+    console.log(`\n--- [${blockedPass ? "PASS" : "FAIL"}] 10. Covered / Blocked Camera Lens Guard (Walking vs Standing) ---`);
+    console.log(`  Walking with covered lens: ${walkBlocked.action}`);
+    console.log(`  Standing with covered lens: ${standBlocked.action}`);
+  }
+
+  // Scenario 11: v0.5.3 Chest-Mounted Camera (-6° Pitch) Approaching Downward Stairs
+  {
+    const stairsFile = files.find((f) => f.includes("stairs_down"));
+    let chestStairPass = false;
+    if (stairsFile) {
+      const imgPath = path.join(FIXTURES_DIR, stairsFile);
+      const yolo = await runYolo(yoloSession, imgPath);
+      const depth = await runDepth(depthSession, imgPath);
+      const chestWalk = evaluateSceneControl({
+        detections: yolo.detections,
+        depth,
+        walkingSpeedMps: 0.85,
+        pitchDeg: -6, // Typical chest-harness angle (-4° to -10°)
+      });
+      const chestStand = evaluateSceneControl({
+        detections: yolo.detections,
+        depth,
+        walkingSpeedMps: 0.0,
+        pitchDeg: -6,
+      });
+      chestStairPass = chestWalk.action.includes("Trappa nedåt") && chestStand.action.startsWith("silent");
+      console.log(`\n--- [${chestStairPass ? "PASS" : "FAIL"}] 11. Chest-Mounted Camera (-6° Pitch) Downward Stairs Detection ---`);
+      console.log(`  Walking (-6° chest harness): ${chestWalk.action}`);
+      console.log(`  Standing (-6° chest harness): ${chestStand.action}`);
+    }
+    if (!chestStairPass) allPassed = false;
+  }
+
+  // Scenario 12: v0.5.3 3D-Depth + YOLO Bounding-Box Distance Fusion on Partially Occluded Close Chair
+  {
+    const occludedChairDepth = {
+      metrics: {
+        p05: 0.14, p50: 0.45, p95: 1.0,
+        torso25: 0.36, torso50: 0.44, torso80: 0.56, torsoNorm: 0.34,
+        lowMid80: 0.72, floorNear50: 0.68,
+        torsoToFloorRatio: 0.65, lowMidToFloorRatio: 1.06,
+        left50: 0.44, right50: 0.45, freeSide: "unknown",
+        strips: [0.68, 0.72, 0.66, 0.52, 0.44, 0.38],
+        hvEdgeRatio: 1.05, stepRowPeaks: 1, hasDropOffTrough: false, hasRisingStepWall: false,
+      },
+      sampleBoxDepth: () => ({ box50: 0.92, upper50: 0.88, boxToFloor: 1.35, upperToFloor: 1.29 }),
+    };
+    const clippedChairDet = [
+      {
+        clsName: "chair",
+        sv: "Stol",
+        prof: CLASS_CATALOG.chair,
+        conf: 0.62,
+        box: { x1: 0.36, y1: 0.22, x2: 0.64, y2: 0.52 },
+        distM: 1.85, // Raw bbox height alone underestimated closeness due to partial occlusion
+      },
+    ];
+    const fusedWalk = evaluateSceneControl({
+      detections: clippedChairDet,
+      depth: occludedChairDepth,
+      walkingSpeedMps: 0.95,
+      pitchDeg: -6,
+    });
+    const fusedStand = evaluateSceneControl({
+      detections: clippedChairDet,
+      depth: occludedChairDepth,
+      walkingSpeedMps: 0.0,
+      pitchDeg: -6,
+    });
+    const fusionPass = fusedWalk.action.startsWith("ACUTE_STOP: Stanna! Stol!") && fusedStand.action.startsWith("silent");
+    if (!fusionPass) allPassed = false;
+    console.log(`\n--- [${fusionPass ? "PASS" : "FAIL"}] 12. 3D-Depth + YOLO Bounding-Box Distance Fusion (Partially Occluded Close Chair) ---`);
+    console.log(`  Walking (rawD=1.85m + boxToFloor=1.35 -> fused ~1.19m): ${fusedWalk.action}`);
+    console.log(`  Standing: ${fusedStand.action}`);
+  }
+
+  console.log(`\n=== SIMULATOR RESULT: ${allPassed ? "ALL 12 SCENARIOS PASSED" : "NEEDS CALIBRATION"} ===`);
   process.exit(allPassed ? 0 : 1);
 }
 
