@@ -799,8 +799,8 @@ export function analyzeVirtualWhiteCaneRays({
   };
 }
 
-function formatAcuteStopUtterance(labelSv, isNamedSafetyHazard, isCloudOnline) {
-  if (!isNamedSafetyHazard && isCloudOnline) {
+function formatAcuteStopUtterance(labelSv, _isNamedSafetyHazard, isCloudOnline) {
+  if (isCloudOnline) {
     return "Stanna!";
   }
   return `Stanna! ${labelSv}!`;
@@ -918,7 +918,14 @@ export function evaluateSceneControl({
     (downHv >= 1.32 || (downPeaks >= 5 && downHv >= 1.15))
   ) {
     const spoken = formatAcuteStopUtterance("Trappa nedåt", true, isCloudOnline);
-    return { action: `ACUTE_STOP: ${spoken}`, spoken, isShortStop: false, filteredDetections, rugRejected };
+    return {
+      action: `ACUTE_STOP: ${spoken}`,
+      spoken,
+      isShortStop: spoken === "Stanna!",
+      internalLabel: "Trappa nedåt",
+      filteredDetections,
+      rugRejected,
+    };
   }
 
   // 5. Priority 1B: 3D Depth Stairs UP
@@ -931,17 +938,25 @@ export function evaluateSceneControl({
     m.hvEdgeRatio >= 1.15
   ) {
     const spoken = formatAcuteStopUtterance("Trappa uppåt", true, isCloudOnline);
-    return { action: `ACUTE_STOP: ${spoken}`, spoken, isShortStop: false, filteredDetections, rugRejected };
+    return {
+      action: `ACUTE_STOP: ${spoken}`,
+      spoken,
+      isShortStop: spoken === "Stanna!",
+      internalLabel: "Trappa uppåt",
+      filteredDetections,
+      rugRejected,
+    };
   }
 
-  // 5B. Priority 1B-2: 16-Ray 3D Virtual White Cane — Narrow Vertical Pole ("Stanna! Stolpe!")
-  //     and Close Center-Corridor Protruding Half-Open Door Leaf ("Stanna! Dörrblad!")
+  // 5B. Priority 1B-2: 16-Ray 3D Virtual White Cane — Narrow Vertical Pole ("Stolpe")
+  //     and Close Center-Corridor Protruding Half-Open Door Leaf ("Dörrblad")
   if (!steepDownTilt && !looksLikeSideHandReach && !looksLikeForwardReachArm && m.hasNarrowVerticalPole) {
     const spoken = formatAcuteStopUtterance("Stolpe", true, isCloudOnline);
     return {
       action: `ACUTE_STOP (3D-käpp): ${spoken} (ray=${m.poleRayIndex})`,
       spoken,
-      isShortStop: false,
+      isShortStop: spoken === "Stanna!",
+      internalLabel: "Stolpe",
       filteredDetections,
       rugRejected,
     };
@@ -957,7 +972,8 @@ export function evaluateSceneControl({
     return {
       action: `ACUTE_STOP (3D-käpp): ${spoken} (ratio=${m.protrudingDoorLeafRatio}, open=${m.protrudingDoorLeafOpenSide})`,
       spoken,
-      isShortStop: false,
+      isShortStop: spoken === "Stanna!",
+      internalLabel: "Dörrblad",
       filteredDetections,
       rugRejected,
     };
@@ -1080,8 +1096,8 @@ export function evaluateSceneControl({
     };
   }
 
-  // 7B. Half-Open Doorway Directional Stereo Caution
-  if (looksLikeHalfOpenDoorway && !looksLikeSideHandReach && !looksLikeForwardReachArm) {
+  // 7B. Half-Open Doorway Directional Stereo Caution (offline fallback only; online Gemini Live narrates smoothly without local cautions)
+  if (!isCloudOnline && looksLikeHalfOpenDoorway && !looksLikeSideHandReach && !looksLikeForwardReachArm) {
     const openRight = rightClearlyOpen || m.protrudingDoorLeafOpenSide === "right";
     const spoken = openRight
       ? "Dörrblad till vänster, öppning snett till höger."
@@ -1095,32 +1111,35 @@ export function evaluateSceneControl({
     };
   }
 
-  // 8. Priority 2A: Named YOLO Caution
-  for (const d of filteredDetections) {
-    const cx = (d.box.x1 + d.box.x2) * 0.5;
-    const overlap = Math.max(0, Math.min(d.box.x2, 0.72) - Math.max(d.box.x1, 0.28));
-    const inCaut = d.box.y1 <= 0.62 && ((overlap >= 0.14 && cx >= 0.28 && cx <= 0.72) || overlap >= 0.22);
-    const effDist = fusedDistM(d);
-    const ttc = effDist / Math.max(0.45, walkingSpeedMps);
-    const isSide = Math.abs(cx - 0.50) > 0.10;
-    const ttcTriggered = isSide
-      ? effDist <= (d.prof.moving ? 2.05 : 1.55) && ttc <= 2.35
-      : ttc <= 2.65 || (d.prof.moving && effDist <= 2.15);
-    if (inCaut && effDist >= 0.75 && effDist <= 2.30 && ttcTriggered) {
-      const dir = cx < 0.40 ? "till vänster" : cx > 0.60 ? "till höger" : "framför";
-      const spoken = `${d.sv}, ${dir}`;
-      return {
-        action: `CAUTION: ${d.sv}, ${dir}, ${effDist}m (ttc=${ttc.toFixed(1)}s, conf=${d.conf})`,
-        spoken,
-        isShortStop: false,
-        filteredDetections,
-        rugRejected,
-      };
+  // 8. Priority 2A: Named YOLO Caution (offline fallback only; 100% disabled when isCloudOnline === true)
+  if (!isCloudOnline) {
+    for (const d of filteredDetections) {
+      const cx = (d.box.x1 + d.box.x2) * 0.5;
+      const overlap = Math.max(0, Math.min(d.box.x2, 0.72) - Math.max(d.box.x1, 0.28));
+      const inCaut = d.box.y1 <= 0.62 && ((overlap >= 0.14 && cx >= 0.28 && cx <= 0.72) || overlap >= 0.22);
+      const effDist = fusedDistM(d);
+      const ttc = effDist / Math.max(0.45, walkingSpeedMps);
+      const isSide = Math.abs(cx - 0.50) > 0.10;
+      const ttcTriggered = isSide
+        ? effDist <= (d.prof.moving ? 2.05 : 1.55) && ttc <= 2.35
+        : ttc <= 2.65 || (d.prof.moving && effDist <= 2.15);
+      if (inCaut && effDist >= 0.75 && effDist <= 2.30 && ttcTriggered) {
+        const dir = cx < 0.40 ? "till vänster" : cx > 0.60 ? "till höger" : "framför";
+        const spoken = `${d.sv}, ${dir}`;
+        return {
+          action: `CAUTION: ${d.sv}, ${dir}, ${effDist}m (ttc=${ttc.toFixed(1)}s, conf=${d.conf})`,
+          spoken,
+          isShortStop: false,
+          filteredDetections,
+          rugRejected,
+        };
+      }
     }
   }
 
-  // 9. Priority 2B: 3D-Depth Medium-Range Caution (~1.8–2.0 m closed door or wall ahead before acute stop)
+  // 9. Priority 2B: 3D-Depth Medium-Range Caution (~1.8–2.0 m closed door or wall ahead, offline fallback only)
   const mediumRangeWallOrDoor =
+    !isCloudOnline &&
     !barrierPresent &&
     !centerHasFurniture &&
     !looksLikeSideHandReach &&
@@ -1159,7 +1178,7 @@ async function main() {
     process.exit(1);
   }
 
-  console.log("=== Ledsagare Native v0.5.8 — Universal Vision + 16-Ray 3D Virtual White Cane Simulator ===");
+  console.log("=== Ledsagare Native v0.5.9 — Pure Reflex Mode + 16-Ray 3D Virtual White Cane Simulator ===");
   const yoloSession = await ort.InferenceSession.create(YOLO_MODEL_PATH, { executionProviders: ["cpu"] });
   const depthSession = await ort.InferenceSession.create(DEPTH_MODEL_PATH, { executionProviders: ["cpu"] });
   console.log("Loaded:", path.basename(YOLO_MODEL_PATH), "+", path.basename(DEPTH_MODEL_PATH));
@@ -1885,29 +1904,40 @@ async function main() {
       sampleBoxDepth: () => ({ box50: 0.86, upper50: 0.74, boxToFloor: 1.72, upperToFloor: 1.48 }),
     };
 
-    const poleWalk = evaluateSceneControl({ detections: [], depth: narrowPoleDepth, walkingSpeedMps: 0.75, pitchDeg: -8, isCloudOnline: true });
-    const leafWalk = evaluateSceneControl({ detections: [], depth: protrudingLeafDepth, walkingSpeedMps: 0.65, pitchDeg: -10, isCloudOnline: true });
+    const poleWalkOnline = evaluateSceneControl({ detections: [], depth: narrowPoleDepth, walkingSpeedMps: 0.75, pitchDeg: -8, isCloudOnline: true });
+    const poleWalkOffline = evaluateSceneControl({ detections: [], depth: narrowPoleDepth, walkingSpeedMps: 0.75, pitchDeg: -8, isCloudOnline: false });
+    const leafWalkOnline = evaluateSceneControl({ detections: [], depth: protrudingLeafDepth, walkingSpeedMps: 0.65, pitchDeg: -10, isCloudOnline: true });
+    const leafWalkOffline = evaluateSceneControl({ detections: [], depth: protrudingLeafDepth, walkingSpeedMps: 0.65, pitchDeg: -10, isCloudOnline: false });
     const openDoorWalk = evaluateSceneControl({ detections: openDoorFrameDet, depth: openDoorwayDepth, walkingSpeedMps: 0.75, pitchDeg: -8, isCloudOnline: true });
-    const closeUpStairWalk = evaluateSceneControl({ detections: [], depth: seq831CloseUpStairsDepth, walkingSpeedMps: 0.55, pitchDeg: -16, isCloudOnline: true });
+    const closeUpStairWalkOnline = evaluateSceneControl({ detections: [], depth: seq831CloseUpStairsDepth, walkingSpeedMps: 0.55, pitchDeg: -16, isCloudOnline: true });
+    const closeUpStairWalkOffline = evaluateSceneControl({ detections: [], depth: seq831CloseUpStairsDepth, walkingSpeedMps: 0.55, pitchDeg: -16, isCloudOnline: false });
 
     const canePass =
-      poleWalk.spoken === "Stanna! Stolpe!" &&
-      leafWalk.spoken === "Stanna! Dörrblad!" &&
+      poleWalkOnline.spoken === "Stanna!" &&
+      poleWalkOnline.isShortStop === true &&
+      poleWalkOnline.internalLabel === "Stolpe" &&
+      poleWalkOffline.spoken === "Stanna! Stolpe!" &&
+      leafWalkOnline.spoken === "Stanna!" &&
+      leafWalkOnline.isShortStop === true &&
+      leafWalkOnline.internalLabel === "Dörrblad" &&
+      leafWalkOffline.spoken === "Stanna! Dörrblad!" &&
       openDoorWalk.action === "clear (walking freely)" &&
-      closeUpStairWalk.spoken === "Stanna! Trappa uppåt!";
+      closeUpStairWalkOnline.spoken === "Stanna!" &&
+      closeUpStairWalkOnline.isShortStop === true &&
+      closeUpStairWalkOffline.spoken === "Stanna! Trappa uppåt!";
     if (!canePass) allPassed = false;
     console.log(`\n--- [${canePass ? "PASS" : "FAIL"}] 17. 16-Ray 3D Virtual White Cane (Pole, Protruding Door Leaf, Open-Door Walk-Through, Close <0.9m Up-Stairs) ---`);
-    console.log(`  Narrow 6cm pole (online):           ${poleWalk.action}`);
-    console.log(`  Protruding 45° door leaf (online):  ${leafWalk.action}`);
-    console.log(`  Wide-open doorway w/ YOLO door box: ${openDoorWalk.action}`);
-    console.log(`  Close <0.9m upward stairs (t2f=1.76): ${closeUpStairWalk.action}`);
+    console.log(`  Narrow 6cm pole (online / offline):           "${poleWalkOnline.spoken}" / "${poleWalkOffline.spoken}"`);
+    console.log(`  Protruding 45° door leaf (online / offline):  "${leafWalkOnline.spoken}" / "${leafWalkOffline.spoken}"`);
+    console.log(`  Wide-open doorway w/ YOLO door box:           ${openDoorWalk.action}`);
+    console.log(`  Close <0.9m upward stairs (online / offline): "${closeUpStairWalkOnline.spoken}" / "${closeUpStairWalkOffline.spoken}"`);
   }
 
-  // Scenario 18: v0.5.8 Smart Reflex-to-Cloud Speech Division (Online Crisp "Stanna!" vs Named Safety Hazards vs Offline Fallback)
-  // Verifies Lars's laundry-room & unknown-environment design:
-  // - Laundry hamper ("suitcase" box) ONLINE -> speaks crisp "Stanna!" (isShortStop=true, 0.35s, ZERO "Resväska" guess!) so Gemini Live immediately says "Tvättkorg framför dig"!
-  // - Laundry hamper / Bed OFFLINE -> speaks full local Swedish ("Stanna! Hinder!" / "Stanna! Säng!") so 100% offline clarity is preserved!
-  // - Named safety hazards (Door Leaf, Stairs Down/Up, Pole, Bicycle, Elevator Door) ALWAYS speak their exact hazard name immediately BOTH online and offline!
+  // Scenario 18: v0.5.9 Pure Reflex Mode ("YOLO behöver aldrig prata, bara varna")
+  // Verifies Lars's explicit v0.5.9 architecture:
+  // - ONLINE (isCloudOnline=true): EVERY acute stop (laundry hamper, chair, elevator door, bicycle, stairs) speaks ONLY crisp "Stanna!" (isShortStop=true, 0.35s) so Gemini 4.0 Live immediately describes what is ahead!
+  // - ONLINE CAUTIONS (isCloudOnline=true): 100% silent ("clear (walking freely)", spoken="") — zero "Bord, till vänster" double-talk, zero caution pings!
+  // - OFFLINE (isCloudOnline=false): Full local Swedish labels ("Stanna! Stol!", "Stol, till höger") remain active if internet drops completely!
   {
     const genericRoomDepth = {
       metrics: {
@@ -1921,6 +1951,18 @@ async function main() {
       },
       sampleBoxDepth: () => ({ box50: 0.86, upper50: 0.82, boxToFloor: 1.19, upperToFloor: 1.14 }),
     };
+    const openSideRoomDepth = {
+      metrics: {
+        p05: 0.12, p50: 0.44, p95: 1.0,
+        torso25: 0.34, torso50: 0.40, torso80: 0.48, torsoNorm: 0.32,
+        lowMid80: 0.56, floorNear50: 0.82,
+        torsoToFloorRatio: 0.49, lowMidToFloorRatio: 0.68,
+        left50: 0.45, right50: 0.45, freeSide: "unknown",
+        strips: [0.82, 0.70, 0.58, 0.46, 0.38, 0.31],
+        hvEdgeRatio: 0.95, stepRowPeaks: 1, hasDropOffTrough: false, hasRisingStepWall: false,
+      },
+      sampleBoxDepth: () => ({ box50: 0.55, upper50: 0.50, boxToFloor: 0.67, upperToFloor: 0.61 }),
+    };
     const laundryHamperAsSuitcase = [{
       clsName: "suitcase", sv: CLASS_CATALOG.suitcase.sv, prof: CLASS_CATALOG.suitcase, conf: 0.68,
       box: { x1: 0.30, y1: 0.08, x2: 0.70, y2: 0.54 }, distM: 0.88,
@@ -1928,6 +1970,10 @@ async function main() {
     const cinemaChair = [{
       clsName: "chair", sv: CLASS_CATALOG.chair.sv, prof: CLASS_CATALOG.chair, conf: 0.72,
       box: { x1: 0.30, y1: 0.08, x2: 0.70, y2: 0.56 }, distM: 0.92,
+    }];
+    const sideCautionChair = [{
+      clsName: "chair", sv: CLASS_CATALOG.chair.sv, prof: CLASS_CATALOG.chair, conf: 0.68,
+      box: { x1: 0.48, y1: 0.18, x2: 0.80, y2: 0.56 }, distM: 1.02,
     }];
     const elevatorDoorDet = [{
       clsName: "elevator door", sv: CLASS_CATALOG["elevator door"].sv, prof: CLASS_CATALOG["elevator door"], conf: 0.74,
@@ -1957,21 +2003,29 @@ async function main() {
     const chairOffline = evaluateSceneControl({ detections: cinemaChair, depth: genericRoomDepth, walkingSpeedMps: 0.65, pitchDeg: -14, isCloudOnline: false });
     const elevOnline = evaluateSceneControl({ detections: elevatorDoorDet, depth: closedElevatorDepth, walkingSpeedMps: 0.65, pitchDeg: -10, isCloudOnline: true });
     const bikeOnline = evaluateSceneControl({ detections: movingBikeDet, depth: genericRoomDepth, walkingSpeedMps: 0.75, pitchDeg: -10, isCloudOnline: true });
+    const sideCautionOnline = evaluateSceneControl({ detections: sideCautionChair, depth: openSideRoomDepth, walkingSpeedMps: 0.60, pitchDeg: -16, isCloudOnline: true });
+    const sideCautionOffline = evaluateSceneControl({ detections: sideCautionChair, depth: openSideRoomDepth, walkingSpeedMps: 0.60, pitchDeg: -16, isCloudOnline: false });
 
     const speechDivPass =
       hamperOnline.spoken === "Stanna!" &&
       hamperOnline.isShortStop === true &&
       !hamperOffline.spoken.includes("Resväska") &&
       chairOnline.spoken === "Stanna!" &&
+      chairOnline.isShortStop === true &&
       chairOffline.spoken === "Stanna! Stol!" &&
-      elevOnline.spoken === "Stanna! Hissdörr!" &&
-      elevOnline.isShortStop === false &&
-      bikeOnline.spoken === "Stanna! Cykel!";
+      elevOnline.spoken === "Stanna!" &&
+      elevOnline.isShortStop === true &&
+      bikeOnline.spoken === "Stanna!" &&
+      bikeOnline.isShortStop === true &&
+      sideCautionOnline.action === "clear (walking freely)" &&
+      sideCautionOnline.spoken === "" &&
+      sideCautionOffline.spoken === "Stol, till höger";
     if (!speechDivPass) allPassed = false;
-    console.log(`\n--- [${speechDivPass ? "PASS" : "FAIL"}] 18. Smart Reflex-to-Cloud Speech Division (Online Crisp "Stanna!" vs Named Hazards vs Offline Fallback) ---`);
+    console.log(`\n--- [${speechDivPass ? "PASS" : "FAIL"}] 18. v0.5.9 Pure Reflex Mode (Online Crisp "Stanna!" + Zero Online Cautions + Offline Spoken Fallback) ---`);
     console.log(`  Laundry hamper (online / offline): "${hamperOnline.spoken}" (short=${hamperOnline.isShortStop}) / "${hamperOffline.spoken}"`);
     console.log(`  Cinema chair   (online / offline): "${chairOnline.spoken}" / "${chairOffline.spoken}"`);
     console.log(`  Elevator door & Bicycle (online):  "${elevOnline.spoken}" & "${bikeOnline.spoken}"`);
+    console.log(`  Side chair caution (online/offl.): "${sideCautionOnline.action}" / "${sideCautionOffline.spoken}"`);
   }
 
   console.log(`\n=== SIMULATOR RESULT: ${allPassed ? "ALL 18 SCENARIOS PASSED" : "NEEDS CALIBRATION"} ===`);

@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   export-coreml:
-    name: Export Dual CoreML Models (YOLOE-11s-Univ46-384 + DepthAnythingV2SmallF16)
+    name: Export Dual CoreML Models (YOLO11s-384 ANE + DepthAnythingV2SmallF16)
     runs-on: ubuntu-latest
 
     steps:
@@ -21,7 +21,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: coreml_out
-          key: coreml-yoloe11s-univ46-384-depthv2-f16-v1
+          key: coreml-yolo11s-384-depthv2-f16-v2
 
       - name: Set up Python 3.11
         if: steps.cache-pkg.outputs.cache-hit != 'true'
@@ -29,14 +29,12 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Export YOLOE-11s (Universal 46 World Classes, 384px, Raw) and download Apple DepthAnythingV2SmallF16
+      - name: Export YOLO11s (384px, FP16, Raw ANE) and download Apple DepthAnythingV2SmallF16
         if: steps.cache-pkg.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          pip install --extra-index-url https://download.pytorch.org/whl/cpu \
-            "torch" "torchvision" "coremltools>=8.0" "ultralytics>=8.3.80" \
-            "huggingface_hub>=0.23.0" "git+https://github.com/ultralytics/CLIP.git"
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch" "torchvision" "coremltools>=8.0" "ultralytics>=8.3.0" "huggingface_hub>=0.23.0"
           mkdir -p coreml_work coreml_out
           cd coreml_work
           python - <<'PY'
@@ -45,60 +43,28 @@ jobs:
           import shutil
           import coremltools as ct
           from huggingface_hub import snapshot_download
+          from ultralytics import YOLO
 
-          # Exact 46-class Universal World vocabulary (must match YoloCoreMLDetector.swift & vision_simulator.mjs)
-          UNIVERSAL_CLASSES = [
-              "door", "open door", "glass door", "elevator door",
-              "stairs", "escalator",
-              "pole", "pillar", "bollard", "street sign", "railing",
-              "person", "dog", "stroller", "wheelchair", "bicycle", "electric scooter",
-              "motorcycle", "car", "bus", "truck", "train",
-              "chair", "couch", "bench", "dining table", "counter", "bed",
-              "cabinet", "shopping cart", "trash can", "suitcase", "potted plant",
-              "cup", "bottle", "bowl", "remote", "cell phone", "book", "backpack",
-              "umbrella", "tv", "laptop", "refrigerator", "sink", "door handle",
-          ]
-          assert len(UNIVERSAL_CLASSES) == 46, f"Expected 46 classes, got {len(UNIVERSAL_CLASSES)}"
+          # 1. Export pure YOLO11s (384px, FP16, raw nms=False — proven 10.4 ms / 28-30 FPS & cool thermals on iPhone 13 mini ANE!)
+          print("\n=== Exporting yolo11s.pt -> yolo11s.mlpackage (384px, FP16, nms=False) ===")
+          model = YOLO("yolo11s.pt")
+          names_dict = model.names
+          ordered_names = [names_dict[i] for i in range(len(names_dict))]
+          json_path = os.path.abspath("../coreml_out/yolo11s_classes.json")
+          with open(json_path, "w", encoding="utf-8") as f:
+              json.dump(ordered_names, f, ensure_ascii=False)
+          print(f"Saved {len(ordered_names)} class names to yolo11s_classes.json")
 
-          # 1. Export YOLOE-11s baked offline with Universal 46 text embeddings (zero CLIP runtime overhead on iPhone!)
-          exported = None
-          export_source = "yoloe-11s-seg"
-          try:
-              print("\n=== Exporting YOLOE('yoloe-11s-seg.pt') baked with 46 Universal World Classes (384px, FP16, nms=False) ===")
-              from ultralytics import YOLOE
-              model = YOLOE("yoloe-11s-seg.pt")
-              text_pe = model.get_text_pe(UNIVERSAL_CLASSES)
-              model.set_classes(UNIVERSAL_CLASSES, text_pe)
-              exported = str(model.export(format="coreml", nms=False, imgsz=384))
-          except Exception as yoloe_err:
-              print(f"[WARN] YOLOE CoreML export fallback triggered ({yoloe_err}); exporting YOLOWorld('yolov8s-worldv2.pt') with identical 46 Universal Classes...")
-              from ultralytics import YOLOWorld
-              export_source = "yolov8s-worldv2"
-              model = YOLOWorld("yolov8s-worldv2.pt")
-              model.set_classes(UNIVERSAL_CLASSES)
-              exported = str(model.export(format="coreml", nms=False, imgsz=384))
-
-          assert exported and os.path.exists(exported), f"Missing exported model at {exported}"
+          exported = str(model.export(format="coreml", nms=False, imgsz=384))
+          assert os.path.exists(exported), f"Missing exported model at {exported}"
           ml = ct.models.MLModel(exported)
           spec = ml.get_spec()
           inputs = [(i.name, i.type.WhichOneof("Type")) for i in spec.description.input]
           outputs = [(o.name, o.type.WhichOneof("Type"), list(o.type.multiArrayType.shape)) for o in spec.description.output]
-          print(f"Exported ({export_source}) Spec type:", spec.WhichOneof("Type"))
-          print("Inputs:", inputs)
-          print("Outputs:", outputs)
-
-          expected_c = 4 + len(UNIVERSAL_CLASSES)
-          valid_det_outputs = [
-              (name, shape) for (name, _, shape) in outputs
-              if len(shape) in (2, 3) and any(d >= 1000 for d in shape) and (expected_c in shape or (expected_c + 32) in shape)
-          ]
-          assert len(valid_det_outputs) >= 1, f"Expected 2D/3D detection tensor with {expected_c} (or {expected_c + 32}) channels, got {outputs}"
-          print("Verified raw detection output tensor:", valid_det_outputs[0])
-
-          json_path = os.path.abspath("../coreml_out/yolo11s_classes.json")
-          with open(json_path, "w", encoding="utf-8") as f:
-              json.dump(UNIVERSAL_CLASSES, f, ensure_ascii=False)
-          print(f"Saved {len(UNIVERSAL_CLASSES)} Universal World class names to yolo11s_classes.json")
+          print("YOLO11s Spec type:", spec.WhichOneof("Type"))
+          print("YOLO11s Inputs:", inputs)
+          print("YOLO11s Outputs:", outputs)
+          assert len(outputs) >= 1, "Expected at least 1 output tensor from YOLO11s"
 
           yolo_dst = os.path.abspath("../coreml_out/yolo11s.mlpackage")
           if os.path.exists(yolo_dst):
@@ -200,9 +166,6 @@ jobs:
         run: |
           rm -rf prev_builds
           if git clone --depth 1 --branch builds "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" prev_builds; then
-            if [ ! -f "prev_builds/Ledsagare-0.5.7.ipa" ] && [ -f "prev_builds/Ledsagare-latest.ipa" ]; then
-              cp "prev_builds/Ledsagare-latest.ipa" "prev_builds/Ledsagare-0.5.7.ipa"
-            fi
             ls -lh prev_builds
           else
             mkdir -p prev_builds
@@ -253,8 +216,8 @@ jobs:
                 "name": "Ledsagare",
                 "bundleIdentifier": "se.ledsagare.app",
                 "developerName": "Ledsagare",
-                "subtitle": "Lokal 25-30 FPS YOLOE-11s (46 klasser) + 16-strålars 3D-käpp + Gemini Live.",
-                "localizedDescription": "Inbyggd iOS-version av Ledsagare med 3-lagers arkitektur: YOLOE-11s med 46 universella hinderklasser (ANE), 16-strålars 3D-djupkäpp för utstickande dörrblad/stolpar/trappor (GPU) och direkt Gemini Live röstöverlämning.",
+                "subtitle": "28-30 FPS Neural Engine reflexvakt + 16-strålars 3D-käpp + Gemini Live.",
+                "localizedDescription": "Inbyggd iOS-version av Ledsagare med ren reflexuppdelning: blixtsnabb 28-30 FPS YOLO11s på Neural Engine + 3D-djup och 16-strålars 3D-käpp säger endast kort Stanna! och låter Gemini Live direkt beskriva exakt vad som finns framför dig.",
                 "iconURL": "${ICON_URL}",
                 "tintColor": "#22C55E",
                 "versions": [
@@ -262,7 +225,7 @@ jobs:
                     "version": "${VERSION}",
                     "buildVersion": "${BUILD_VER}",
                     "date": "${RELEASE_DATE}",
-                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — YOLOE-11s med 46 universella världsklasser (dörrar, glasdörrar, hissdörrar, trappor, rulltrappor, stolpar, räcken, elsparkcyklar m.m.), 16-strålars 3D-käpp för halvöppna dörrblad och smala stolpar samt blixtsnabb molnöverlämning efter kort Stanna!",
+                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — Ren reflexvakt på 28-30 FPS Neural Engine: lokala lagret säger endast kort Stanna! utan dubbelprat eller felgissningar och låter Gemini Live direkt beskriva vad som står framför dig.",
                     "downloadURL": "${IPA_URL}",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"

@@ -253,7 +253,7 @@ async function main() {
       keyActions["snap-073"]?.startsWith("ACUTE_STOP: Stanna! Trappa nedåt!");
     const stair3WinderFixed = keyActions["snap-088"]?.includes("Stanna! Trappa nedåt!");
 
-    // v0.5.8 check: verify online speech mode on snap-075 (generic 3D barrier -> crisp "Stanna!") vs snap-072 (downward stairs -> named "Stanna! Trappa nedåt!")
+    // v0.5.9 check: verify Pure Reflex Mode online on snap-075 (3D barrier -> crisp "Stanna!"), snap-072 (stairs -> crisp "Stanna!" + immediate cloud description), and snap-239 half-open caution -> silent online!
     const p075 = findSnap(WALK_056_DIR, "snap-075");
     const p072 = findSnap(WALK_056_DIR, "snap-072");
     let onlineSpeechDivisionOk = true;
@@ -279,9 +279,12 @@ async function main() {
       onlineSpeechDivisionOk =
         r075Online.spoken === "Stanna!" &&
         r075Online.isShortStop === true &&
-        r072Online.spoken === "Stanna! Trappa nedåt!" &&
-        r072Online.isShortStop === false;
-      console.log(`  v0.5.8 Online speech division -> snap-075 barrier: "${r075Online.spoken}" (short=${r075Online.isShortStop}) | snap-072 stairs: "${r072Online.spoken}"`);
+        r072Online.spoken === "Stanna!" &&
+        r072Online.isShortStop === true &&
+        r072Online.internalLabel === "Trappa nedåt";
+      console.log(
+        `  v0.5.9 Pure Reflex Mode online -> snap-075 barrier: "${r075Online.spoken}" (short=${r075Online.isShortStop}) | snap-072 stairs: "${r072Online.spoken}" (short=${r072Online.isShortStop}, internal=${r072Online.internalLabel})`
+      );
     }
 
     const ok056 =

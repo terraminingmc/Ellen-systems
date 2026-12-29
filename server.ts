@@ -89,14 +89,14 @@ const SET_FLASHLIGHT_TOOL: FunctionDeclaration = {
 const SET_OBJECT_FINDER_TOOL: FunctionDeclaration = {
   name: "set_object_finder",
   description:
-    "Startar eller stänger av telefonens lokala 30 FPS 3D-ljudfyr i stereo ('Ljudfyr') när användaren ber om hjälp att hitta eller peka på ett föremål, ett dörrhandtag, en dörr eller en fri öppning med handen/kameran (t.ex. 'Hitta dörrhandtaget', 'Hitta dörren', 'Hitta min kopp', 'Var är fjärrkontrollen?', 'Hitta en stol', 'Ljudfyr mot öppningen', 'Stäng av ljudfyren'). Bekräfta kort på svenska att ljudfyren är igång och berätta var objektet syns om du ser det.",
+    "Startar eller stänger av telefonens lokala 30 FPS 3D-ljudfyr i stereo ('Ljudfyr') när användaren ber om hjälp att hitta eller peka på ett föremål eller en fri öppning med handen/kameran (t.ex. 'Hitta min kopp', 'Var är fjärrkontrollen?', 'Hitta en stol', 'Ljudfyr mot öppningen', 'Stäng av ljudfyren'). Bekräfta kort på svenska att ljudfyren är igång och berätta var objektet syns om du ser det.",
   parameters: {
     type: Type.OBJECT,
     properties: {
       target: {
         type: Type.STRING,
         description:
-          "Mål att söka i 30 FPS: 'door handle' (dörrhandtag/handtag), 'door' (dörr), 'stairs' (trappa), 'cup' (kopp/glas), 'bottle' (flaska), 'bowl' (skål), 'remote' (fjärrkontroll), 'cell phone' (mobil), 'book' (bok), 'chair' (stol), 'couch' (soffa), 'dining table' (bord), 'bed' (säng), 'trash can' (papperskorg/soptunna), 'backpack' (väska/ryggsäck), 'umbrella' (paraply), 'tv' (tv/skärm), 'laptop' (dator), 'refrigerator' (kylskåp), 'sink' (diskho/handfat), 'person' (person), 'open_path' (fri öppning/dörröppning), eller 'off' (stäng av ljudfyren).",
+          "Mål att söka i 30 FPS: 'cup' (kopp/glas), 'bottle' (flaska), 'bowl' (skål), 'remote' (fjärrkontroll), 'cell phone' (mobil), 'book' (bok), 'chair' (stol), 'couch' (soffa), 'dining table' (bord), 'bed' (säng), 'backpack' (väska/ryggsäck), 'umbrella' (paraply), 'tv' (tv/skärm), 'laptop' (dator), 'refrigerator' (kylskåp), 'sink' (diskho/handfat), 'person' (person), 'open_path' (fri öppning/dörröppning), eller 'off' (stäng av ljudfyren).",
       },
     },
     required: ["target"],
@@ -985,14 +985,14 @@ async function startServer() {
           tintColor: "#22C55E",
           versions: [
             {
-              version: "0.5.8",
-              buildVersion: "21",
+              version: "0.5.9",
+              buildVersion: "22",
               date: new Date().toISOString(),
               localizedDescription:
-                "Senaste bygget av Ledsagare Native v0.5.8 (YOLOE-11s 46 universella klasser + 16-strålars 3D-käpp för dörrblad/stolpar + snabb molnöverlämning).",
+                "Senaste bygget av Ledsagare Native v0.5.9 (28-30 FPS Neural Engine reflexvakt som endast säger kort Stanna! utan dubbelprat + 16-strålars 3D-käpp + snabb molnöverlämning).",
               downloadURL:
-                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.8.ipa",
-              size: 78834054,
+                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.9.ipa",
+              size: 78864314,
               minOSVersion: "16.0",
             },
             {
@@ -1002,7 +1002,7 @@ async function startServer() {
               localizedDescription: "Sparad återställningsversion: Ledsagare Native v0.5.7 (Bygge 20).",
               downloadURL:
                 "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.7.ipa",
-              size: 78834054,
+              size: 78864314,
               minOSVersion: "16.0",
             },
           ],
@@ -2494,26 +2494,29 @@ self.addEventListener("activate", (event) => {
           const isStairStop = /trappa/i.test(safeLabel);
           const isShortStop = Boolean(msg.shortStop);
           const syncInfo = formatDynamicSyncCue(msg.syncContext, "yolo_after_stop");
-          const afterStopPrompt = isStairStop
-            ? `Användaren stannade precis inför något rakt fram. ` +
-              "Säg INTE 'Stanna!' igen och nämn ALDRIG något larm, någon sensor eller om ett larm stämmer med bilden. " +
-              "Kom ihåg: vänster bildhalva = användarens vänster, höger bildhalva = användarens höger. " +
-              "Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — kameran ser inte vad som finns åt sidorna! " +
-              "Titta noga på den färska kamerabilden och säg BARA EN enda lugn, tydlig mening (högst 9 ord) om vad som faktiskt syns rakt framför användaren (t.ex. trappa nedåt/uppåt med räcke, rulltrappa, stängd dörr, byrå, vägg eller möbel). Om ingen tydlig trappa syns i bilden, nämn ALDRIG ordet 'trappa' och säg ALDRIG 'ingen trappa'. Använd aldrig klockslag." +
+          const afterStopPrompt = isShortStop
+            ? `Lokala säkerhetsvakten sa precis bara ett kort 'Stanna!' inför något framför användaren (${dirSv}, ca ${safeMeters} meter) utan att namnge vad det är. ` +
+              "Din viktigaste uppgift nu är att OMEDELBART identifiera och berätta exakt vad som finns framför användaren i 1 kort mening! " +
+              "Säg INTE 'Stanna!' igen och nämn ALDRIG något larm, någon sensor eller modell. " +
+              "Kom ihåg: vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger, och lova ALDRIG 'fri väg till höger' eller 'fri väg till vänster'. " +
+              "Titta noga på den färska kamerabilden och säg BARA EN enda lugn, konkret mening (5–10 ord) om exakt vad som faktiskt syns framför användaren: " +
+              "om en verklig trappa NEDÅT syns framför användaren, börja direkt med 'Trappa nedåt' (t.ex. 'Trappa nedåt med räcke direkt framför dig.'); " +
+              "annars namnge exakt dörren, möbeln eller föremålet och dess läge (t.ex. 'Halvöppen dörr rakt fram, en halv meter bort.', 'Stängd dörr rakt fram med handtaget till vänster.', 'Torkställning och tvättkorg rakt fram.' eller 'Matbord med stolar rakt fram.'). " +
+              "Om ingen tydlig trappa syns i bilden, nämn ALDRIG ordet 'trappa' och säg ALDRIG 'ingen trappa'. Använd aldrig klockslag." +
               pitchCue +
               syncInfo.cue
-            : isShortStop
-              ? `Lokala säkerhetsvakten sa precis bara ett kort 'Stanna!' inför ett fysiskt hinder (${dirSv}, ca ${safeMeters} meter) utan att namnge föremålet. ` +
-                "Din viktigaste uppgift nu är att OMEDELBART identifiera och namnge exakt vad som står framför användaren i 1 kort mening! " +
-                "Säg INTE 'Stanna!' igen och nämn ALDRIG något larm, någon sensor eller modell. " +
-                "Kom ihåg: vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger, och lova ALDRIG 'fri väg till höger' eller 'fri väg till vänster'. " +
-                "Titta på den färska kamerabilden och säg BARA EN enda lugn, konkret mening (5–10 ord) om exakt vilket föremål eller vilken miljö som finns framför användaren och dess läge (t.ex. 'Det står en tvättkorg precis framför dig.', 'Diskbänk rakt fram, en halv meter.', 'Hissdörr rakt fram, knappen sitter till höger.' eller 'Stängd dörr rakt fram, handtag till vänster.'). Nämn ALDRIG ordet 'trappa' om ingen tydlig trappa syns i bilden. Använd aldrig klockslag." +
+            : isStairStop
+              ? `Användaren stannade precis inför något rakt fram. ` +
+                "Säg INTE 'Stanna!' igen och nämn ALDRIG något larm, någon sensor eller om ett larm stämmer med bilden. " +
+                "Kom ihåg: vänster bildhalva = användarens vänster, höger bildhalva = användarens höger. " +
+                "Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — kameran ser inte vad som finns åt sidorna! " +
+                "Titta noga på den färska kamerabilden och säg BARA EN enda lugn, tydlig mening (högst 9 ord) om vad som faktiskt syns rakt framför användaren (t.ex. trappa nedåt/uppåt med räcke, rulltrappa, stängd dörr, byrå, vägg eller möbel). Om ingen tydlig trappa syns i bilden, nämn ALDRIG ordet 'trappa' och säg ALDRIG 'ingen trappa'. Använd aldrig klockslag." +
                 pitchCue +
                 syncInfo.cue
-              : `Användaren stannade precis inför en identifierad fara (${safeLabel} ${dirSv}, ca ${safeMeters} meter). ` +
+              : `Användaren stannade precis inför ett hinder (${safeLabel} ${dirSv}, ca ${safeMeters} meter). ` +
                 "Säg INTE 'Stanna!' igen och nämn ALDRIG något larm, någon sensor eller om bilden stämmer med ett larm. " +
                 "Kom ihåg: vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger, och säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster'! " +
-                "Titta på den färska kamerabilden och ge EN enda kort, hjälpsam mening (6–10 ord) med konkret detalj om det som syns framför användaren (t.ex. 'Halvöppen dörr sticker ut från vänster, öppning till höger.', 'Glasdörr rakt fram, handtag till höger.', 'Lyktstolpe rakt fram på trottoaren.' eller 'Stängd dörr rakt fram, handtag till vänster.'). Nämn ALDRIG ordet 'trappa' om ingen tydlig trappa syns i bilden. Använd aldrig klockslag." +
+                "Titta på den färska kamerabilden och ge EN enda kort, hjälpsam mening (6–10 ord) om det som syns framför användaren. Nämn ALDRIG ordet 'trappa' om ingen tydlig trappa syns i bilden. Använd aldrig klockslag." +
                 pitchCue +
                 syncInfo.cue;
           sendTurnPrompt(

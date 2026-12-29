@@ -1099,12 +1099,10 @@ final class ObstacleControlLayer {
                 cautionTtcTriggered = fusedTtc <= cautionTtcEnter || (obs.isMovingClass && effectiveDistM <= 2.15)
             }
 
-            // When Gemini Live is actively online, keep medium-range cautions focused on named safety hazards
-            // (doors, door leaves, stairs, poles, moving people/vehicles) and close side furniture (<= 1.45m)
-            // so general room furniture doesn't double-talk over Gemini Live's continuous spatial narration!
-            let allowCautionSpeech = !isCloudLiveReady || obs.isNamedSafetyHazard || effectiveDistM <= 1.45
-            let inCautionZone = !inStopZone
-                && allowCautionSpeech
+            // v0.5.9 Pure Reflex Mode: When Gemini Live is online, Layer 3 NEVER emits caution alerts or object names;
+            // it stays completely silent until an actual acute "Stanna!" is needed. Offline mode retains full spoken cautions.
+            let inCautionZone = !isCloudLiveReady
+                && !inStopZone
                 && inCautionCorridor
                 && !inStartupGrace
                 && effectiveDistM <= maxCautionMeters
@@ -1200,13 +1198,16 @@ final class ObstacleControlLayer {
                 lastStoppedStaticRegion = StoppedStaticRegion(box: obs.boundingBox, minMeters: minM, at: now)
             }
 
-            lastWarningLabelSv = resolvedLabel
-            lastWarningDirectionEn = stop.directionSv == "till vänster" ? "left" : (stop.directionSv == "till höger" ? "right" : "center")
-            lastWarningAt = now
+            if isCloudLiveReady {
+                lastWarningLabelSv = nil
+            } else {
+                lastWarningLabelSv = resolvedLabel
+                lastWarningDirectionEn = stop.directionSv == "till vänster" ? "left" : (stop.directionSv == "till höger" ? "right" : "center")
+                lastWarningAt = now
+            }
 
             let spoken = Self.formatAcuteStopUtterance(
                 labelSv: resolvedLabel,
-                isNamedSafetyHazard: obs.isNamedSafetyHazard,
                 isCloudLiveReady: isCloudLiveReady
             )
             return ControlDecision(
@@ -1410,12 +1411,17 @@ final class ObstacleControlLayer {
             lastGlobalCautionTime = now
             let approxM = 1.0
             let ttc = max(0.4, approxM / max(0.50, speedMps))
-            lastWarningLabelSv = "Trappa nedåt"
-            lastWarningDirectionEn = "center"
-            lastWarningAt = now
+            if isCloudLiveReady {
+                lastWarningLabelSv = nil
+            } else {
+                lastWarningLabelSv = "Trappa nedåt"
+                lastWarningDirectionEn = "center"
+                lastWarningAt = now
+            }
+            let spoken = Self.formatAcuteStopUtterance(labelSv: "Trappa nedåt", isCloudLiveReady: isCloudLiveReady)
             let dec = ControlDecision(
                 level: .acuteStop,
-                spokenMessage: "Stanna! Trappa nedåt!",
+                spokenMessage: spoken,
                 obstacleLabelSv: "Trappa nedåt",
                 sourceTag: "d",
                 directionSv: "framför",
@@ -1463,12 +1469,17 @@ final class ObstacleControlLayer {
             lastGlobalCautionTime = now
             let approxM = closeCertainUpStairs ? 0.9 : 1.2
             let ttc = max(0.4, approxM / max(0.50, speedMps))
-            lastWarningLabelSv = "Trappa uppåt"
-            lastWarningDirectionEn = "center"
-            lastWarningAt = now
+            if isCloudLiveReady {
+                lastWarningLabelSv = nil
+            } else {
+                lastWarningLabelSv = "Trappa uppåt"
+                lastWarningDirectionEn = "center"
+                lastWarningAt = now
+            }
+            let spoken = Self.formatAcuteStopUtterance(labelSv: "Trappa uppåt", isCloudLiveReady: isCloudLiveReady)
             let dec = ControlDecision(
                 level: .acuteStop,
-                spokenMessage: "Stanna! Trappa uppåt!",
+                spokenMessage: spoken,
                 obstacleLabelSv: "Trappa uppåt",
                 sourceTag: "d",
                 directionSv: "framför",
@@ -1534,12 +1545,17 @@ final class ObstacleControlLayer {
             let approxM = 0.9
             let ttc = max(0.4, approxM / max(0.50, speedMps))
             let dirSv = dm.poleRayIndex < 6 ? "till vänster" : (dm.poleRayIndex > 9 ? "till höger" : "framför")
-            lastWarningLabelSv = "Stolpe"
-            lastWarningDirectionEn = dirSv == "till vänster" ? "left" : (dirSv == "till höger" ? "right" : "center")
-            lastWarningAt = now
+            if isCloudLiveReady {
+                lastWarningLabelSv = nil
+            } else {
+                lastWarningLabelSv = "Stolpe"
+                lastWarningDirectionEn = dirSv == "till vänster" ? "left" : (dirSv == "till höger" ? "right" : "center")
+                lastWarningAt = now
+            }
+            let spoken = Self.formatAcuteStopUtterance(labelSv: "Stolpe", isCloudLiveReady: isCloudLiveReady)
             let dec = ControlDecision(
                 level: .acuteStop,
-                spokenMessage: "Stanna! Stolpe!",
+                spokenMessage: spoken,
                 obstacleLabelSv: "Stolpe",
                 sourceTag: "d",
                 directionSv: dirSv,
@@ -1582,12 +1598,17 @@ final class ObstacleControlLayer {
             let approxM = dm.protrudingDoorLeafRatio >= 1.18 ? 0.8 : 1.0
             let ttc = max(0.4, approxM / max(0.50, speedMps))
             let dirSv = dm.protrudingDoorLeafOpenSide == "right" ? "till vänster" : (dm.protrudingDoorLeafOpenSide == "left" ? "till höger" : "framför")
-            lastWarningLabelSv = "Dörrblad"
-            lastWarningDirectionEn = dirSv == "till vänster" ? "left" : (dirSv == "till höger" ? "right" : "center")
-            lastWarningAt = now
+            if isCloudLiveReady {
+                lastWarningLabelSv = nil
+            } else {
+                lastWarningLabelSv = "Dörrblad"
+                lastWarningDirectionEn = dirSv == "till vänster" ? "left" : (dirSv == "till höger" ? "right" : "center")
+                lastWarningAt = now
+            }
+            let spoken = Self.formatAcuteStopUtterance(labelSv: "Dörrblad", isCloudLiveReady: isCloudLiveReady)
             let dec = ControlDecision(
                 level: .acuteStop,
-                spokenMessage: "Stanna! Dörrblad!",
+                spokenMessage: spoken,
                 obstacleLabelSv: "Dörrblad",
                 sourceTag: "d",
                 directionSv: dirSv,
@@ -1715,17 +1736,21 @@ final class ObstacleControlLayer {
             let ttc = max(0.4, approxM / max(0.50, speedMps))
             let label = cloudStairwellConfirmed ? "Trappa nedåt" : (flatSolidWallOrDoor ? "Vägg eller dörr" : "Hinder")
             let spoken: String
-            if cloudStairwellConfirmed {
-                spoken = "Stanna! Trappa nedåt!"
-            } else if isCloudLiveReady {
-                // Crisp 0.35s stop so Gemini Live steps in ~0.6s later and describes the exact wall/door/appliance/hamper!
+            if isCloudLiveReady {
+                // v0.5.9: Always speak crisp 0.35s "Stanna!" online so Gemini Live steps in ~0.7s later and names the exact object/stairs/door!
                 spoken = "Stanna!"
+                lastWarningLabelSv = nil
+            } else if cloudStairwellConfirmed {
+                spoken = "Stanna! Trappa nedåt!"
+                lastWarningLabelSv = label
+                lastWarningDirectionEn = "center"
+                lastWarningAt = now
             } else {
                 spoken = flatSolidWallOrDoor ? "Stanna! Vägg eller dörr!" : "Stanna! Hinder framför!"
+                lastWarningLabelSv = label
+                lastWarningDirectionEn = "center"
+                lastWarningAt = now
             }
-            lastWarningLabelSv = label
-            lastWarningDirectionEn = "center"
-            lastWarningAt = now
             let dec = ControlDecision(
                 level: .acuteStop,
                 spokenMessage: spoken,
@@ -1769,7 +1794,8 @@ final class ObstacleControlLayer {
             }
         }
 
-        if canFireCaution
+        if !isCloudLiveReady
+            && canFireCaution
             && !depthBarrierLocked
             && !depthCautionLocked
             && (now - depthBarrierWarnedAt) >= 5.0
@@ -1876,10 +1902,9 @@ final class ObstacleControlLayer {
 
     private static func formatAcuteStopUtterance(
         labelSv: String,
-        isNamedSafetyHazard: Bool,
         isCloudLiveReady: Bool
     ) -> String {
-        if !isNamedSafetyHazard && isCloudLiveReady {
+        if isCloudLiveReady {
             return "Stanna!"
         }
         return "Stanna! \(labelSv)!"

@@ -1137,18 +1137,18 @@ final class GuideCoordinator: ObservableObject {
                     !self.stateMachine.isLocalWarningLocked &&
                     snap.sinceStop >= 5.5
                 {
-                    let msg = "Stanna! Trappa nedåt!"
-                    self.shared.markLocalPreempt(lockSeconds: 2.4, now: now)
+                    let msg = "Stanna!"
+                    self.shared.markLocalPreempt(lockSeconds: 1.35, now: now)
                     self.audioEngine.preemptCloudAudioImmediately()
                     self.liveClient.sendLocalPreempt()
-                    self.stateMachine.transition(to: .acuteStop, message: msg, lockSeconds: 2.2)
+                    self.stateMachine.transition(to: .acuteStop, message: msg, lockSeconds: 1.25)
                     self.audioEngine.triggerStairsStopHaptic()
                     self.audioEngine.playStopAlertTone(pan: 0)
                     self.audioEngine.speakLocal(msg, urgent: true, pan: 0)
-                    let detail = String(format: "cloud_stair_hint:Trappa nedåt v=%.2f", motion.walkingSpeedMps)
+                    let detail = String(format: "cloud_stair_hint:Trappa nedåt spoken=\"Stanna!\" v=%.2f", motion.walkingSpeedMps)
                     self.metrics.recordAutoAlert(level: .acuteStop, detail: detail, preemptMs: 0.1)
                     self.flushTelemetry(eventTag: "ios_stop", eventDetail: detail, includeSnapshot: true)
-                    self.scheduleYoloAfterStopPrompt(labelSv: "Trappa nedåt", directionSv: "rakt fram", approxMeters: 1.2)
+                    self.scheduleYoloAfterStopPrompt(labelSv: "Trappa nedåt", directionSv: "rakt fram", approxMeters: 1.2, isShortStop: true)
                 } else {
                     self.audioEngine.triggerStairsStopHaptic()
                 }
