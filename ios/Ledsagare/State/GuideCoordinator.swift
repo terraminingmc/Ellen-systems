@@ -23,6 +23,7 @@ private final class CrossLayerSyncState {
     private var latestObstacles: [YoloObstacle] = []
     private var cloudTurnTranscript = ""
     private var latestCameraFrameAt: Double = 0
+    private var isUserStationary = true
 
     // Microphone Full-Duplex, 300ms Pre-Roll First-Syllable Buffer & Forced-Dictation VAD gate state (only called on micEmitQueue!)
     private var micGateOpen = false
@@ -51,6 +52,7 @@ private final class CrossLayerSyncState {
         latestLiveJpeg = nil
         latestObstacles = []
         cloudTurnTranscript = ""
+        isUserStationary = true
         micGateOpen = false
         micLastVoiceAt = 0
         micBargeInStreak = 0
@@ -69,6 +71,7 @@ private final class CrossLayerSyncState {
         isSessionRunning = false
         awaitingCloudReplyUntil = 0
         stopAfterPromptGeneration &+= 1
+        isUserStationary = true
         micGateOpen = false
         micBargeInStreak = 0
         micPostCloudOpenStreak = 0
@@ -76,6 +79,12 @@ private final class CrossLayerSyncState {
         forcedDictationUntil = 0
         forcedDictationHeardVoice = false
         micPreRollChunks.removeAll(keepingCapacity: true)
+        lock.unlock()
+    }
+
+    func setUserStationary(_ stationary: Bool) {
+        lock.lock()
+        isUserStationary = stationary
         lock.unlock()
     }
 
@@ -346,7 +355,8 @@ private final class CrossLayerSyncState {
         }
         micAwaitingReplyStreak = 0
 
-        let openThreshold: Float = externalHeadsetOrGlasses ? 0.014 : 0.019
+        // When standing still (outside post-speaker reverb & awaiting-reply shields), make calm indoor conversational questions effortless (0.015 vs 0.019 walking)
+        let openThreshold: Float = externalHeadsetOrGlasses ? 0.014 : (isUserStationary ? 0.015 : 0.019)
         if rms >= openThreshold {
             let openingNow = !micGateOpen
             micGateOpen = true
@@ -429,6 +439,7 @@ final class GuideCoordinator: ObservableObject {
     private let cameraSession = CameraSensorSession()
     private let yoloDetector = YoloCoreMLDetector()
     private let controlLayer = ObstacleControlLayer()
+    private let locationProvider = LocationContextProvider()
     private let liveClient = GeminiLiveClient()
     private let shared = CrossLayerSyncState()
     private let metrics = MetricsRecorder()
@@ -514,7 +525,7 @@ final class GuideCoordinator: ObservableObject {
         if snap.localLocked { return }
 
         guard liveClient.isLiveReady else {
-            cameraSession.captureSnapshot(maxDim: 960.0, quality: 0.70, runLocalVision: true) { [weak self] _, vision in
+            cameraSession.captureSnapshot(maxDim: 1024.0, quality: 0.72, runLocalVision: true) { [weak self] _, vision in
                 DispatchQueue.main.async {
                     guard let self, self.isActive else { return }
                     if let txt = vision?.recognizedText, !txt.isEmpty {
@@ -533,7 +544,7 @@ final class GuideCoordinator: ObservableObject {
 
         audioEngine.preemptCloudAudioImmediately()
         liveClient.sendLocalPreempt()
-        cameraSession.captureSnapshot(maxDim: 960.0, quality: 0.70, runLocalVision: true) { [weak self] hiJpeg, vision in
+        cameraSession.captureSnapshot(maxDim: 1024.0, quality: 0.72, runLocalVision: true) { [weak self] hiJpeg, vision in
             DispatchQueue.main.async {
                 guard let self, self.isActive, self.liveClient.isLiveReady else { return }
                 let sendTime = CACurrentMediaTime()
@@ -596,8 +607,8 @@ final class GuideCoordinator: ObservableObject {
         audioEngine.triggerStartHaptic()
         audioEngine.playDictationReadyPip()
         stateMachine.transition(to: .listening, message: "Lyssnar på din fråga — tala i vanlig samtalston...")
-        // Push a crisp 960px frame + offline Apple Vision OCR/barcode/3D-hand check right as the user starts asking their question!
-        cameraSession.captureSnapshot(maxDim: 960.0, quality: 0.72, runLocalVision: true) { [weak self] hiJpeg, vision in
+        // Push a crisp 1024px frame + offline Apple Vision OCR/barcode/3D-hand check right as the user starts asking their question!
+        cameraSession.captureSnapshot(maxDim: 1024.0, quality: 0.72, runLocalVision: true) { [weak self] hiJpeg, vision in
             guard let self else { return }
             if let hiJpeg {
                 self.liveClient.sendVideoFrame(hiJpeg, force: true)
@@ -788,8 +799,9 @@ final class GuideCoordinator: ObservableObject {
                             self.audioEngine.speakLocal(startVoice, urgent: false)
                         }
 
-                        // Connect Layer 1 (Gemini Live) asynchronously — NEVER blocks local Layer 2/3!
+                        // Connect Layer 1 (Gemini Live) + passive GPS context asynchronously — NEVER blocks local Layer 2/3!
                         self.liveClient.connect(sessionId: self.metrics.sessionId)
+                        self.locationProvider.start()
 
                         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
                             guard let self, self.isActive else { return }
@@ -819,6 +831,7 @@ final class GuideCoordinator: ObservableObject {
         narrationTimer?.invalidate()
         narrationTimer = nil
 
+        locationProvider.stop()
         liveClient.disconnect()
         cameraSession.liveStreamingEnabled = false
         audioEngine.preemptCloudAudioImmediately()
@@ -932,7 +945,7 @@ final class GuideCoordinator: ObservableObject {
         }
 
         let captureHiResVoiceContext: ((() -> Void)?) -> Void = { completion in
-            cam.captureSnapshot(maxDim: 896.0, quality: 0.70, runLocalVision: true) { hiJpeg, vision in
+            cam.captureSnapshot(maxDim: 1024.0, quality: 0.72, runLocalVision: true) { hiJpeg, vision in
                 if let hiJpeg {
                     live.sendVideoFrame(hiJpeg, force: true)
                 }
@@ -1019,6 +1032,15 @@ final class GuideCoordinator: ObservableObject {
         let live = self.liveClient
         let control = self.controlLayer
 
+        locationProvider.onLocationUpdate = { lat, lon, acc, heading in
+            live.sendLocationContext(
+                latitude: lat,
+                longitude: lon,
+                accuracyMeters: acc,
+                headingDeg: heading
+            )
+        }
+
         liveClient.onStatusChange = { [weak self] status in
             DispatchQueue.main.async {
                 self?.stateMachine.cloudLiveStatus = status
@@ -1047,19 +1069,37 @@ final class GuideCoordinator: ObservableObject {
                 let now = CACurrentMediaTime()
                 let snap = self.shared.snapshotForPrompt(now: now)
                 guard !snap.localLocked, !snap.awaitingReply, !self.audioEngine.isCloudAudioPlaying else { return }
-                if let jpeg = snap.jpeg {
-                    self.liveClient.sendVideoFrame(jpeg, force: true)
+                self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.66, runLocalVision: true) { [weak self] hiJpeg, vision in
+                    DispatchQueue.main.async {
+                        guard let self, self.isActive, self.liveClient.isLiveReady else { return }
+                        let sendNow = CACurrentMediaTime()
+                        let freshSnap = self.shared.snapshotForPrompt(now: sendNow)
+                        guard !freshSnap.localLocked, !freshSnap.awaitingReply, !self.audioEngine.isCloudAudioPlaying else { return }
+                        if let jpeg = hiJpeg ?? freshSnap.jpeg {
+                            self.liveClient.sendVideoFrame(jpeg, force: true)
+                        }
+                        var extra: [String: Any] = [:]
+                        if let ocr = vision?.recognizedText, !ocr.isEmpty {
+                            extra["localOcrText"] = ocr
+                        }
+                        self.liveClient.sendVisionContext(
+                            localOcrText: vision?.recognizedText,
+                            barcodeSummary: vision?.barcodeSummary,
+                            handSummary: nil
+                        )
+                        let motion = self.controlLayer.currentMotionEstimate()
+                        let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: sendNow)
+                        self.shared.markPromptSent(now: sendNow)
+                        self.liveClient.sendTurnPrompt(
+                            type: "start",
+                            pitchDeg: motion.pitchDeg,
+                            speedMps: motion.walkingSpeedMps,
+                            motionState: motion.state.rawValue,
+                            syncContext: syncCtx,
+                            extra: extra
+                        )
+                    }
                 }
-                let motion = self.controlLayer.currentMotionEstimate()
-                let syncCtx = self.controlLayer.buildSyncContext(obstacles: snap.obstacles, now: now)
-                self.shared.markPromptSent(now: now)
-                self.liveClient.sendTurnPrompt(
-                    type: "start",
-                    pitchDeg: motion.pitchDeg,
-                    speedMps: motion.walkingSpeedMps,
-                    motionState: motion.state.rawValue,
-                    syncContext: syncCtx
-                )
             }
         }
 
@@ -1318,7 +1358,9 @@ final class GuideCoordinator: ObservableObject {
         // Layer 3: 50 Hz CoreMotion step detection + gyro/compass heading + 90°/180° turn reset + 28°+ aim-pan detection
         cameraSession.onMotionReading = { [weak self] reading in
             let estimate = control.ingestMotion(reading)
-            yolo.setUserMoving(estimate.state == .walking && estimate.walkingSpeedMps >= 0.20)
+            let movingNow = (estimate.state == .walking && estimate.walkingSpeedMps >= 0.20)
+            yolo.setUserMoving(movingNow)
+            shared.setUserStationary(!movingNow)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.latestPitchDeg = estimate.pitchDeg
@@ -1569,8 +1611,10 @@ final class GuideCoordinator: ObservableObject {
                   snap.sinceLastPrompt >= 3.8,
                   !self.audioEngine.isCloudAudioPlaying else { return }
 
-            // Capture a fresh post-doorway 768px JPEG so mid-turn stale frames never misplace left/center/right furniture!
-            self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.64, runLocalVision: false) { [weak self] hiJpeg, _ in
+            // Capture a fresh post-doorway 768px JPEG (+ offline Apple Vision OCR when slow/stationary for Rubrik-regeln signs/labels!)
+            let preMotion = self.controlLayer.currentMotionEstimate()
+            let runHeadlineOcr = (preMotion.state != .walking || preMotion.walkingSpeedMps < 0.75)
+            self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.66, runLocalVision: runHeadlineOcr) { [weak self] hiJpeg, vision in
                 DispatchQueue.main.async {
                     guard let self, self.isActive, self.liveClient.isLiveReady else { return }
                     let sendTime = CACurrentMediaTime()
@@ -1583,6 +1627,15 @@ final class GuideCoordinator: ObservableObject {
                     if let jpeg = hiJpeg ?? freshSnap.jpeg {
                         self.liveClient.sendVideoFrame(jpeg, force: true)
                     }
+                    var extra: [String: Any] = [:]
+                    if let ocr = vision?.recognizedText, !ocr.isEmpty {
+                        extra["localOcrText"] = ocr
+                        self.liveClient.sendVisionContext(
+                            localOcrText: ocr,
+                            barcodeSummary: vision?.barcodeSummary,
+                            handSummary: nil
+                        )
+                    }
                     let motion = self.controlLayer.currentMotionEstimate()
                     let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: sendTime)
                     self.shared.markPromptSent(now: sendTime)
@@ -1591,7 +1644,8 @@ final class GuideCoordinator: ObservableObject {
                         pitchDeg: motion.pitchDeg,
                         speedMps: motion.walkingSpeedMps,
                         motionState: motion.state.rawValue,
-                        syncContext: syncCtx
+                        syncContext: syncCtx,
+                        extra: extra
                     )
                     self.metrics.recordEvent("doorway_new_room", detail: "auto_room_overview_fresh768")
                 }
@@ -1610,7 +1664,9 @@ final class GuideCoordinator: ObservableObject {
                   snap.sinceLastPrompt >= 2.6,
                   !self.audioEngine.isCloudAudioPlaying else { return }
 
-            self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.64, runLocalVision: false) { [weak self] hiJpeg, _ in
+            let preMotion = self.controlLayer.currentMotionEstimate()
+            let runHeadlineOcr = (preMotion.state != .walking || preMotion.walkingSpeedMps < 0.75)
+            self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.66, runLocalVision: runHeadlineOcr) { [weak self] hiJpeg, vision in
                 DispatchQueue.main.async {
                     guard let self, self.isActive, self.liveClient.isLiveReady else { return }
                     let sendTime = CACurrentMediaTime()
@@ -1623,6 +1679,15 @@ final class GuideCoordinator: ObservableObject {
                     if let jpeg = hiJpeg ?? freshSnap.jpeg {
                         self.liveClient.sendVideoFrame(jpeg, force: true)
                     }
+                    var extra: [String: Any] = [:]
+                    if let ocr = vision?.recognizedText, !ocr.isEmpty {
+                        extra["localOcrText"] = ocr
+                        self.liveClient.sendVisionContext(
+                            localOcrText: ocr,
+                            barcodeSummary: vision?.barcodeSummary,
+                            handSummary: nil
+                        )
+                    }
                     let motion = self.controlLayer.currentMotionEstimate()
                     let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: sendTime)
                     self.shared.markPromptSent(now: sendTime)
@@ -1631,7 +1696,8 @@ final class GuideCoordinator: ObservableObject {
                         pitchDeg: motion.pitchDeg,
                         speedMps: motion.walkingSpeedMps,
                         motionState: motion.state.rawValue,
-                        syncContext: syncCtx
+                        syncContext: syncCtx,
+                        extra: extra
                     )
                 }
             }
@@ -1651,7 +1717,9 @@ final class GuideCoordinator: ObservableObject {
                   !self.audioEngine.isLocalAudioPlaying,
                   self.audioEngine.secondsSinceCloudPlaybackDrained >= 1.3 else { return }
 
-            self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.64, runLocalVision: false) { [weak self] hiJpeg, _ in
+            let preMotion = self.controlLayer.currentMotionEstimate()
+            let runHeadlineOcr = (preMotion.state != .walking || preMotion.walkingSpeedMps < 0.75)
+            self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.66, runLocalVision: runHeadlineOcr) { [weak self] hiJpeg, vision in
                 DispatchQueue.main.async {
                     guard let self, self.isActive, self.liveClient.isLiveReady else { return }
                     let sendTime = CACurrentMediaTime()
@@ -1665,6 +1733,15 @@ final class GuideCoordinator: ObservableObject {
                     if let jpeg = hiJpeg ?? freshSnap.jpeg {
                         self.liveClient.sendVideoFrame(jpeg, force: true)
                     }
+                    var extra: [String: Any] = [:]
+                    if let ocr = vision?.recognizedText, !ocr.isEmpty {
+                        extra["localOcrText"] = ocr
+                        self.liveClient.sendVisionContext(
+                            localOcrText: ocr,
+                            barcodeSummary: vision?.barcodeSummary,
+                            handSummary: nil
+                        )
+                    }
                     let motion = self.controlLayer.currentMotionEstimate()
                     let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: sendTime)
                     self.shared.markPromptSent(now: sendTime)
@@ -1673,7 +1750,8 @@ final class GuideCoordinator: ObservableObject {
                         pitchDeg: motion.pitchDeg,
                         speedMps: motion.walkingSpeedMps,
                         motionState: motion.state.rawValue,
-                        syncContext: syncCtx
+                        syncContext: syncCtx,
+                        extra: extra
                     )
                 }
             }

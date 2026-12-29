@@ -42,6 +42,12 @@ export type StartupStage =
   | "countdown"
   | "active";
 
+export interface GroundedLink {
+  title: string;
+  url: string;
+  snippet?: string;
+}
+
 export interface StepOneGuideState {
   status: GuideStatus;
   startupStage: StartupStage;
@@ -51,6 +57,7 @@ export interface StepOneGuideState {
   justUnlocked: boolean;
   isSpeaking: boolean;
   latestText: string;
+  groundedSources: GroundedLink[];
   error: string | null;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   start: () => Promise<void>;
@@ -146,6 +153,7 @@ export function useStepOneGuide(): StepOneGuideState {
   const [justUnlocked, setJustUnlocked] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [latestText, setLatestText] = useState("");
+  const [groundedSources, setGroundedSources] = useState<GroundedLink[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -274,6 +282,13 @@ export function useStepOneGuide(): StepOneGuideState {
   const torchLastChangedAtRef = useRef(0);
   const latestAvgLumaRef = useRef<number | null>(null);
   const lastLocalStairsDownToneAtRef = useRef(0);
+  const geoWatchIdRef = useRef<number | null>(null);
+  const latestGeoRef = useRef<{
+    latitude: number;
+    longitude: number;
+    accuracyMeters: number;
+    headingDeg: number | null;
+  } | null>(null);
 
   const setCameraTorch = useCallback(async (nextOn: boolean, avgLuma: number, reason: string) => {
     if (!torchSupportedRef.current || torchBusyRef.current) return;
@@ -1161,6 +1176,15 @@ export function useStepOneGuide(): StepOneGuideState {
       if (wakeLockRef.current) {
         void wakeLockRef.current.release().catch(() => {});
         wakeLockRef.current = null;
+      }
+
+      if (geoWatchIdRef.current !== null && typeof navigator !== "undefined" && navigator.geolocation) {
+        try {
+          navigator.geolocation.clearWatch(geoWatchIdRef.current);
+        } catch {
+          // Ignore geolocation teardown error
+        }
+        geoWatchIdRef.current = null;
       }
 
       roomDetectorRef.current?.reset();
@@ -2126,11 +2150,20 @@ export function useStepOneGuide(): StepOneGuideState {
             source?: string;
             event?: string;
             data?: Record<string, unknown>;
+            sources?: Array<{ title?: string; url?: string; snippet?: string }>;
           };
 
           if (msg.type === "ready") {
             setError(null);
             liveReadyRef.current = true;
+            if (latestGeoRef.current && ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: "location_context",
+                  ...latestGeoRef.current,
+                })
+              );
+            }
             if (!isReconnect) {
               // Strictly silent during 0–100% startup lock: NEVER speak or send { type: "start" } before 100% + countdown!
               if (startupLockedRef.current) {
@@ -2231,6 +2264,19 @@ export function useStepOneGuide(): StepOneGuideState {
             }
             currentTurnTextRef.current += msg.text;
             setLatestText(currentTurnTextRef.current.trim());
+          } else if (msg.type === "grounded_sources" && Array.isArray(msg.sources)) {
+            const cleaned = msg.sources
+              .filter((s): s is { title?: string; url: string; snippet?: string } =>
+                Boolean(s && typeof s.url === "string" && /^https?:\/\//i.test(s.url))
+              )
+              .map((s) => ({
+                title: (typeof s.title === "string" && s.title.trim()) || s.url,
+                url: s.url,
+                ...(typeof s.snippet === "string" && s.snippet.trim()
+                  ? { snippet: s.snippet.trim() }
+                  : {}),
+              }));
+            setGroundedSources(cleaned);
           } else if (msg.type === "turn_complete") {
             if (cloudReplyWatchdogRef.current !== null) {
               window.clearTimeout(cloudReplyWatchdogRef.current);
@@ -2335,6 +2381,7 @@ export function useStepOneGuide(): StepOneGuideState {
     });
     setError(null);
     setLatestText("");
+    setGroundedSources([]);
     setStartupStage("connecting");
     setStatus("connecting");
     recomputeStartupProgress();
@@ -2559,6 +2606,35 @@ export function useStepOneGuide(): StepOneGuideState {
             wakeLockRef.current = lock;
           })
           .catch(() => {});
+      }
+
+      if (typeof navigator !== "undefined" && navigator.geolocation) {
+        try {
+          geoWatchIdRef.current = navigator.geolocation.watchPosition(
+            (pos) => {
+              const payload = {
+                latitude: pos.coords.latitude,
+                longitude: pos.coords.longitude,
+                accuracyMeters: pos.coords.accuracy || 50,
+                headingDeg:
+                  typeof pos.coords.heading === "number" && Number.isFinite(pos.coords.heading)
+                    ? pos.coords.heading
+                    : null,
+              };
+              latestGeoRef.current = payload;
+              const liveWs = wsRef.current;
+              if (liveWs && liveWs.readyState === WebSocket.OPEN && liveReadyRef.current) {
+                liveWs.send(JSON.stringify({ type: "location_context", ...payload }));
+              }
+            },
+            () => {
+              // Optional location context; never blocks local safety
+            },
+            { enableHighAccuracy: false, maximumAge: 60000, timeout: 10000 }
+          );
+        } catch {
+          // Ignore if geolocation unavailable
+        }
       }
 
       // Strict half-duplex echo-free 16kHz PCM mic uplink:
@@ -3234,6 +3310,7 @@ export function useStepOneGuide(): StepOneGuideState {
     justUnlocked,
     isSpeaking,
     latestText,
+    groundedSources,
     error,
     videoRef,
     start,

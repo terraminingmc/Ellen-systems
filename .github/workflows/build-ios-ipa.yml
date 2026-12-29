@@ -171,12 +171,21 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           rm -rf prev_builds
           if git clone --depth 1 --branch builds "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" prev_builds; then
             ls -lh prev_builds
           else
             mkdir -p prev_builds
           fi
+          # Guarantee pinned Ledsagare-0.5.9.ipa (>= 70 MB) is present in prev_builds before proceeding
+          if [ ! -f "prev_builds/Ledsagare-0.5.9.ipa" ] || [ "$(stat -f%z prev_builds/Ledsagare-0.5.9.ipa)" -lt 70000000 ]; then
+            echo "Fetching locked backup Ledsagare-0.5.9.ipa from builds branch..."
+            curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/builds/Ledsagare-0.5.9.ipa" -o "prev_builds/Ledsagare-0.5.9.ipa"
+          fi
+          GOLD_SIZE=$(stat -f%z "prev_builds/Ledsagare-0.5.9.ipa")
+          echo "Verified locked backup Ledsagare-0.5.9.ipa (${GOLD_SIZE} bytes)"
+          test "${GOLD_SIZE}" -ge 70000000
 
       - name: Generate AltLoad/AltStore source manifest (apps.json)
         working-directory: ios
@@ -192,15 +201,15 @@ jobs:
           ICON_URL="https://raw.githubusercontent.com/${REPO}/main/public/pwa-512x512.png"
 
           ROLLBACK_ENTRY=""
-          if [ "${VERSION}" != "0.5.7" ] && [ -f "../prev_builds/Ledsagare-0.5.7.ipa" ]; then
-            RB_SIZE=$(stat -f%z "../prev_builds/Ledsagare-0.5.7.ipa")
-            RB_URL="https://raw.githubusercontent.com/${REPO}/builds/Ledsagare-0.5.7.ipa"
+          if [ "${VERSION}" != "0.5.9" ] && [ -f "../prev_builds/Ledsagare-0.5.9.ipa" ]; then
+            RB_SIZE=$(stat -f%z "../prev_builds/Ledsagare-0.5.9.ipa")
+            RB_URL="https://raw.githubusercontent.com/${REPO}/builds/Ledsagare-0.5.9.ipa"
             ROLLBACK_ENTRY=",
                   {
-                    \"version\": \"0.5.7\",
-                    \"buildVersion\": \"20\",
-                    \"date\": \"2026-12-29T15:30:00Z\",
-                    \"localizedDescription\": \"Låst återställningsversion Ledsagare 0.5.7 (Bygge 20).\",
+                    \"version\": \"0.5.9\",
+                    \"buildVersion\": \"22\",
+                    \"date\": \"2026-12-29T18:44:47Z\",
+                    \"localizedDescription\": \"Låst sparad återställningsversion Ledsagare 0.5.9 (Bygge 22).\",
                     \"downloadURL\": \"${RB_URL}\",
                     \"size\": ${RB_SIZE},
                     \"minOSVersion\": \"16.0\"
@@ -223,8 +232,8 @@ jobs:
                 "name": "Ledsagare",
                 "bundleIdentifier": "se.ledsagare.app",
                 "developerName": "Ledsagare",
-                "subtitle": "28-30 FPS Neural Engine reflexvakt + 16-strålars 3D-käpp + Gemini Live.",
-                "localizedDescription": "Inbyggd iOS-version av Ledsagare med ren reflexuppdelning: blixtsnabb 28-30 FPS YOLO11s på Neural Engine + 3D-djup och 16-strålars 3D-käpp säger endast kort Stanna! och låter Gemini Live direkt beskriva exakt vad som finns framför dig.",
+                "subtitle": "28-30 FPS Neural Engine reflexvakt + rubrik-regeln + full AI-assistent vid frågor.",
+                "localizedDescription": "Inbyggd iOS-version av Ledsagare med 28-30 FPS YOLO11s reflexvakt på Neural Engine, 16-strålars 3D-käpp, naturlig rubrikläsning och full AI-assistent vid stillastående frågor inklusive väder, webbsök och lokala platser.",
                 "iconURL": "${ICON_URL}",
                 "tintColor": "#22C55E",
                 "versions": [
@@ -232,7 +241,7 @@ jobs:
                     "version": "${VERSION}",
                     "buildVersion": "${BUILD_VER}",
                     "date": "${RELEASE_DATE}",
-                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — Ren reflexvakt på 28-30 FPS Neural Engine: lokala lagret säger endast kort Stanna! utan dubbelprat eller felgissningar och låter Gemini Live direkt beskriva vad som står framför dig.",
+                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — Automatisk rubrikläsning + full AI-assistent vid muntliga frågor (tv, tavlor, personer, väder och platser i närheten via GPS) med orörd 28-30 FPS lokal säkerhetsvakt från 0.5.9.",
                     "downloadURL": "${IPA_URL}",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"
@@ -247,32 +256,40 @@ jobs:
           EOF
           cat apps.json
 
-      - name: Publish zero-redirect IPA and apps.json to builds branch (preserving pinned v0.5.7 rollback)
+      - name: Publish zero-redirect IPA and apps.json to builds branch (preserving pinned v0.5.9 rollback)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" ios/build/Ledsagare.app/Info.plist)
           if [ ! -d "prev_builds/.git" ]; then
+            SAVED_059=""
+            if [ -f "prev_builds/Ledsagare-0.5.9.ipa" ]; then
+              cp "prev_builds/Ledsagare-0.5.9.ipa" "$RUNNER_TEMP/Ledsagare-0.5.9.ipa"
+              SAVED_059="$RUNNER_TEMP/Ledsagare-0.5.9.ipa"
+            fi
             rm -rf prev_builds
             mkdir -p prev_builds
             git -C prev_builds init -b builds
             git -C prev_builds remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            if [ -n "$SAVED_059" ]; then
+              cp "$SAVED_059" "prev_builds/Ledsagare-0.5.9.ipa"
+            fi
           fi
-          # Remove unpinned intermediate IPAs from the working tree while NEVER touching pinned Ledsagare-0.5.7.ipa,
+          # Remove unpinned intermediate IPAs from the working tree while NEVER touching pinned Ledsagare-0.5.9.ipa (or 0.5.7 archive),
           # and commit incrementally on prev_builds so Git only uploads the single new ~79 MB IPA blob!
           for f in prev_builds/Ledsagare-*.ipa; do
             [ -e "$f" ] || continue
             base=$(basename "$f")
-            if [ "$base" != "Ledsagare-0.5.7.ipa" ] && [ "$base" != "Ledsagare-${VERSION}.ipa" ]; then
+            if [ "$base" != "Ledsagare-0.5.9.ipa" ] && [ "$base" != "Ledsagare-0.5.7.ipa" ] && [ "$base" != "Ledsagare-${VERSION}.ipa" ]; then
               git -C prev_builds rm -f --ignore-unmatch "$base" || rm -f "$f"
             fi
           done
           cp "ios/Ledsagare-${VERSION}.ipa" "prev_builds/Ledsagare-${VERSION}.ipa"
           cp ios/apps.json prev_builds/apps.json
-          if [ "${VERSION}" != "0.5.7" ] && [ -f "prev_builds/Ledsagare-0.5.7.ipa" ]; then
-            test -s "prev_builds/Ledsagare-0.5.7.ipa"
-          fi
+          # Hard safety guard: abort immediately if pinned backup Ledsagare-0.5.9.ipa is ever missing or < 70 MB!
+          test -f "prev_builds/Ledsagare-0.5.9.ipa"
+          test "$(stat -f%z prev_builds/Ledsagare-0.5.9.ipa)" -ge 70000000
           test -s "prev_builds/Ledsagare-${VERSION}.ipa"
           ls -lh prev_builds
           cd prev_builds
@@ -284,11 +301,11 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit on builds branch"
           else
-            git commit -m "build: Ledsagare ${VERSION} (with pinned 0.5.7 rollback)"
+            git commit -m "build: Ledsagare ${VERSION} (with pinned 0.5.9 rollback)"
           fi
           for attempt in 1 2 3; do
             if git push origin HEAD:builds || git push --force origin HEAD:builds; then
-              echo "Successfully published Ledsagare-${VERSION}.ipa + preserved Ledsagare-0.5.7.ipa!"
+              echo "Successfully published Ledsagare-${VERSION}.ipa + preserved Ledsagare-0.5.9.ipa!"
               exit 0
             fi
             echo "Push attempt ${attempt} failed, retrying in 5s..."
@@ -305,11 +322,18 @@ jobs:
             ios/apps.json
           retention-days: 30
 
-      - name: Publish direct IPA and apps.json to GitHub Release (latest)
+      - name: Publish direct IPA and apps.json to GitHub Release (latest + permanent v0.5.9-gold archive)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          BUILD_NOTE="Senaste osignerade IPA + AltLoad-källa (apps.json). Byggd $(date -u '+%Y-%m-%d %H:%M UTC') (${GITHUB_SHA:0:7})."
+          if [ -f "prev_builds/Ledsagare-0.5.9.ipa" ] && [ "$(stat -f%z prev_builds/Ledsagare-0.5.9.ipa)" -ge 70000000 ]; then
+            if ! gh release view v0.5.9-gold >/dev/null 2>&1; then
+              gh release create v0.5.9-gold "prev_builds/Ledsagare-0.5.9.ipa" \
+                --title "Ledsagare 0.5.9 (Låst sparad guldversion — Bygge 22)" \
+                --notes "Permanent låst reservkopia av Ledsagare 0.5.9 (Bygge 22)." || true
+            fi
+          fi
+          BUILD_NOTE="Senaste osignerade IPA + AltLoad-källa (apps.json). Byggd $(date -u '+%Y-%m-%d %H:%M UTC') (${GITHUB_SHA:0:7}). Låst reservversion 0.5.9 (Bygge 22) är sparad parallellt."
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest ios/Ledsagare-unsigned.ipa ios/apps.json --clobber
             gh release edit latest --notes "$BUILD_NOTE"

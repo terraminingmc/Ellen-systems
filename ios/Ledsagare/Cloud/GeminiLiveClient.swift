@@ -49,6 +49,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var audioStreamOpen = false
     private var lastVideoSentAt: Double = 0
     private var turnsCompletedCount = 0
+    private var latestLocationPayload: [String: Any]?
 
     // Callbacks (dispatched on background `queue` unless noted; callers hop to main/audio queue as needed)
     var onStatusChange: ((String) -> Void)?
@@ -114,7 +115,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
     /// Streams a compressed JPEG camera frame (`0x01` + bytes) to Gemini Live.
     func sendVideoFrame(_ jpegData: Data, force: Bool = false) {
-        guard !jpegData.isEmpty, jpegData.count <= 260_000 else { return }
+        guard !jpegData.isEmpty, jpegData.count <= 360_000 else { return }
         queue.async { [weak self] in
             guard let self, self.isReady, let task = self.webSocketTask else { return }
             let now = CACurrentMediaTime()
@@ -208,6 +209,32 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             if !bc.isEmpty { payload["barcodeSummary"] = bc }
             if !hand.isEmpty { payload["handSummary"] = hand }
             self.sendJsonLocked(payload)
+        }
+    }
+
+    /// Streams passive CoreLocation GPS coordinates to `/live` for local weather & Google Maps nearby-place queries.
+    func sendLocationContext(
+        latitude: Double,
+        longitude: Double,
+        accuracyMeters: Double,
+        headingDeg: Double?
+    ) {
+        guard latitude.isFinite, longitude.isFinite else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            var payload: [String: Any] = [
+                "type": "location_context",
+                "latitude": (latitude * 100_000).rounded() / 100_000,
+                "longitude": (longitude * 100_000).rounded() / 100_000,
+                "accuracyMeters": accuracyMeters.rounded()
+            ]
+            if let h = headingDeg, h.isFinite, h >= 0 {
+                payload["headingDeg"] = h.rounded()
+            }
+            self.latestLocationPayload = payload
+            if self.isReady {
+                self.sendJsonLocked(payload)
+            }
         }
     }
 
@@ -312,6 +339,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         case "ready":
             isReady = true
             reconnectBackoffStep = 0
+            if let loc = latestLocationPayload {
+                sendJsonLocked(loc)
+            }
             onStatusChange?("Ansluten")
             onDiagnostic?("live_ready", isReconnectAttempt ? "reconnected" : "initial")
             onReady?(isReconnectAttempt)

@@ -38,6 +38,7 @@ function GuideScreen() {
     countdownNumber,
     justUnlocked,
     latestText,
+    groundedSources,
     error,
     videoRef,
     start,
@@ -202,6 +203,29 @@ function GuideScreen() {
                       ? "Redo. Ställ en fråga med rösten eller gå framåt."
                       : "Tryck på Starta ledsagning när du är redo."}
                 </p>
+              )}
+
+              {groundedSources.length > 0 && (
+                <div
+                  aria-label="Källor och kartlänkar"
+                  className="mt-4 pt-4 border-t border-white/10 flex flex-col gap-2"
+                >
+                  {groundedSources.map((src) => (
+                    <div key={src.url} className="flex flex-col gap-0.5">
+                      <a
+                        href={src.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-base font-semibold text-amber-300 underline underline-offset-4 hover:text-amber-200"
+                      >
+                        {src.title}
+                      </a>
+                      {src.snippet && (
+                        <p className="text-sm text-slate-300 leading-snug">{src.snippet}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
           </div>

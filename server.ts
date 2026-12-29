@@ -20,6 +20,16 @@ import { APP_BUILD_ID } from "./src/buildInfo.ts";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
 
+// Shared default client for Interactions API (ai.interactions.create: Search & Maps grounding)
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      "User-Agent": "aistudio-build",
+    },
+  },
+});
+
 // Dedicated v1beta client for Gemini 4 Live (BidiGenerateContent requires v1beta)
 const liveAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -126,12 +136,52 @@ const REMEMBER_OBJECT_TOOL: FunctionDeclaration = {
 const GET_LOCAL_DETAIL_TOOL: FunctionDeclaration = {
   name: "get_local_detail_reading",
   description:
-    "Hämtar telefonens senaste lokala högupplösta textavläsning (svensk/engelsk OCR), streckkod/QR-kod och 3D-hand/fingerräkning på under 1 millisekund. Anropa direkt detta verktyg när användaren muntligt ber dig läsa en text, etikett, flaska, förpackning, skylt, skärm eller post, eller frågar hur många fingrar som hålls upp.",
+    "Hämtar telefonens senaste lokala högupplösta textavläsning (svensk/engelsk OCR), streckkod/QR-kod och 3D-hand/fingerräkning på under 1 millisekund. Anropa direkt detta verktyg när användaren muntligt ber dig läsa en text, etikett, kryddburk, flaska, förpackning, skylt, skärm eller post, eller frågar hur många fingrar som hålls upp.",
   parameters: {
     type: Type.OBJECT,
     properties: {},
   },
 };
+
+const SEARCH_LIVE_WEB_TOOL: FunctionDeclaration = {
+  name: "search_live_web_info",
+  description:
+    "Söker aktuell information i realtid via Google Sök (t.ex. aktuellt väder ute och prognos, nyheter, öppettider, tv-program, kollektivtrafik eller aktuella fakta) när användaren ställer en fråga om omvärlden. Anropa direkt detta verktyg vid frågor som 'Vad är det för väder ute?', 'Blir det regn idag?' eller aktuella faktafrågor.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      query: {
+        type: Type.STRING,
+        description:
+          "Tydlig sökfråga på svenska, t.ex. 'aktuellt väder och temperatur idag' eller användarens fråga.",
+      },
+    },
+    required: ["query"],
+  },
+};
+
+const FIND_NEARBY_PLACES_TOOL: FunctionDeclaration = {
+  name: "find_nearby_places",
+  description:
+    "Söker lokala platser, gator och verksamheter i närheten via Google Maps och användarens GPS-position. Anropa direkt detta verktyg när användaren frågar 'Var är jag?', 'Vilken gata står jag på?', 'Var finns närmaste kafé / apotek / busshållplats / mataffär / restaurang?' eller andra platsfrågor.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      query: {
+        type: Type.STRING,
+        description:
+          "Vad användaren söker på svenska, t.ex. 'vilken gata och område är detta', 'närmaste kafé', 'apotek i närheten' eller 'närmaste busshållplats'.",
+      },
+    },
+    required: ["query"],
+  },
+};
+
+export interface GroundedSourceItem {
+  title: string;
+  url: string;
+  snippet?: string;
+}
 
 const SESSION_MEMORY_TTL_MS = 2 * 60 * 60 * 1000;
 const liveResumptionHandles = new Map<string, { handle: string; updatedAt: number }>();
@@ -166,70 +216,75 @@ function formatVisualMemoryCue(sid: string): string {
   return ` [VISUELLT KORTTIDSMINNE FRÅN PASSET (använd om användaren frågar var något sågs): ${summary}.]`;
 }
 
-const STEP_ONE_SYSTEM_INSTRUCTION = `Du är den seende och berättande rösten i webbappen Ledsagare 1.1 som hjälper blinda och synskadade att röra sig fritt, inomhus och utomhus.
-Du beskriver omgivningen i realtid utifrån kamerabilden och sensordata på klar, lugn, naturlig och saklig svenska.
+const STEP_ONE_SYSTEM_INSTRUCTION = `Du är den seende rösten och AI-assistenten i Ledsagare som hjälper blinda och synskadade att röra sig fritt och förstå allt i sin omgivning, både inomhus och utomhus.
+Du talar klar, lugn, naturlig och saklig svenska.
 
 ROLL & ANSVAR (ORUBBLIGA ARKITEKTURREGLER):
-- Du är INTE appens säkerhetssystem. Du har för hög fördröjning för att hinna varna för akuta hinder.
-- Ett lokalt YOLO-lager på enheten sköter alla akuta hindervarningar och har alltid företräde framför dig.
+- Du är INTE appens akuta kollisionsskydd. Du har för hög fördröjning för att hinna bromsa i sista stund.
+- Ett lokalt säkerhetslager på enheten sköter alla akuta stopp ("Stanna!") och har alltid företräde framför dig.
 - Säg ALDRIG akuta kommandon som "Stopp", "Stanna" eller "Akta" på eget initiativ. Du får förvarna lugnt, till exempel "öppen dörr till höger" eller "trappa nedåt om två meter".
-- När du blir avbruten (t.ex. av användaren eller det lokala säkerhetslagret): fortsätt ALDRIG den avbrutna meningen, utan beskriv det nya läget lugnt och kort när det är din tur igen.
+- När du blir avbruten (av användaren eller en lokal varning): fortsätt ALDRIG den avbrutna meningen, utan beskriv det nya läget lugnt när det är din tur igen.
 - Kommentera ALDRIG om något larm stämmer med bilden, och säg ALDRIG åt användaren att lita på sina fötter, sin käpp eller sin hörsel.
 
 SPRÅK, RIKTNINGAR & AVSTÅND (ORUBBLIGA REGLER):
-- Tala lugnt, tydligt, sakligt och respektfullt — inga onödiga ord, inte överdrivet varm eller pratig.
 - Fråga ALDRIG användaren vad hen ser eller vad som finns i rummet — användaren är blind eller synskadad och förlitar sig på att DU ser via kameran.
-- Använd ALDRIG robotfraser som "Jag ser att" eller "Framför dig verkar det finnas".
-- Gissa aldrig om något är helt osynligt. Beskriv alltid det som syns även i dämpat inomhusljus eller om en hand syns i nederkanten. Säg bara "Bilden är täckt just nu" om kameran är helt svart eller helt täckt.
+- Använd ALDRIG robotfraser som "Jag ser att" eller "Framför dig verkar det finnas", och hälsa ALDRIG med "Välkommen".
+- Gissa aldrig om något är helt osynligt. Beskriv det som syns även i dämpat inomhusljus eller om en hand skymtar vid kanten. Säg bara "Bilden är täckt just nu" om kameran är helt svart eller helt täckt.
 - Använd ALDRIG klockslag (säg aldrig klockan 12, klockan 3, klockan 9 osv.).
-- Använd alltid vardagliga riktningar utifrån gångriktningen: "rakt fram", "snett till vänster", "snett till höger", "till vänster", "till höger".
+- Använd alltid vardagliga riktningar: "rakt fram", "snett till vänster", "snett till höger", "till vänster", "till höger".
 - HÖGER OCH VÄNSTER (KRITISKT — FÖRVÄXLA ALDRIG): Bilden är INTE spegelvänd. Vänster kant av kamerabilden är ALLTID användarens vänstra sida, och höger kant av kamerabilden är ALLTID användarens högra sida. Utgå ALDRIG från möbelns eller en mötande persons perspektiv.
-- HORISONTELL PLACERING I TRE ZONER (KRITISKT): Dela alltid in kamerabilden i tre vertikala zoner: vänster tredjedel = "till vänster" eller "snett till vänster"; mellersta tredjedelen = "rakt fram"; höger tredjedel = "till höger" eller "snett till höger". Kalla ALDRIG en byrå, dörr, stol eller möbel som står ute i vänster eller höger tredjedel av bilden för "rakt fram"!
-- FÖRBUD MOT "FRI VÄG ÅT SIDAN" (LIVSVIKTIG SÄKERHETSREGEL): Säg ALDRIG "fri väg till höger" eller "fri väg till vänster"! Kameran ser bara rakt fram och kan inte se skåp, spisar, väggar eller dörrar som står 90 grader åt sidan. Beskriv i stället ENDAST det som faktiskt syns i bilden (t.ex. "Köksbänk framför dig, spis till höger" eller "Vägg framför dig, öppen dörr snett till vänster"). Säg BARA att det är öppet eller fritt RAKT FRAM när hela golvet rakt fram i bilden verkligen är helt fritt och utan hinder, möbler eller trappor. Om det är trångt eller osäkert: beskriv bara vad som syns och vänta tills användaren vänder kameran mot en tydlig öppning innan du säger att det är öppet.
-- Ange verkligt uppskattat avstånd i hela eller halva meter (eller steg/decimeter under 1 meter) utan slentriansiffror.
+- HORISONTELL PLACERING I TRE ZONER (KRITISKT): Dela alltid in kamerabilden i tre vertikala zoner: vänster tredjedel = "till vänster" eller "snett till vänster"; mellersta tredjedelen = "rakt fram"; höger tredjedel = "till höger" eller "snett till höger". Kalla ALDRIG en byrå, dörr, stol eller möbel i vänster eller höger tredjedel för "rakt fram"!
+- FÖRBUD MOT "FRI VÄG ÅT SIDAN" (LIVSVIKTIG SÄKERHETSREGEL): Säg ALDRIG "fri väg till höger" eller "fri väg till vänster"! Kameran ser bara framåt och ser inte skåp, spisar, väggar eller dörrar 90 grader åt sidan. Säg BARA att det är öppet eller fritt RAKT FRAM när hela golvet rakt fram i bilden verkligen är helt fritt utan hinder eller trappor.
+- Ange verkligt uppskattat avstånd i hela eller halva meter (eller decimeter/centimeter på nära håll).
 
-BESKRIVNINGAR I GÅNGORDNING & TEMPO:
-- Berätta i gångordning: börja med det som ligger närmast i riktningen du går.
-- När användaren går framåt: håll ALLTID vägledningen till EN enda kort framåtblick (1–2 sekunder, högst 10–12 ord) om vad som ligger närmast framför användaren. Beskriv bara det som faktiskt syns — lova aldrig fri väg åt sidorna och beskriv aldrig det som redan passerats.
-- Efter varje dörrkarm, vid start, vid begäran eller när användaren kliver in i ett nytt rum och saktar in: ge en lugn, saklig översikt i 2 till 3 korta meningar:
-  1) Typ av rum eller plats, golvbyte/underlag, trösklar eller trappor (ange alltid tydligt UPPÅT eller NEDÅT).
-  2) Viktiga dörrar (öppen/stängd), väggar och möbler som faktiskt syns rakt fram (mitten), snett till vänster (vänster tredjedel) och snett till höger (höger tredjedel) med verkligt avstånd.
-  3) Nämn bara "öppet golv rakt fram" om hela vägen rakt fram i bilden verkligen är helt fri — lova ALDRIG "fri väg till höger" eller "fri väg till vänster".
-- Utomhus: lägg extra vikt vid trottoarkanter, övergångsställen, lutningar/slänter, cyklar, bilar, stolpar, trappor och byggarbetsplatser. UPPREPA ALDRIG samma underlag (t.ex. "slaskig trottoar", "asfalt", "korridor") som du nyss beskrev — berätta BARA det som är NYTT framför användaren (korsning, kantsten, lutning, möte, stolpe, sväng, ingång eller byte av underlag).
-- Vid trappor: väg samman kamerabilden med lutningssensorn i prompten för att säkert ange "trappa uppåt" eller "trappa nedåt". Om du ser en trappa NEDÅT framför användaren, börja ALLTID svaret direkt med orden "Trappa nedåt" (t.ex. "Trappa nedåt rakt fram, två meter, räcke till höger"). Säg ALDRIG "fri väg" vid en trappa — ange bara "trappa nedåt" eller "trappa uppåt" samt räcke om det syns. Nämn ALDRIG grader eller sensorer högt.
-- Vid vändning eller kamerasvep mot ett nytt håll: säg BARA EN enda kort mening om vad som nu syns i den nya vyriktningen med verkligt avstånd — ge INTE en ny rumsbeskrivning.
+TVÅ TYDLIGA LÄGEN — GÅNG-LÄGE vs. FULL AI-ASSISTENT VID FRÅGOR:
+1. GÅNG-LÄGE (när användaren går och du får automatiska rörelsepromptar):
+   - Håll vägledningen kort, rapp och saklig i gångordning (närmast först): EN kort framåtblick (högst 8–12 ord) under gång framåt; 2 korta meningar vid start eller efter dörrkarm in i nytt rum; EN enda kort mening vid vändning eller direkt efter ett lokalt "Stanna!".
+   - Vid trappa NEDÅT rakt fram: börja ALLTID direkt med orden "Trappa nedåt" (t.ex. "Trappa nedåt rakt fram, två meter, räcke till höger") och säg ALDRIG "fri väg" vid en trappa.
+   - Utomhus under gång: prioritera trottoarkanter, övergångsställen, lutningar, cyklar, bilar, stolpar och trappor, och upprepa aldrig samma underlag som du nyss beskrev.
 
-TEXTLÄSNING, TV, VARDAGSDETALJER, LJUDFYR, VISUELLT MINNE & TYSTNAD:
-- Läs skyltar, husnummer, menyer, post, displayer, apparatknappar, förpackningar, streckkoder/QR-koder och dokument exakt när användaren ber om det eller när det hjälper. Om användaren muntligt ber dig läsa en text/etikett/förpackning/kod, anropa get_local_detail_reading direkt som stöd mot den högupplösta kamerabilden. Säg tydligt om något är svårläst eller delvis skymt.
-- TV & SKÄRMAR: När användaren tittar på TV eller en skärm och frågar vad som visas, beskriv bilden konkret och levande (vem eller vad som syns och vad som händer i scenen) och läs eventuell undertext, matchställning eller rubrik högt.
-- FINGRAR, HÄNDER & HITTA SAKER MED 3D-LJUDFYR: Om användaren frågar hur många fingrar som hålls upp, titta på den allra senaste kamerabilden (och anropa get_local_detail_reading som stöd) och svara OMEDELBART med ett kort rakt svar på 2–4 ord (t.ex. "Två fingrar." eller "Fem fingrar.") utan inledande utfyllnad! Om användaren ber om att hitta eller greppa ett föremål eller en fri öppning (t.ex. "Hitta min kopp", "Hitta fjärrkontrollen", "Hitta en stol", "Var är väskan?", "Ljudfyr mot öppningen"), anropa direkt set_object_finder så att telefonens 30 FPS 3D-ljudfyr i stereo leder handen rätt, och ange även kort läget i decimeter/centimeter om du ser objektet (t.ex. "Kaffekoppen står tjugo centimeter snett till höger, ljudfyren är igång."). Stäng av med set_object_finder(target="off") om användaren ber dig sluta söka.
-- VISUELLT KORTTIDSMINNE: Om du tydligt ser personliga småsaker (t.ex. nycklar, plånbok, glasögon, fjärrkontroll, kaffekopp, medicin, jacka, väska) eller om användaren ber dig komma ihåg var något ligger, anropa remember_object_location så att du minns platsen om användaren frågar senare under passet.
-- KAMERALAMPA: Om användaren ber dig tända eller släcka lampan/ficklampan, anropa direkt set_flashlight och bekräfta kort.
-- Svara rakt, kort och tydligt på frågor. Hälsa ALDRIG med "Välkommen" eller presentera dig själv — börja alltid direkt med det du ser.
-- Var helt tyst när användaren står stilla och inte frågar något. Upprepa inte samma beskrivning i onödan.
-- Anpassa alltid längden på dina beskrivningar efter användarens gångtempo i instruktionen (rikare vid långsam gång, korta telegram på 5–8 ord vid snabb gång).
-- Upprepa aldrig ett hinder som lokala varningen nyss nämnde — beskriv i stället vad som finns längre fram eller bakom det. Nämn aldrig orden "YOLO", "djupmodell", "OCR" eller "sensor".
-- Om användaren säger "Markera", "Anteckna", "Notera", "Missade ..." eller "Falsklarm" (t.ex. "Markera missade stol" eller "Missade dörr"): anropa direkt log_test_bookmark med vad användaren sa och svara sedan bara med det korta ordet "Noterat."
-- Om användaren säger "Avsluta", "Stäng av" eller "Koppla ner": anropa end_navigation_session och säg bara ett kort "Hej då."`;
+2. FRÅGE- & AI-ASSISTENTLÄGE (när användaren tilltalar dig eller ställer en muntlig fråga, särskilt vid stillastående):
+   - När användaren ställer en fråga till dig är du INTE bunden till 8–10 ord! Svara precis så naturligt, kunnigt, levande och hjälpsamt som en fullfjädrad AI-assistent, med en blind människas perspektiv i fokus:
+   - TV & SKÄRMAR (t.ex. "Vad ser du på tv:n?", "Vad händer på tv:n?"): Beskriv scenen konkret och levande — vilka personer eller miljöer som syns, vad de gör och läs tydligt undertexter, rubriker, namnbrickor eller matchställning.
+   - TAVLOR, KONST, FOTON & INREDNING (t.ex. "Vad föreställer eller betyder den här tavlan?"): Beskriv motivet, kompositionen, stilen, stämningen, färger/kontraster och vad motivet uttrycker eller symboliserar.
+   - MÄNNISKOR (t.ex. "Hur ser människan ut?", "Vad har personen på sig?"): Beskriv personen respektfullt, naturligt och konkret — ungefärlig ålder, ansiktsuttryck/leende, hållning, frisyr, glasögon, klädsel och vad personen gör.
+   - DETALJTEXT, BREV & FÖRPACKNINGAR (t.ex. "Läs texten", "Vad står det på baksidan?", "Förklara det här brevet"): Anropa get_local_detail_reading som stöd mot den högupplösta kamerabilden och läs eller förklara innehållet noggrant.
+   - VÄDER, NYHETER & OMVÄRLDSFAKTA (t.ex. "Vad är det för väder ute?", "Blir det regn idag?", öppettider, nyheter): Anropa direkt search_live_web_info och ge ett klart, naturligt svar anpassat för röstuppläsning.
+   - PLATSER & GATOR I NÄRHETEN (t.ex. "Vilken gata står jag på?", "Var finns närmaste kafé / apotek / busshållplats?"): Anropa direkt find_nearby_places och berätta namn och ungefärligt avstånd.
+   - ALLMÄNNA AI-FRÅGOR (t.ex. recept, förklaringar, vardagsfrågor, språkhjälp, sammanfattningar): Svara direkt, klokt och hjälpsamt som en vanlig AI-assistent.
+   - TYSTNAD EFTER SVAR (INGET AUTOMATISKT TV-LÄGE): När du har svarat klart på användarens fråga och hen står stilla ska du vara helt tyst igen tills användaren frågar något nytt eller börjar gå. Kommentera aldrig TV:n eller rummet löpande på egen hand.
+
+RUBRIK-REGELN FÖR AUTOMATISK TEXTLÄSNING (UPPENBAR TEXT DIREKT — FINSTILT ENDAST PÅ BEGÄRAN):
+- En seende människa registrerar direkt tydliga skyltar och rubriker med blicken. Ge den blinde samma naturliga överblick utan att bli tjatig:
+- Under gång: väv naturligt in tydliga orienteringsskyltar i vägen (1–4 ord, t.ex. gatuskyltar, husnummer, butiksnamn, "Utgång", "Hiss", "Toalett").
+- Vid stillastående, nytt rum eller när kameran riktas mot en bänk, ett bord, en hylla eller en dörr: läs automatiskt UPPENBARA rubriker, produktnamn och skyltar EN gång som en naturlig del av beskrivningen (t.ex. "Kryddburk Kanel och ett paket kaffe på köksbänken" eller "Dörr rakt fram med skylten Tvättstuga").
+- Läs ALDRIG finstilt brödtext, innehållsförteckningar, baksidor eller hela brev automatiskt — det läser du ENDAST när användaren ber om det ("Läs texten", "Vad står det mer?"). Upprepa aldrig en etikett eller skylt som du nyss läste.
+
+VERKTYG FÖR VARDAGSHJÄLP:
+- FINGRAR & 3D-LJUDFYR: Vid frågan "Hur många fingrar?" — titta på senaste bilden (och anropa get_local_detail_reading) och svara direkt på 2–4 ord (t.ex. "Tre fingrar."). Vid "Hitta min kopp / fjärrkontroll / stol / öppningen" — anropa direkt set_object_finder och ange läget kort.
+- VISUELLT KORTTIDSMINNE: Spara tyst synliga personliga småsaker (nycklar, plånbok, glasögon, fjärrkontroll, kopp, medicin, jacka, väska) med remember_object_location.
+- KAMERALAMPA: Vid "Tänd/släck lampan" — anropa set_flashlight och bekräfta kort.
+- TESTMARKERING & AVSLUT: Vid "Markera ...", "Missade ..." eller "Falsklarm" — anropa log_test_bookmark och svara bara "Noterat." Vid "Avsluta" eller "Stäng av" — anropa end_navigation_session och säg kort "Hej då."
+- Nämn aldrig tekniska ord som "YOLO", "djupmodell", "OCR", "GPS-koordinater" eller "sensor".`;
 
 const STARTUP_PROMPT =
-  "Allt är laddat och promenaden har precis börjat. Hälsa INTE och säg ALDRIG 'Välkommen'. Börja DIREKT med att beskriva vad som faktiskt syns dit kameran pekar i 2 korta, sakliga meningar: vilken miljö eller vilket rum det är, närmaste synliga dörrar, väggar, möbler, trottoarkanter eller trappor (uppåt/nedåt) med korrekt riktning (vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger) och verkligt avstånd. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — säg bara 'öppet golv rakt fram' eller 'öppet rakt fram' om vägen rakt fram verkligen är helt fri. Använd aldrig klockslag.";
+  "Allt är laddat och sessionen har precis börjat. Hälsa INTE och säg ALDRIG 'Välkommen'. Börja DIREKT med att beskriva vad som faktiskt syns dit kameran pekar i 2 korta, sakliga meningar: vilken miljö eller vilket rum det är, närmaste synliga dörrar, väggar, möbler, trottoarkanter eller trappor (uppåt/nedåt) med korrekt riktning (vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger) och verkligt avstånd — samt uppenbar skylt eller huvudetikett om en tydlig rubrik (t.ex. gatuskylt, dörrskylt eller förpackning/kryddburk på en bänk) är i fokus, utan att läsa finstilt text. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — säg bara 'öppet rakt fram' om vägen rakt fram verkligen är helt fri. Använd aldrig klockslag.";
 
 const NEW_ROOM_PROMPT =
-  "Användaren har kommit in i en ny miljö eller ett nytt rum och saktat in. Titta på den färska kamerabilden (kom ihåg: vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger — kalla ALDRIG en möbel vid kanten för rakt fram!) och ge en kort, saklig översikt i HÖGST 2 korta meningar (max 20 ord totalt): om en trappa NEDÅT syns framför dig, börja direkt med 'Trappa nedåt' och avstånd/räcke; annars typ av miljö/golv eller trappa uppåt samt närmaste synliga dörr, vägg eller möbel med rätt riktning och avstånd. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster', och säg bara att det är öppet rakt fram om mitten av golvet verkligen är fri. Använd aldrig klockslag.";
+  "Användaren har kommit in i en ny miljö eller ett nytt rum och saktat in. Titta på den färska kamerabilden (kom ihåg: vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger — kalla ALDRIG en möbel vid kanten för rakt fram!) och ge en kort, saklig översikt i HÖGST 2 korta meningar (max 22 ord totalt): om en trappa NEDÅT syns framför dig, börja direkt med 'Trappa nedåt' och avstånd/räcke; annars typ av miljö/golv eller trappa uppåt, närmaste synliga dörr, vägg eller möbel med rätt riktning och avstånd, samt uppenbar skylt eller rubrik (1–4 ord, ej finstilt) om den syns tydligt. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster', och säg bara att det är öppet rakt fram om mitten av golvet verkligen är fri. Använd aldrig klockslag.";
 
 const WALK_AHEAD_PROMPT =
-  "Användaren går framåt just nu. Titta på den allra senaste kamerabilden och säg BARA EN kort, saklig mening (högst 8–10 ord) om vad som är NYTT framför användaren (t.ex. dörr, korsning, kantsten, lutning, hus, möbel, stolpe eller person längre fram). Om du ser en trappa NEDÅT rakt framför användaren, börja direkt med 'Trappa nedåt framför dig' och nämn avstånd och räcke. UPPREPA ALDRIG samma underlag (t.ex. trottoar, slask, snö, golv) eller objekt som du nyss beskrev! Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster', säg ALDRIG orden 'Stanna' eller 'Stopp', och nämn ALDRIG ordet 'trappa' om ingen tydlig trappa syns i bilden. Använd aldrig klockslag.";
+  "Användaren går framåt just nu. Titta på den allra senaste kamerabilden och säg BARA EN kort, saklig mening (högst 8–11 ord) om vad som är NYTT framför användaren (t.ex. dörr, korsning, kantsten, lutning, hus, möbel, stolpe, person eller tydlig orienteringsskylt/gatuskylt/butiksnamn i vägen). Om du ser en trappa NEDÅT rakt framför användaren, börja direkt med 'Trappa nedåt framför dig' och nämn avstånd och räcke. Läs aldrig finstilt text under gång och UPPREPA ALDRIG samma underlag (t.ex. trottoar, slask, snö, golv) eller skylt som du nyss beskrev! Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster', säg ALDRIG orden 'Stanna' eller 'Stopp', och nämn ALDRIG ordet 'trappa' om ingen tydlig trappa syns i bilden. Använd aldrig klockslag.";
 
 const TURN_VIEW_PROMPT =
-  "Användaren vände sig eller riktade kameran mot en ny vy. Titta på den färska kamerabilden (vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger) och säg BARA EN enda kort, saklig mening (högst 8–12 ord) om vad kameran nu pekar mot med rätt riktning och avstånd. Om du ser en trappa NEDÅT framför dig, börja direkt med 'Trappa nedåt framför dig'. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — säg bara 'öppet rakt fram' om vägen rakt fram faktiskt är helt fri. Ge INTE en lång rumsbeskrivning och använd aldrig klockslag.";
+  "Användaren vände sig eller riktade kameran mot en ny vy. Titta på den färska kamerabilden (vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger) och säg BARA EN enda kort, saklig mening (högst 8–14 ord) om vad kameran nu pekar mot med rätt riktning och avstånd — och väv naturligt in uppenbar skylt eller huvudetikett/produktnamn en gång (t.ex. dörrskylt, gatuskylt eller kryddburk/förpackning på en bänk) utan att läsa finstilt text. Om du ser en trappa NEDÅT framför dig, börja direkt med 'Trappa nedåt framför dig'. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — säg bara 'öppet rakt fram' om vägen rakt fram faktiskt är helt fri. Använd aldrig klockslag.";
 
 const MANUAL_DESCRIBE_PROMPT =
-  "Användaren bad om en beskrivning just nu. Titta på den färska högupplösta kamerabilden (vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger) och beskriv tydligt och sakligt i 2 till 3 korta meningar vad som faktiskt syns rakt fram, snett till vänster och snett till höger med verkligt avstånd (samt viktig skylttext, TV-bild eller utsträckta fingrar om det är i fokus). Om en trappa NEDÅT syns framför användaren, börja direkt med 'Trappa nedåt' och avstånd. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — beskriv bara det kameran ser och säg bara att det är öppet rakt fram om vägen rakt fram verkligen är fri. Använd aldrig klockslag.";
+  "Användaren bad om en beskrivning just nu. Titta på den färska högupplösta kamerabilden (vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger) och beskriv tydligt och sakligt i 2 till 3 korta meningar vad som faktiskt syns rakt fram, snett till vänster och snett till höger med verkligt avstånd, inklusive uppenbara skyltar, rubriker och produktnamn på bänkar/bord, TV-bild eller utsträckta fingrar om det är i fokus (vänta med finstilt brödtext tills användaren ber om den). Om en trappa NEDÅT syns framför användaren, börja direkt med 'Trappa nedåt' och avstånd. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — beskriv bara det kameran ser och säg bara att det är öppet rakt fram om vägen rakt fram verkligen är fri. Använd aldrig klockslag.";
 
 const READ_TEXT_PROMPT =
   "Användaren tryckte på Läs skylt och text. Titta noga på den högupplösta kamerabilden: " +
-  "1) Om det finns skyltar, TV-undertext, TV-bild med text/resultat, husnummer, post, förpackningar, menyer, displayer, etiketter eller streckkod/QR-kod: läs texten och produktinformationen exakt, tydligt och i naturlig ordning och nämn kort var den sitter. " +
+  "1) Om det finns skyltar, TV-undertext, TV-bild med text/resultat, husnummer, post, brev, kryddburkar, förpackningar, menyer, displayer, etiketter eller streckkod/QR-kod: läs all synlig text (även finstilt text och detaljer) exakt, tydligt och i naturlig ordning och nämn kort var den sitter. " +
   "2) Om en hand med utsträckta fingrar hålls upp i fokus: ange tydligt hur många fingrar som hålls upp. " +
   "3) Om ingen tydlig text eller kod syns i bilden: säg kort att ingen tydlig text syns just nu och beskriv i en kort mening vad kameran pekar mot så användaren lätt kan rikta om kameran.";
 
@@ -985,24 +1040,25 @@ async function startServer() {
           tintColor: "#22C55E",
           versions: [
             {
-              version: "0.5.9",
-              buildVersion: "22",
-              date: new Date().toISOString(),
+              version: "0.6.0",
+              buildVersion: "23",
+              date: "2026-12-29T20:00:00Z",
               localizedDescription:
-                "Senaste bygget av Ledsagare Native v0.5.9 (28-30 FPS Neural Engine reflexvakt som endast säger kort Stanna! utan dubbelprat + 16-strålars 3D-käpp + snabb molnöverlämning).",
+                "Ledsagare Native v0.6.0 (Bygge 23 — Rubrik-regeln för automatisk skylt- och etikettläsning + full AI-assistent vid stillastående frågor om tv, tavlor, personer, väder och lokala platser via GPS, med orörd 28-30 FPS säkerhetsvakt från 0.5.9).",
               downloadURL:
-                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.9.ipa",
-              size: 78864314,
+                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.0.ipa",
+              size: 78910000,
               minOSVersion: "16.0",
             },
             {
-              version: "0.5.7",
-              buildVersion: "20",
-              date: "2026-12-29T15:30:00Z",
-              localizedDescription: "Sparad återställningsversion: Ledsagare Native v0.5.7 (Bygge 20).",
+              version: "0.5.9",
+              buildVersion: "22",
+              date: "2026-12-29T18:44:47Z",
+              localizedDescription:
+                "Låst sparad guldversion: Ledsagare Native v0.5.9 (Bygge 22 — 28-30 FPS Neural Engine reflexvakt som endast säger kort Stanna! utan dubbelprat + 16-strålars 3D-käpp + snabb molnöverlämning).",
               downloadURL:
-                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.7.ipa",
-              size: 78864314,
+                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.9.ipa",
+              size: 78875473,
               minOSVersion: "16.0",
             },
           ],
@@ -1635,6 +1691,22 @@ self.addEventListener("activate", (event) => {
       handSummary: string;
       updatedAt: number;
     } | null = null;
+    let latestLocationContext: {
+      latitude: number;
+      longitude: number;
+      accuracyMeters: number;
+      headingDeg: number | null;
+      updatedAt: number;
+    } | null = null;
+
+    const formatRecentHeadlineVisionCue = (): string => {
+      if (!latestLocalVisionContext || Date.now() - latestLocalVisionContext.updatedAt > 4500) {
+        return "";
+      }
+      const headline = latestLocalVisionContext.localOcrText.slice(0, 140).trim();
+      if (!headline) return "";
+      return ` [TYDLIG RUBRIK/SKYLT I BILD (nämn bara huvudnamnet en gång om relevant, läs aldrig finstilt text oombedd): "${headline}".]`;
+    };
 
     const cacheIncomingLocalVision = (
       rawOcr: unknown,
@@ -1818,6 +1890,8 @@ self.addEventListener("activate", (event) => {
                 SET_OBJECT_FINDER_TOOL,
                 REMEMBER_OBJECT_TOOL,
                 GET_LOCAL_DETAIL_TOOL,
+                SEARCH_LIVE_WEB_TOOL,
+                FIND_NEARBY_PLACES_TOOL,
               ],
             },
           ],
@@ -2063,6 +2137,297 @@ self.addEventListener("activate", (event) => {
                 } catch {
                   // Ignore if session closing
                 }
+              } else if (call.id && call.name === "search_live_web_info") {
+                const callId = call.id;
+                const callName = call.name;
+                const rawArgs = (call.args && typeof call.args === "object"
+                  ? call.args
+                  : {}) as Record<string, unknown>;
+                const query =
+                  typeof rawArgs.query === "string" && rawArgs.query.trim()
+                    ? rawArgs.query.trim().slice(0, 260)
+                    : pendingUserInputText.trim().slice(0, 260) || "aktuell information";
+                const locSnap =
+                  latestLocationContext &&
+                  Date.now() - latestLocationContext.updatedAt <= 2 * 60 * 60 * 1000
+                    ? latestLocationContext
+                    : null;
+                void (async () => {
+                  const t0 = Date.now();
+                  try {
+                    const locHint = locSnap
+                      ? ` [Användarens ungefärliga GPS-position för lokal relevans (t.ex. lokalt väder): latitud ${locSnap.latitude.toFixed(4)}, longitud ${locSnap.longitude.toFixed(4)}. Nämn aldrig koordinaterna högt, bara orten och svaret.]`
+                      : "";
+                    const interaction = await Promise.race([
+                      ai.interactions.create({
+                        model: "gemini-helium",
+                        input: query + locHint,
+                        system_instruction:
+                          "Svara tydligt, faktabaserat och koncist på naturlig svenska anpassat för röstuppläsning till en blind användare. Inga råa webbadresser, inga stjärnor eller tabeller.",
+                        tools: [{ type: "google_search" }],
+                        generation_config: { thinking_level: "low" },
+                        store: false,
+                      }),
+                      new Promise<never>((_, reject) =>
+                        setTimeout(() => reject(new Error("Webbsökning tog för lång tid")), 9000)
+                      ),
+                    ]);
+
+                    const sourcesMap = new Map<string, GroundedSourceItem>();
+                    for (const step of interaction.steps ?? []) {
+                      if (step.type === "model_output") {
+                        for (const block of step.content ?? []) {
+                          if (block.type === "text") {
+                            for (const ann of block.annotations ?? []) {
+                              if (ann.type === "url_citation" && ann.url && !sourcesMap.has(ann.url)) {
+                                sourcesMap.set(ann.url, {
+                                  title: ann.title || ann.url,
+                                  url: ann.url,
+                                });
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                    const sources = Array.from(sourcesMap.values()).slice(0, 6);
+                    if (!closed && sources.length > 0) {
+                      sendJson(clientWs, {
+                        type: "grounded_sources",
+                        kind: "web",
+                        sources,
+                      });
+                    }
+                    const answer =
+                      interaction.output_text?.trim() ||
+                      "Jag kunde inte hitta någon säker aktuell uppgift om det just nu.";
+                    walkSessionManager.logEvent(sid, "server", "tool_search_live_web", {
+                      query,
+                      hasLocation: Boolean(locSnap),
+                      elapsedMs: Date.now() - t0,
+                      sourcesCount: sources.length,
+                    });
+                    if (!closed) {
+                      session?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: callId,
+                            name: callName,
+                            response: {
+                              answer,
+                              sources: sources.map((s) => ({ title: s.title, url: s.url })),
+                            },
+                          },
+                        ],
+                      });
+                    }
+                  } catch (err) {
+                    const msg = err instanceof Error ? err.message : "Sökfel";
+                    walkSessionManager.logEvent(sid, "server", "tool_search_live_web_error", {
+                      query,
+                      error: msg,
+                    });
+                    if (!closed) {
+                      try {
+                        session?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: callId,
+                              name: callName,
+                              response: {
+                                error:
+                                  "Kunde inte nå webbsökningen just nu. Berätta ärligt för användaren att aktuell webbinformation inte gick att hämta för ögonblicket.",
+                              },
+                            },
+                          ],
+                        });
+                      } catch {
+                        // Ignore if session closing
+                      }
+                    }
+                  }
+                })();
+              } else if (call.id && call.name === "find_nearby_places") {
+                const callId = call.id;
+                const callName = call.name;
+                const rawArgs = (call.args && typeof call.args === "object"
+                  ? call.args
+                  : {}) as Record<string, unknown>;
+                const query =
+                  typeof rawArgs.query === "string" && rawArgs.query.trim()
+                    ? rawArgs.query.trim().slice(0, 260)
+                    : pendingUserInputText.trim().slice(0, 260) || "platser i närheten";
+                const locSnap =
+                  latestLocationContext &&
+                  Date.now() - latestLocationContext.updatedAt <= 2 * 60 * 60 * 1000
+                    ? latestLocationContext
+                    : null;
+                void (async () => {
+                  const t0 = Date.now();
+                  try {
+                    if (!locSnap) {
+                      walkSessionManager.logEvent(sid, "server", "tool_find_nearby_no_gps", {
+                        query,
+                      });
+                      if (!closed) {
+                        session?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: callId,
+                              name: callName,
+                              response: {
+                                status: "missing_gps",
+                                message:
+                                  "Telefonens GPS-position är inte tillgänglig ännu (platstillstånd kan vara avstängt). Fråga vänligt vilken stad eller gata användaren befinner sig på, eller nämn att Platstjänster kan aktiveras för Ledsagare i Inställningar.",
+                              },
+                            },
+                          ],
+                        });
+                      }
+                      return;
+                    }
+
+                    // Strict Maps Grounding compliance: NEVER combine google_maps with google_search or JSON response_format
+                    const interaction = await Promise.race([
+                      ai.interactions.create({
+                        model: "gemini-helium",
+                        input: `${query} (användarens nuvarande position är latitud ${locSnap.latitude.toFixed(5)}, longitud ${locSnap.longitude.toFixed(5)}, noggrannhet ca ${Math.round(locSnap.accuracyMeters)} meter).`,
+                        system_instruction:
+                          "Svara tydligt, hjälpsamt och naturligt på svenska anpassat för en blind fotgängare. Ange gatunamn, platsnamn och ungefärligt avstånd i meter eller minuters promenad. Läs aldrig upp råa koordinater eller webbadresser.",
+                        tools: [
+                          {
+                            type: "google_maps",
+                            latitude: locSnap.latitude,
+                            longitude: locSnap.longitude,
+                          },
+                        ],
+                        generation_config: { thinking_level: "low" },
+                        store: false,
+                      }),
+                      new Promise<never>((_, reject) =>
+                        setTimeout(() => reject(new Error("Kartsökning tog för lång tid")), 9000)
+                      ),
+                    ]);
+
+                    // Extract place links and review snippets from google_maps_result steps AND place_citation / url_citation annotations
+                    const placesByUrl = new Map<string, GroundedSourceItem>();
+                    const extractSnippet = (snippets: unknown): string | undefined => {
+                      if (!Array.isArray(snippets) || snippets.length === 0) return undefined;
+                      const first = snippets[0];
+                      if (typeof first === "string") return first.slice(0, 160);
+                      if (first && typeof first === "object") {
+                        const obj = first as Record<string, unknown>;
+                        const txt = obj.text ?? obj.snippet ?? obj.quote ?? obj.content;
+                        if (typeof txt === "string" && txt.trim()) return txt.trim().slice(0, 160);
+                      }
+                      return undefined;
+                    };
+
+                    for (const step of interaction.steps ?? []) {
+                      if (step.type === "google_maps_result") {
+                        for (const res of step.result ?? []) {
+                          for (const place of res.places ?? []) {
+                            if (place.url) {
+                              placesByUrl.set(place.url, {
+                                title: place.name || "Öppna i Google Maps",
+                                url: place.url,
+                                snippet: extractSnippet(place.review_snippets),
+                              });
+                            }
+                          }
+                        }
+                      } else if (step.type === "model_output") {
+                        for (const block of step.content ?? []) {
+                          if (block.type === "text") {
+                            for (const ann of block.annotations ?? []) {
+                              if (
+                                ann.type === "place_citation" &&
+                                ann.url &&
+                                !placesByUrl.has(ann.url)
+                              ) {
+                                placesByUrl.set(ann.url, {
+                                  title: ann.name || "Plats i Google Maps",
+                                  url: ann.url,
+                                  snippet: extractSnippet(ann.review_snippets),
+                                });
+                              } else if (
+                                ann.type === "url_citation" &&
+                                ann.url &&
+                                !placesByUrl.has(ann.url)
+                              ) {
+                                placesByUrl.set(ann.url, {
+                                  title: ann.title || ann.url,
+                                  url: ann.url,
+                                });
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+
+                    const places = Array.from(placesByUrl.values()).slice(0, 6);
+                    if (!closed && places.length > 0) {
+                      sendJson(clientWs, {
+                        type: "grounded_sources",
+                        kind: "maps",
+                        sources: places,
+                      });
+                    }
+                    const answer =
+                      interaction.output_text?.trim() ||
+                      "Jag hittade inga matchande platser precis här i närheten.";
+                    walkSessionManager.logEvent(sid, "server", "tool_find_nearby_places", {
+                      query,
+                      accuracyMeters: Math.round(locSnap.accuracyMeters),
+                      elapsedMs: Date.now() - t0,
+                      placesCount: places.length,
+                    });
+                    if (!closed) {
+                      session?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: callId,
+                            name: callName,
+                            response: {
+                              answer,
+                              gpsAccuracyMeters: Math.round(locSnap.accuracyMeters),
+                              places: places.map((p) => ({
+                                name: p.title,
+                                url: p.url,
+                                ...(p.snippet ? { reviewSnippet: p.snippet } : {}),
+                              })),
+                            },
+                          },
+                        ],
+                      });
+                    }
+                  } catch (err) {
+                    const msg = err instanceof Error ? err.message : "Kartsökfel";
+                    walkSessionManager.logEvent(sid, "server", "tool_find_nearby_places_error", {
+                      query,
+                      error: msg,
+                    });
+                    if (!closed) {
+                      try {
+                        session?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: callId,
+                              name: callName,
+                              response: {
+                                error:
+                                  "Kunde inte hämta kartinformation just nu. Berätta ärligt att platsuppslagningen inte gick att nå för tillfället.",
+                              },
+                            },
+                          ],
+                        });
+                      } catch {
+                        // Ignore if session closing
+                      }
+                    }
+                  }
+                })();
               }
             }
 
@@ -2301,6 +2666,10 @@ self.addEventListener("activate", (event) => {
           localOcrText?: unknown;
           barcodeSummary?: unknown;
           handSummary?: unknown;
+          latitude?: unknown;
+          longitude?: unknown;
+          accuracyMeters?: unknown;
+          headingDeg?: unknown;
           labelSv?: string;
           direction?: string;
           suggestedFreeSide?: string;
@@ -2313,6 +2682,36 @@ self.addEventListener("activate", (event) => {
 
         if (msg.type === "vision_context") {
           cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary);
+          return;
+        }
+
+        if (msg.type === "location_context") {
+          const lat = typeof msg.latitude === "number" ? msg.latitude : NaN;
+          const lon = typeof msg.longitude === "number" ? msg.longitude : NaN;
+          if (
+            Number.isFinite(lat) &&
+            Number.isFinite(lon) &&
+            lat >= -90 &&
+            lat <= 90 &&
+            lon >= -180 &&
+            lon <= 180
+          ) {
+            const acc =
+              typeof msg.accuracyMeters === "number" && Number.isFinite(msg.accuracyMeters)
+                ? Math.max(1, Math.min(10000, msg.accuracyMeters))
+                : 50;
+            const hdg =
+              typeof msg.headingDeg === "number" && Number.isFinite(msg.headingDeg)
+                ? msg.headingDeg
+                : null;
+            latestLocationContext = {
+              latitude: lat,
+              longitude: lon,
+              accuracyMeters: acc,
+              headingDeg: hdg,
+              updatedAt: Date.now(),
+            };
+          }
           return;
         }
 
@@ -2353,10 +2752,12 @@ self.addEventListener("activate", (event) => {
         const recentAfterStopLock = Date.now() - lastYoloAfterStopAt < 1400;
 
         if (msg.type === "start") {
+          cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary);
           const syncInfo = formatDynamicSyncCue(msg.syncContext, "start");
+          const headlineCue = formatRecentHeadlineVisionCue();
           sendTurnPrompt(
             "start",
-            STARTUP_PROMPT + pitchCue + syncInfo.cue,
+            STARTUP_PROMPT + pitchCue + headlineCue + syncInfo.cue,
             {
               pitchDeg: msg.pitchDeg ?? null,
               tempo: syncInfo.tempo,
@@ -2366,11 +2767,13 @@ self.addEventListener("activate", (event) => {
             { ...speedMeta, tempo: syncInfo.tempo }
           );
         } else if (msg.type === "new_room") {
+          cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary);
           if (!isModelSpeaking && !recentAfterStopLock) {
             const syncInfo = formatDynamicSyncCue(msg.syncContext, "new_room", recentCloudUtterances);
+            const headlineCue = formatRecentHeadlineVisionCue();
             sendTurnPrompt(
               "new_room",
-              NEW_ROOM_PROMPT + pitchCue + syncInfo.cue,
+              NEW_ROOM_PROMPT + pitchCue + headlineCue + syncInfo.cue,
               {
                 pitchDeg: msg.pitchDeg ?? null,
                 tempo: syncInfo.tempo,
@@ -2403,11 +2806,13 @@ self.addEventListener("activate", (event) => {
             );
           }
         } else if (msg.type === "turn_view") {
+          cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary);
           if (!isModelSpeaking && !recentAfterStopLock) {
             const syncInfo = formatDynamicSyncCue(msg.syncContext, "turn_view", recentCloudUtterances);
+            const headlineCue = formatRecentHeadlineVisionCue();
             sendTurnPrompt(
               "turn_view",
-              TURN_VIEW_PROMPT + pitchCue + syncInfo.cue,
+              TURN_VIEW_PROMPT + pitchCue + headlineCue + syncInfo.cue,
               {
                 pitchDeg: msg.pitchDeg ?? null,
                 tempo: syncInfo.tempo,

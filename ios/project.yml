@@ -11,8 +11,8 @@ settings:
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-    MARKETING_VERSION: "0.5.9"
-    CURRENT_PROJECT_VERSION: "22"
+    MARKETING_VERSION: "0.6.0"
+    CURRENT_PROJECT_VERSION: "23"
     DEVELOPMENT_TEAM: ""
 
 targets:
@@ -39,8 +39,8 @@ targets:
       properties:
         CFBundleDisplayName: Ledsagare
         CFBundleName: Ledsagare
-        CFBundleShortVersionString: "0.5.9"
-        CFBundleVersion: "22"
+        CFBundleShortVersionString: "0.6.0"
+        CFBundleVersion: "23"
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         UIRequiresFullScreen: true
@@ -51,6 +51,7 @@ targets:
         NSCameraUsageDescription: "Ledsagare använder kameran i realtid för att upptäcka hinder och beskriva omgivningen."
         NSMicrophoneUsageDescription: "Ledsagare använder mikrofonen för röstkommandon och full-duplex samtal."
         NSMotionUsageDescription: "Ledsagare använder rörelsesensorer för att mäta gånghastighet och riktning."
+        NSLocationWhenInUseUsageDescription: "Ledsagare använder din plats för att kunna svara på frågor om väder, gator och platser i närheten."
 
 schemes:
   Ledsagare:
