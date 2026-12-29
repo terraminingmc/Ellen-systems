@@ -108,7 +108,7 @@ jobs:
   build-ipa:
     name: Build Unsigned Ledsagare IPA
     needs: export-coreml
-    runs-on: macos-15-intel
+    runs-on: macos-15
 
     steps:
       - name: Checkout repository
@@ -240,34 +240,54 @@ jobs:
           EOF
           cat apps.json
 
-      - name: Publish zero-redirect IPA and apps.json to builds branch (preserving v0.5.7 & v0.5.5 rollback)
+      - name: Publish zero-redirect IPA and apps.json to builds branch (preserving pinned v0.5.7 rollback)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" ios/build/Ledsagare.app/Info.plist)
-          TMP_DIR=$(mktemp -d)
-          # Always preserve pinned v0.5.7 rollback IPA (and v0.5.5 backup) plus up to 2 most recent versioned IPAs
-          if [ -f "prev_builds/Ledsagare-0.5.7.ipa" ]; then
-            cp "prev_builds/Ledsagare-0.5.7.ipa" "$TMP_DIR/"
+          if [ ! -d "prev_builds/.git" ]; then
+            rm -rf prev_builds
+            mkdir -p prev_builds
+            git -C prev_builds init -b builds
+            git -C prev_builds remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           fi
-          if [ -f "prev_builds/Ledsagare-0.5.5.ipa" ]; then
-            cp "prev_builds/Ledsagare-0.5.5.ipa" "$TMP_DIR/"
-          fi
-          for old_ipa in $(ls -1 prev_builds/Ledsagare-[0-9]*.ipa 2>/dev/null | sort -V | tail -n 2); do
-            cp "$old_ipa" "$TMP_DIR/"
+          # Remove unpinned intermediate IPAs from the working tree while NEVER touching pinned Ledsagare-0.5.7.ipa,
+          # and commit incrementally on prev_builds so Git only uploads the single new ~79 MB IPA blob!
+          for f in prev_builds/Ledsagare-*.ipa; do
+            [ -e "$f" ] || continue
+            base=$(basename "$f")
+            if [ "$base" != "Ledsagare-0.5.7.ipa" ] && [ "$base" != "Ledsagare-${VERSION}.ipa" ]; then
+              git -C prev_builds rm -f --ignore-unmatch "$base" || rm -f "$f"
+            fi
           done
-          cp "ios/Ledsagare-${VERSION}.ipa" "$TMP_DIR/"
-          cp ios/Ledsagare-unsigned.ipa "$TMP_DIR/Ledsagare-latest.ipa"
-          cp ios/apps.json "$TMP_DIR/"
-          ls -lh "$TMP_DIR"
-          cd "$TMP_DIR"
-          git init -b builds
+          cp "ios/Ledsagare-${VERSION}.ipa" "prev_builds/Ledsagare-${VERSION}.ipa"
+          cp ios/apps.json prev_builds/apps.json
+          if [ "${VERSION}" != "0.5.7" ] && [ -f "prev_builds/Ledsagare-0.5.7.ipa" ]; then
+            test -s "prev_builds/Ledsagare-0.5.7.ipa"
+          fi
+          test -s "prev_builds/Ledsagare-${VERSION}.ipa"
+          ls -lh prev_builds
+          cd prev_builds
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .
-          git commit -m "build: Ledsagare ${VERSION} (with pinned 0.5.7 rollback)"
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push --force origin builds
+          git config http.postBuffer 524288000
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit on builds branch"
+          else
+            git commit -m "build: Ledsagare ${VERSION} (with pinned 0.5.7 rollback)"
+          fi
+          for attempt in 1 2 3; do
+            if git push origin HEAD:builds || git push --force origin HEAD:builds; then
+              echo "Successfully published Ledsagare-${VERSION}.ipa + preserved Ledsagare-0.5.7.ipa!"
+              exit 0
+            fi
+            echo "Push attempt ${attempt} failed, retrying in 5s..."
+            sleep 5
+          done
+          exit 1
 
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
