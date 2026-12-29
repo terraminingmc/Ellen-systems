@@ -13,18 +13,18 @@
       "name": "Ledsagare",
       "bundleIdentifier": "se.ledsagare.app",
       "developerName": "Ledsagare",
-      "subtitle": "28-30 FPS Neural Engine reflexvakt + rubrik-regeln + full AI-assistent vid frågor.",
-      "localizedDescription": "Inbyggd iOS-version av Ledsagare med 28-30 FPS YOLO11s reflexvakt på Neural Engine, 16-strålars 3D-käpp, naturlig rubrikläsning och full AI-assistent vid stillastående frågor inklusive väder, webbsök och lokala platser.",
+      "subtitle": "28-30 FPS Neural Engine reflexvakt + stillastående frizon + full AI-assistent med GPS-adress, väder, nyheter och internetsökning.",
+      "localizedDescription": "Inbyggd iOS-version av Ledsagare med 28-30 FPS YOLO11s reflexvakt på Neural Engine, 16-strålars 3D-käpp, stillastående frizon utan falska Stanna, tvåvägs gyro-lutning, ekospärr för högtalare och full AI-assistent med exakt GPS-adress och husnummer, väder, nyheter och internetsökning.",
       "iconURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/main/public/pwa-512x512.png",
       "tintColor": "#22C55E",
       "versions": [
         {
-          "version": "0.6.0",
-          "buildVersion": "23",
-          "date": "2026-12-29T20:16:08Z",
-          "localizedDescription": "Bygge 0.6.0 (23) — Automatisk rubrikläsning + full AI-assistent vid muntliga frågor (tv, tavlor, personer, väder och platser i närheten via GPS) med orörd 28-30 FPS lokal säkerhetsvakt från 0.5.9.",
-          "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.0.ipa",
-          "size": 78881522,
+          "version": "0.6.1",
+          "buildVersion": "24",
+          "date": "2026-12-29T22:22:31Z",
+          "localizedDescription": "Bygge 0.6.1 (24) — Stillastående frizon utan falska Stanna, tvåvägs gyro-lutning upp och ner, ekospärr för högtalare samt blixtsnabb AI-assistent för GPS-gata med husnummer, väder, nyheter, internetsökning och datum på förpackningar.",
+          "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.1.ipa",
+          "size": 78893496,
           "minOSVersion": "16.0"
         },
         {
