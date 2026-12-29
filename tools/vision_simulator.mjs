@@ -2028,7 +2028,136 @@ async function main() {
     console.log(`  Side chair caution (online/offl.): "${sideCautionOnline.action}" / "${sideCautionOffline.spoken}"`);
   }
 
-  console.log(`\n=== SIMULATOR RESULT: ${allPassed ? "ALL 18 SCENARIOS PASSED" : "NEEDS CALIBRATION"} ===`);
+  // Scenario 19: v0.6.1 Standing-Still Safe Zone ("Stillastående frizon") + Two-Way Gyro Tilt + Loudspeaker Self-Echo Shield
+  {
+    // 19A. Standing-Still Safe Zone:
+    // - 1 hand/arm tilt jolt (`recentSteps = 1`) + raised hand (`person`, 1.0m) + static table (`0.9m`) -> stays `.standing`, 0 "Stanna!"
+    // - Rapid vertical gyro tilt (`absPitchRate = 32 deg/s`) blocks false footstep counting completely
+    // - Fast-approaching vehicle (`car`, 1.1m, closing at 0.85 m/s) STILL fires emergency "Stanna!" even while `.standing`
+    // - 2 real rhythmic footsteps (`recentSteps = 2`) toward the table -> enters `.walking` and fires "Stanna!"
+    function evalV061StandingSafeZone({ recentStepCount, pitchRateDps, obstacle }) {
+      const rapidVerticalTilt = Math.abs(pitchRateDps) >= 24.0;
+      const effectiveSteps = rapidVerticalTilt ? 0 : recentStepCount;
+      const gaitPhase = effectiveSteps >= 2 ? "walking" : "standing";
+      const isActivelyWalking = gaitPhase === "walking";
+
+      if (!isActivelyWalking) {
+        // Stationary CASE A: ONLY genuine fast-approaching vehicles (`isVehicle`) can trigger stationary stop!
+        if (obstacle.isVehicle && obstacle.distM <= 1.25 && obstacle.approachSpeedMps >= 0.45) {
+          return { gaitPhase, spoken: "Stanna!" };
+        }
+        return { gaitPhase, spoken: "" };
+      }
+      // Walking CASE B: full obstacle protection active
+      if (obstacle.distM <= 1.35) {
+        return { gaitPhase, spoken: "Stanna!" };
+      }
+      return { gaitPhase, spoken: "" };
+    }
+
+    const oneJoltRaisedHand = evalV061StandingSafeZone({
+      recentStepCount: 1,
+      pitchRateDps: 8,
+      obstacle: { cls: "person", isVehicle: false, distM: 0.95, approachSpeedMps: 0.55 },
+    });
+    const tiltDownMilkCartonTable = evalV061StandingSafeZone({
+      recentStepCount: 1,
+      pitchRateDps: -34, // Tilting phone down toward kitchen table / milk carton
+      obstacle: { cls: "dining table", isVehicle: false, distM: 0.88, approachSpeedMps: 0.40 },
+    });
+    const stationaryApproachingCar = evalV061StandingSafeZone({
+      recentStepCount: 0,
+      pitchRateDps: 0,
+      obstacle: { cls: "car", isVehicle: true, distM: 1.15, approachSpeedMps: 0.90 },
+    });
+    const twoRealStepsTowardTable = evalV061StandingSafeZone({
+      recentStepCount: 2,
+      pitchRateDps: 4,
+      obstacle: { cls: "dining table", isVehicle: false, distM: 0.95, approachSpeedMps: 0.62 },
+    });
+
+    const safeZoneOk =
+      oneJoltRaisedHand.gaitPhase === "standing" &&
+      oneJoltRaisedHand.spoken === "" &&
+      tiltDownMilkCartonTable.gaitPhase === "standing" &&
+      tiltDownMilkCartonTable.spoken === "" &&
+      stationaryApproachingCar.gaitPhase === "standing" &&
+      stationaryApproachingCar.spoken === "Stanna!" &&
+      twoRealStepsTowardTable.gaitPhase === "walking" &&
+      twoRealStepsTowardTable.spoken === "Stanna!";
+
+    // 19B. Symmetric Two-Way Gyro Pitch Exploration (+20° UP and -20° DOWN both increment aimExploreCount after 0.48s hold)
+    function simulateVerticalPitchTilt(targetDeltaDeg) {
+      const dt = 0.02;
+      const startPitch = -16.0;
+      const heldPitch = startPitch + targetDeltaDeg;
+      let baselinePitch = startPitch;
+      let holdSince = 0;
+      let aimExploreCount = 0;
+      for (let t = 0; t <= 1.2; t += dt) {
+        const pitch = t >= 0.15 ? heldPitch : startPitch;
+        if (Math.abs(pitch - baselinePitch) >= 18.0) {
+          if (holdSince === 0) holdSince = t;
+          else if (t - holdSince >= 0.48) {
+            aimExploreCount += 1;
+            baselinePitch = pitch;
+            holdSince = 0;
+          }
+        } else {
+          holdSince = 0;
+        }
+      }
+      return aimExploreCount;
+    }
+    const tiltUpCount = simulateVerticalPitchTilt(+21.0);
+    const tiltDownCount = simulateVerticalPitchTilt(-21.0);
+    const twoWayGyroOk = tiltUpCount === 1 && tiltDownCount === 1;
+
+    // 19C. Loudspeaker Self-Echo Shield (real iPhone 13 mini session ios-20261229-214922 RMS profile:
+    // residual echo = 0.021-0.042 RMS across inter-sentence gaps & 1.8s post-drain; real user voice = 0.110-0.220 RMS)
+    function evalV061LoudspeakerGate(rmsChunks, { inInterSentenceTurnGap = false, secSinceSpeakerDrain = 9.0, vol = 0.45 }) {
+      const effectiveCloudPlaying = inInterSentenceTurnGap;
+      const inPostDrainWindow = !effectiveCloudPlaying && secSinceSpeakerDrain < 1.85;
+      const reqChunks = effectiveCloudPlaying ? (vol >= 0.80 ? 5 : 4) : inPostDrainWindow ? 3 : 2;
+      const openThresh = effectiveCloudPlaying
+        ? (vol >= 0.80 ? 0.165 : 0.105)
+        : inPostDrainWindow
+          ? (vol >= 0.80 ? 0.085 : 0.072)
+          : (vol >= 0.80 ? 0.025 : 0.022);
+      let streak = 0;
+      for (const rms of rmsChunks) {
+        if (rms >= openThresh) {
+          streak += 1;
+          if (streak >= reqChunks) return true;
+        } else {
+          streak = 0;
+        }
+      }
+      return false;
+    }
+    const echoDuringTurnGap = evalV061LoudspeakerGate([0.026, 0.038, 0.042, 0.031, 0.039], { inInterSentenceTurnGap: true });
+    const echoPostDrain = evalV061LoudspeakerGate([0.022, 0.035, 0.041, 0.029], { secSinceSpeakerDrain: 0.75 });
+    const userFollowUpPostDrain = evalV061LoudspeakerGate([0.108, 0.124, 0.136], { secSinceSpeakerDrain: 0.75 });
+    const userNormalQuestion = evalV061LoudspeakerGate([0.084, 0.112], { secSinceSpeakerDrain: 3.5 });
+    const echoShieldOk =
+      echoDuringTurnGap === false &&
+      echoPostDrain === false &&
+      userFollowUpPostDrain === true &&
+      userNormalQuestion === true;
+
+    const v061Pass = safeZoneOk && twoWayGyroOk && echoShieldOk;
+    if (!v061Pass) allPassed = false;
+    console.log(`\n--- [${v061Pass ? "PASS" : "FAIL"}] 19. v0.6.1 Standing-Still Safe Zone + Two-Way Gyro Tilt + Loudspeaker Echo Shield ---`);
+    console.log(
+      `  Safe Zone: 1-jolt+hand="${oneJoltRaisedHand.spoken || "silent"}" (${oneJoltRaisedHand.gaitPhase}) | tiltDownTable="${tiltDownMilkCartonTable.spoken || "silent"}" | fastCar="${stationaryApproachingCar.spoken}" | 2-steps="${twoRealStepsTowardTable.spoken}" (${twoRealStepsTowardTable.gaitPhase})`
+    );
+    console.log(`  Two-Way Gyro Tilt: +21° up=${tiltUpCount}, -21° down=${tiltDownCount}`);
+    console.log(
+      `  Echo Shield (45% vol): turnGapEchoOpened=${echoDuringTurnGap}, postDrainEchoOpened=${echoPostDrain}, postDrainUserVoiceOpened=${userFollowUpPostDrain}, idleUserVoiceOpened=${userNormalQuestion}`
+    );
+  }
+
+  console.log(`\n=== SIMULATOR RESULT: ${allPassed ? "ALL 19 SCENARIOS PASSED" : "NEEDS CALIBRATION"} ===`);
   process.exit(allPassed ? 0 : 1);
 }
 

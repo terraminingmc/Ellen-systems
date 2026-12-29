@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 const LATEST_IPA_URL =
-  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.0.ipa";
+  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.1.ipa";
 
 const ROLLBACK_IPA_URL =
   "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.9.ipa";
@@ -59,7 +59,7 @@ export function CopyHubPage() {
     const ok = await copyTextReliably(LATEST_IPA_URL);
     if (ok) {
       setCopiedSlot("latest");
-      speakStatus("Klart! Länken till Ledsagare version 0.6.0 är kopierad till urklipp.");
+      speakStatus("Klart! Länken till Ledsagare version 0.6.1 är kopierad till urklipp.");
     }
   };
 
@@ -89,10 +89,10 @@ export function CopyHubPage() {
   const statusText = confirmingRollback
     ? "Säkerhetskontroll: Du tryckte på återställning. Ingen länk har kopierats än. Bekräfta nedan om du verkligen vill kopiera den låsta sparade versionen 0.5.9, eller välj Avbryt."
     : copiedSlot === "latest"
-      ? "Länken till Ledsagare 0.6.0 ligger nu i ditt urklipp. Version 0.5.9 ligger kvar låst som din sparade reserv."
+      ? "Länken till Ledsagare 0.6.1 ligger nu i ditt urklipp. Version 0.5.9 ligger kvar låst som din sparade reserv."
       : copiedSlot === "rollback"
         ? "Återställningslänken till den låsta sparade Ledsagare 0.5.9 ligger nu i ditt urklipp."
-        : "Tryck på huvudknappen för att kopiera nya Ledsagare 0.6.0. Version 0.5.9 ligger säkert sparad och låst som skyddad reservversion här nedanför.";
+        : "Tryck på huvudknappen för att kopiera nya Ledsagare 0.6.1. Version 0.5.9 ligger säkert sparad och låst som skyddad reservversion här nedanför.";
 
   return (
     <main className="min-h-dvh bg-black text-white px-5 py-8 flex flex-col gap-6 max-w-xl mx-auto justify-center">
@@ -108,8 +108,8 @@ export function CopyHubPage() {
         className="w-full min-h-32 px-6 py-5 rounded-2xl bg-amber-300 text-black text-2xl font-extrabold text-left active:scale-[0.98]"
       >
         {copiedSlot === "latest" && !confirmingRollback
-          ? "Kopierad! (Ledsagare 0.6.0)"
-          : "Kopiera länk till Ledsagare 0.6.0"}
+          ? "Kopierad! (Ledsagare 0.6.1)"
+          : "Kopiera länk till Ledsagare 0.6.1"}
       </button>
 
       {!confirmingRollback ? (

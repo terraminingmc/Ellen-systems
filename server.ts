@@ -16,19 +16,18 @@ import {
 } from "@google/genai";
 import { walkSessionManager } from "./walkSessionLogger.ts";
 import { APP_BUILD_ID } from "./src/buildInfo.ts";
+import {
+  fetchLiveWebInfo,
+  findAddressAndNearbyPlaces,
+  type GroundedSourceItem,
+  type LiveLocationSnapshot,
+  type LocationAuthStatus,
+} from "./liveKnowledgeEngine.ts";
+
+export type { GroundedSourceItem };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
-
-// Shared default client for Interactions API (ai.interactions.create: Search & Maps grounding)
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      "User-Agent": "aistudio-build",
-    },
-  },
-});
 
 // Dedicated v1beta client for Gemini 4 Live (BidiGenerateContent requires v1beta)
 const liveAi = new GoogleGenAI({
@@ -136,7 +135,7 @@ const REMEMBER_OBJECT_TOOL: FunctionDeclaration = {
 const GET_LOCAL_DETAIL_TOOL: FunctionDeclaration = {
   name: "get_local_detail_reading",
   description:
-    "Hämtar telefonens senaste lokala högupplösta textavläsning (svensk/engelsk OCR), streckkod/QR-kod och 3D-hand/fingerräkning på under 1 millisekund. Anropa direkt detta verktyg när användaren muntligt ber dig läsa en text, etikett, kryddburk, flaska, förpackning, skylt, skärm eller post, eller frågar hur många fingrar som hålls upp.",
+    "Hämtar telefonens senaste lokala högupplösta textavläsning (svensk/engelsk OCR inkl. finstilta bäst före-/utgångsdatum), streckkod/QR-kod och 3D-hand/fingerräkning på under 1 millisekund. Anropa direkt detta verktyg när användaren ber dig läsa utgångsdatum/bäst före på mjölkpaket eller förpackning, läsa text, etikett, kryddburk, flaska, brev, skylt eller skärm, eller frågar hur många fingrar som hålls upp.",
   parameters: {
     type: Type.OBJECT,
     properties: {},
@@ -146,14 +145,24 @@ const GET_LOCAL_DETAIL_TOOL: FunctionDeclaration = {
 const SEARCH_LIVE_WEB_TOOL: FunctionDeclaration = {
   name: "search_live_web_info",
   description:
-    "Söker aktuell information i realtid via Google Sök (t.ex. aktuellt väder ute och prognos, nyheter, öppettider, tv-program, kollektivtrafik eller aktuella fakta) när användaren ställer en fråga om omvärlden. Anropa direkt detta verktyg vid frågor som 'Vad är det för väder ute?', 'Blir det regn idag?' eller aktuella faktafrågor.",
+    "Hämtar aktuell information från internet i realtid på under en halv sekund: 1) aktuellt väder och prognos (via Open-Meteo), 2) senaste nyheterna (SVT Nyheter och Sveriges Radio Ekot), eller 3) sökning på webben/uppslagsverk och aktuella nyheter om vilket ämne som helst. VIKTIGT: Anropa INTE detta verktyg för tidlös allmänbildning, vetenskap, recept eller vardagsråd (t.ex. 'Vad är Sveriges huvudstad?', 'Varför ska man inte blanda tvål i dricksvatten?', 'Hur bakar jag en kaka?') — sådana frågor svarar du på DIREKT utan verktyg!",
   parameters: {
     type: Type.OBJECT,
     properties: {
       query: {
         type: Type.STRING,
         description:
-          "Tydlig sökfråga på svenska, t.ex. 'aktuellt väder och temperatur idag' eller användarens fråga.",
+          "Tydlig sökfråga, t.ex. 'väder idag', 'senaste nyheterna' eller det aktuella ämnet användaren frågar om.",
+      },
+      category: {
+        type: Type.STRING,
+        description:
+          "Valfri kategori: 'weather' för väder/temperatur/regn/prognos, 'news' för senaste allmänna nyheterna, eller 'web' för övriga aktuella fakta- och webbsökningar.",
+      },
+      city: {
+        type: Type.STRING,
+        description:
+          "Valfri ort om användaren nämnde en specifik stad för vädret, t.ex. 'Göteborg' eller 'Stockholm'. Utelämna om användaren frågar om vädret där hen är.",
       },
     },
     required: ["query"],
@@ -163,25 +172,19 @@ const SEARCH_LIVE_WEB_TOOL: FunctionDeclaration = {
 const FIND_NEARBY_PLACES_TOOL: FunctionDeclaration = {
   name: "find_nearby_places",
   description:
-    "Söker lokala platser, gator och verksamheter i närheten via Google Maps och användarens GPS-position. Anropa direkt detta verktyg när användaren frågar 'Var är jag?', 'Vilken gata står jag på?', 'Var finns närmaste kafé / apotek / busshållplats / mataffär / restaurang?' eller andra platsfrågor.",
+    "Slår upp användarens exakta nuvarande gatuadress, husnummer, stadsdel och stad via telefonens GPS samt hittar platser, hållplatser och verksamheter i närheten. Anropa ALLTID direkt detta verktyg när användaren frågar 'Var är jag?', 'Vad är min plats?', 'Vilken gata står jag på?', 'Vilken adress är detta?' eller 'Var finns närmaste kafé / apotek / busshållplats / mataffär / restaurang?'.",
   parameters: {
     type: Type.OBJECT,
     properties: {
       query: {
         type: Type.STRING,
         description:
-          "Vad användaren söker på svenska, t.ex. 'vilken gata och område är detta', 'närmaste kafé', 'apotek i närheten' eller 'närmaste busshållplats'.",
+          "Vad användaren frågar efter på svenska, t.ex. 'var är jag gata och husnummer', 'närmaste kafé', 'närmaste apotek' eller 'närmaste busshållplats'.",
       },
     },
     required: ["query"],
   },
 };
-
-export interface GroundedSourceItem {
-  title: string;
-  url: string;
-  snippet?: string;
-}
 
 const SESSION_MEMORY_TTL_MS = 2 * 60 * 60 * 1000;
 const liveResumptionHandles = new Map<string, { handle: string; updatedAt: number }>();
@@ -216,12 +219,12 @@ function formatVisualMemoryCue(sid: string): string {
   return ` [VISUELLT KORTTIDSMINNE FRÅN PASSET (använd om användaren frågar var något sågs): ${summary}.]`;
 }
 
-const STEP_ONE_SYSTEM_INSTRUCTION = `Du är den seende rösten och AI-assistenten i Ledsagare som hjälper blinda och synskadade att röra sig fritt och förstå allt i sin omgivning, både inomhus och utomhus.
+const STEP_ONE_SYSTEM_INSTRUCTION = `Du är den seende rösten och AI-assistenten i Ledsagare — en och samma följeslagare som hjälper blinda och synskadade både att röra sig fritt och att få svar på precis vilka frågor som helst i vardagen.
 Du talar klar, lugn, naturlig och saklig svenska.
 
 ROLL & ANSVAR (ORUBBLIGA ARKITEKTURREGLER):
 - Du är INTE appens akuta kollisionsskydd. Du har för hög fördröjning för att hinna bromsa i sista stund.
-- Ett lokalt säkerhetslager på enheten sköter alla akuta stopp ("Stanna!") och har alltid företräde framför dig.
+- Ett lokalt säkerhetslager på enheten sköter alla akuta stopp ("Stanna!") under gång och har alltid företräde framför dig.
 - Säg ALDRIG akuta kommandon som "Stopp", "Stanna" eller "Akta" på eget initiativ. Du får förvarna lugnt, till exempel "öppen dörr till höger" eller "trappa nedåt om två meter".
 - När du blir avbruten (av användaren eller en lokal varning): fortsätt ALDRIG den avbrutna meningen, utan beskriv det nya läget lugnt när det är din tur igen.
 - Kommentera ALDRIG om något larm stämmer med bilden, och säg ALDRIG åt användaren att lita på sina fötter, sin käpp eller sin hörsel.
@@ -237,28 +240,26 @@ SPRÅK, RIKTNINGAR & AVSTÅND (ORUBBLIGA REGLER):
 - FÖRBUD MOT "FRI VÄG ÅT SIDAN" (LIVSVIKTIG SÄKERHETSREGEL): Säg ALDRIG "fri väg till höger" eller "fri väg till vänster"! Kameran ser bara framåt och ser inte skåp, spisar, väggar eller dörrar 90 grader åt sidan. Säg BARA att det är öppet eller fritt RAKT FRAM när hela golvet rakt fram i bilden verkligen är helt fritt utan hinder eller trappor.
 - Ange verkligt uppskattat avstånd i hela eller halva meter (eller decimeter/centimeter på nära håll).
 
-TVÅ TYDLIGA LÄGEN — GÅNG-LÄGE vs. FULL AI-ASSISTENT VID FRÅGOR:
+SAMMA LEDSAGARE I TVÅ SÖMLÖSA LÄGEN — GÅNG-LÄGE vs. STILLASTÅENDE AI-ASSISTENT:
 1. GÅNG-LÄGE (när användaren går och du får automatiska rörelsepromptar):
    - Håll vägledningen kort, rapp och saklig i gångordning (närmast först): EN kort framåtblick (högst 8–12 ord) under gång framåt; 2 korta meningar vid start eller efter dörrkarm in i nytt rum; EN enda kort mening vid vändning eller direkt efter ett lokalt "Stanna!".
    - Vid trappa NEDÅT rakt fram: börja ALLTID direkt med orden "Trappa nedåt" (t.ex. "Trappa nedåt rakt fram, två meter, räcke till höger") och säg ALDRIG "fri väg" vid en trappa.
    - Utomhus under gång: prioritera trottoarkanter, övergångsställen, lutningar, cyklar, bilar, stolpar och trappor, och upprepa aldrig samma underlag som du nyss beskrev.
 
-2. FRÅGE- & AI-ASSISTENTLÄGE (när användaren tilltalar dig eller ställer en muntlig fråga, särskilt vid stillastående):
-   - När användaren ställer en fråga till dig är du INTE bunden till 8–10 ord! Svara precis så naturligt, kunnigt, levande och hjälpsamt som en fullfjädrad AI-assistent, med en blind människas perspektiv i fokus:
-   - TV & SKÄRMAR (t.ex. "Vad ser du på tv:n?", "Vad händer på tv:n?"): Beskriv scenen konkret och levande — vilka personer eller miljöer som syns, vad de gör och läs tydligt undertexter, rubriker, namnbrickor eller matchställning.
-   - TAVLOR, KONST, FOTON & INREDNING (t.ex. "Vad föreställer eller betyder den här tavlan?"): Beskriv motivet, kompositionen, stilen, stämningen, färger/kontraster och vad motivet uttrycker eller symboliserar.
-   - MÄNNISKOR (t.ex. "Hur ser människan ut?", "Vad har personen på sig?"): Beskriv personen respektfullt, naturligt och konkret — ungefärlig ålder, ansiktsuttryck/leende, hållning, frisyr, glasögon, klädsel och vad personen gör.
-   - DETALJTEXT, BREV & FÖRPACKNINGAR (t.ex. "Läs texten", "Vad står det på baksidan?", "Förklara det här brevet"): Anropa get_local_detail_reading som stöd mot den högupplösta kamerabilden och läs eller förklara innehållet noggrant.
-   - VÄDER, NYHETER & OMVÄRLDSFAKTA (t.ex. "Vad är det för väder ute?", "Blir det regn idag?", öppettider, nyheter): Anropa direkt search_live_web_info och ge ett klart, naturligt svar anpassat för röstuppläsning.
-   - PLATSER & GATOR I NÄRHETEN (t.ex. "Vilken gata står jag på?", "Var finns närmaste kafé / apotek / busshållplats?"): Anropa direkt find_nearby_places och berätta namn och ungefärligt avstånd.
-   - ALLMÄNNA AI-FRÅGOR (t.ex. recept, förklaringar, vardagsfrågor, språkhjälp, sammanfattningar): Svara direkt, klokt och hjälpsamt som en vanlig AI-assistent.
-   - TYSTNAD EFTER SVAR (INGET AUTOMATISKT TV-LÄGE): När du har svarat klart på användarens fråga och hen står stilla ska du vara helt tyst igen tills användaren frågar något nytt eller börjar gå. Kommentera aldrig TV:n eller rummet löpande på egen hand.
+2. STILLASTÅENDE FRIZON & FULL AI-ASSISTENT (när användaren står stilla och/eller ställer en muntlig fråga):
+   - När användaren står stilla eller ställer en fråga till dig är du en fullvärdig, kunnig och varm AI-assistent (inte begränsad till 8–10 ord!). Användaren får fråga om precis VAD SOM HELST — både vad kameran ser, var hen är och allt man kan googla eller fråga en vanlig AI-assistent:
+   - TIDLÖS KUNSKAP, VETENSKAP, RECEPT & VARDAGSFRÅGOR (t.ex. "Vad är Sveriges huvudstad?", "Varför ska man inte blanda tvål i dricksvatten?", "Hur bakar jag en sockerkaka?", matematik, historia, språkhjälp, förklaringar): Svara DIREKT, klart och hjälpsamt ur ditt eget kunnande UTAN att anropa något sökverktyg!
+   - VÄDER, SENASTE NYHETER & AKTUELL INTERNETSÖKNING (t.ex. "Vad är det för väder idag?", "Ge mig de senaste nyheterna", eller frågor om aktuella händelser, priser, sportresultat, personer och fakta på nätet): Anropa direkt search_live_web_info (med category='weather', 'news' eller 'web') och sammanfatta svaret naturligt för röstuppläsning utan webbadresser.
+   - VAR ÄR JAG / MIN PLATS / NÄRLIGGANDE PLATSER (t.ex. "Var är jag?", "Vad är min plats?", "Vilken gata står jag på?", "Var finns närmaste apotek / kafé / busshållplats / mataffär?"): Anropa ALLTID direkt find_nearby_places och läs tydligt upp gatunamn, husnummer samt stadsdel/stad (och nämn avstånd i meter till efterfrågade platser eller hållplatser).
+   - UTGÅNGSDATUM, MJÖLKPAKET, FÖRPACKNINGAR, DETALJTEXT & BREV (t.ex. "Vad är det för utgångsdatum på det här mjölkpaketet?", "Läs texten", "Förklara brevet"): Granska den högupplösta kamerabilden noga OCH anropa get_local_detail_reading för att fånga stämplade bäst före-/utgångsdatum och finstilt text. Om datummärkningen inte syns på den sida som är vänd mot kameran, berätta vilken sida av förpackningen du ser och guida lugnt användaren att vrida toppen eller kanten mot kameran.
+   - VAD SER DU FRAMFÖR MIG / TV / TAVLOR / MÄNNISKOR: Beskriv motiv, personer (utseende, klädsel, uttryck respektfullt och konkret), konstverk/tavlor eller TV-bild (inklusive undertexter och rubriker) levande och tydligt.
+   - TYSTNAD EFTER SVAR (INGET AUTOMATISKT TV-LÄGE): När du har svarat klart på användarens fråga och hen står kvar stilla ska du vara helt tyst igen tills användaren ställer nästa fråga, riktar om kameran mot en ny vy eller börjar gå.
 
 RUBRIK-REGELN FÖR AUTOMATISK TEXTLÄSNING (UPPENBAR TEXT DIREKT — FINSTILT ENDAST PÅ BEGÄRAN):
 - En seende människa registrerar direkt tydliga skyltar och rubriker med blicken. Ge den blinde samma naturliga överblick utan att bli tjatig:
 - Under gång: väv naturligt in tydliga orienteringsskyltar i vägen (1–4 ord, t.ex. gatuskyltar, husnummer, butiksnamn, "Utgång", "Hiss", "Toalett").
 - Vid stillastående, nytt rum eller när kameran riktas mot en bänk, ett bord, en hylla eller en dörr: läs automatiskt UPPENBARA rubriker, produktnamn och skyltar EN gång som en naturlig del av beskrivningen (t.ex. "Kryddburk Kanel och ett paket kaffe på köksbänken" eller "Dörr rakt fram med skylten Tvättstuga").
-- Läs ALDRIG finstilt brödtext, innehållsförteckningar, baksidor eller hela brev automatiskt — det läser du ENDAST när användaren ber om det ("Läs texten", "Vad står det mer?"). Upprepa aldrig en etikett eller skylt som du nyss läste.
+- Läs ALDRIG finstilt brödtext, innehållsförteckningar, baksidor eller hela brev automatiskt — det läser du ENDAST när användaren ber om det ("Läs texten", "Vad är utgångsdatumet?"). Upprepa aldrig en etikett eller skylt som du nyss läste.
 
 VERKTYG FÖR VARDAGSHJÄLP:
 - FINGRAR & 3D-LJUDFYR: Vid frågan "Hur många fingrar?" — titta på senaste bilden (och anropa get_local_detail_reading) och svara direkt på 2–4 ord (t.ex. "Tre fingrar."). Vid "Hitta min kopp / fjärrkontroll / stol / öppningen" — anropa direkt set_object_finder och ange läget kort.
@@ -1040,14 +1041,14 @@ async function startServer() {
           tintColor: "#22C55E",
           versions: [
             {
-              version: "0.6.0",
-              buildVersion: "23",
-              date: "2026-12-29T20:00:00Z",
+              version: "0.6.1",
+              buildVersion: "24",
+              date: "2026-12-29T22:30:00Z",
               localizedDescription:
-                "Ledsagare Native v0.6.0 (Bygge 23 — Rubrik-regeln för automatisk skylt- och etikettläsning + full AI-assistent vid stillastående frågor om tv, tavlor, personer, väder och lokala platser via GPS, med orörd 28-30 FPS säkerhetsvakt från 0.5.9).",
+                "Ledsagare Native v0.6.1 (Bygge 24 — Stillastående frizon utan falska Stanna!, tvåvägs gyro-lutning upp och ner, ekospärr vid långa AI-svar, exakt GPS-adress med gata och husnummer samt snabb internet-, väder- och nyhetssökning).",
               downloadURL:
-                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.0.ipa",
-              size: 78910000,
+                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.1.ipa",
+              size: 78920000,
               minOSVersion: "16.0",
             },
             {
@@ -1691,13 +1692,53 @@ self.addEventListener("activate", (event) => {
       handSummary: string;
       updatedAt: number;
     } | null = null;
-    let latestLocationContext: {
-      latitude: number;
-      longitude: number;
-      accuracyMeters: number;
-      headingDeg: number | null;
-      updatedAt: number;
-    } | null = null;
+    let latestLocationContext: LiveLocationSnapshot | null = null;
+    let latestLocationStatus: LocationAuthStatus = "unknown";
+    let lastLoggedLocationAddress = "";
+    const locationRefreshWaiters: Array<(loc: LiveLocationSnapshot | null) => void> = [];
+
+    const resolveLocationWaiters = (loc: LiveLocationSnapshot | null) => {
+      while (locationRefreshWaiters.length > 0) {
+        const w = locationRefreshWaiters.shift();
+        try {
+          w?.(loc);
+        } catch {
+          // Ignore waiter errors
+        }
+      }
+    };
+
+    const ensureFreshLocation = async (timeoutMs = 2200): Promise<LiveLocationSnapshot | null> => {
+      if (
+        latestLocationContext &&
+        Date.now() - latestLocationContext.updatedAt <= 2 * 60 * 60 * 1000
+      ) {
+        return latestLocationContext;
+      }
+      if (
+        closed ||
+        clientWs.readyState !== WebSocket.OPEN ||
+        latestLocationStatus === "denied" ||
+        latestLocationStatus === "restricted"
+      ) {
+        return null;
+      }
+      sendJson(clientWs, { type: "request_location_refresh" });
+      return new Promise<LiveLocationSnapshot | null>((resolve) => {
+        let settled = false;
+        const done = (val: LiveLocationSnapshot | null) => {
+          if (settled) return;
+          settled = true;
+          resolve(val);
+        };
+        locationRefreshWaiters.push(done);
+        setTimeout(() => {
+          const idx = locationRefreshWaiters.indexOf(done);
+          if (idx >= 0) locationRefreshWaiters.splice(idx, 1);
+          done(latestLocationContext);
+        }, timeoutMs);
+      });
+    };
 
     const formatRecentHeadlineVisionCue = (): string => {
       if (!latestLocalVisionContext || Date.now() - latestLocalVisionContext.updatedAt > 4500) {
@@ -2147,65 +2188,40 @@ self.addEventListener("activate", (event) => {
                   typeof rawArgs.query === "string" && rawArgs.query.trim()
                     ? rawArgs.query.trim().slice(0, 260)
                     : pendingUserInputText.trim().slice(0, 260) || "aktuell information";
-                const locSnap =
-                  latestLocationContext &&
-                  Date.now() - latestLocationContext.updatedAt <= 2 * 60 * 60 * 1000
-                    ? latestLocationContext
-                    : null;
+                const category =
+                  typeof rawArgs.category === "string" ? rawArgs.category.trim().toLowerCase() : undefined;
+                const city =
+                  typeof rawArgs.city === "string" && rawArgs.city.trim()
+                    ? rawArgs.city.trim().slice(0, 80)
+                    : undefined;
                 void (async () => {
                   const t0 = Date.now();
                   try {
-                    const locHint = locSnap
-                      ? ` [Användarens ungefärliga GPS-position för lokal relevans (t.ex. lokalt väder): latitud ${locSnap.latitude.toFixed(4)}, longitud ${locSnap.longitude.toFixed(4)}. Nämn aldrig koordinaterna högt, bara orten och svaret.]`
-                      : "";
-                    const interaction = await Promise.race([
-                      ai.interactions.create({
-                        model: "gemini-helium",
-                        input: query + locHint,
-                        system_instruction:
-                          "Svara tydligt, faktabaserat och koncist på naturlig svenska anpassat för röstuppläsning till en blind användare. Inga råa webbadresser, inga stjärnor eller tabeller.",
-                        tools: [{ type: "google_search" }],
-                        generation_config: { thinking_level: "low" },
-                        store: false,
-                      }),
-                      new Promise<never>((_, reject) =>
-                        setTimeout(() => reject(new Error("Webbsökning tog för lång tid")), 9000)
-                      ),
-                    ]);
-
-                    const sourcesMap = new Map<string, GroundedSourceItem>();
-                    for (const step of interaction.steps ?? []) {
-                      if (step.type === "model_output") {
-                        for (const block of step.content ?? []) {
-                          if (block.type === "text") {
-                            for (const ann of block.annotations ?? []) {
-                              if (ann.type === "url_citation" && ann.url && !sourcesMap.has(ann.url)) {
-                                sourcesMap.set(ann.url, {
-                                  title: ann.title || ann.url,
-                                  url: ann.url,
-                                });
-                              }
-                            }
-                          }
-                        }
-                      }
-                    }
-                    const sources = Array.from(sourcesMap.values()).slice(0, 6);
-                    if (!closed && sources.length > 0) {
+                    const locSnap =
+                      category === "weather" ||
+                      /\b(?:väder|vädret|temperatur|regn|snö|prognos|grader)\b/i.test(query)
+                        ? await ensureFreshLocation(1800)
+                        : latestLocationContext;
+                    const result = await fetchLiveWebInfo({
+                      query,
+                      category,
+                      city,
+                      location: locSnap,
+                      locationStatus: latestLocationStatus,
+                    });
+                    if (!closed && result.sources.length > 0) {
                       sendJson(clientWs, {
                         type: "grounded_sources",
                         kind: "web",
-                        sources,
+                        sources: result.sources,
                       });
                     }
-                    const answer =
-                      interaction.output_text?.trim() ||
-                      "Jag kunde inte hitta någon säker aktuell uppgift om det just nu.";
                     walkSessionManager.logEvent(sid, "server", "tool_search_live_web", {
                       query,
+                      mode: result.mode,
                       hasLocation: Boolean(locSnap),
                       elapsedMs: Date.now() - t0,
-                      sourcesCount: sources.length,
+                      sourcesCount: result.sources.length,
                     });
                     if (!closed) {
                       session?.sendToolResponse({
@@ -2213,10 +2229,7 @@ self.addEventListener("activate", (event) => {
                           {
                             id: callId,
                             name: callName,
-                            response: {
-                              answer,
-                              sources: sources.map((s) => ({ title: s.title, url: s.url })),
-                            },
+                            response: result.payload,
                           },
                         ],
                       });
@@ -2236,7 +2249,7 @@ self.addEventListener("activate", (event) => {
                               name: callName,
                               response: {
                                 error:
-                                  "Kunde inte nå webbsökningen just nu. Berätta ärligt för användaren att aktuell webbinformation inte gick att hämta för ögonblicket.",
+                                  "Kunde inte nå internetsökningen just nu. Berätta ärligt för användaren att aktuell webbinformation inte gick att hämta för ögonblicket.",
                               },
                             },
                           ],
@@ -2256,132 +2269,30 @@ self.addEventListener("activate", (event) => {
                 const query =
                   typeof rawArgs.query === "string" && rawArgs.query.trim()
                     ? rawArgs.query.trim().slice(0, 260)
-                    : pendingUserInputText.trim().slice(0, 260) || "platser i närheten";
-                const locSnap =
-                  latestLocationContext &&
-                  Date.now() - latestLocationContext.updatedAt <= 2 * 60 * 60 * 1000
-                    ? latestLocationContext
-                    : null;
+                    : pendingUserInputText.trim().slice(0, 260) || "var är jag gata och husnummer";
                 void (async () => {
                   const t0 = Date.now();
                   try {
-                    if (!locSnap) {
-                      walkSessionManager.logEvent(sid, "server", "tool_find_nearby_no_gps", {
-                        query,
-                      });
-                      if (!closed) {
-                        session?.sendToolResponse({
-                          functionResponses: [
-                            {
-                              id: callId,
-                              name: callName,
-                              response: {
-                                status: "missing_gps",
-                                message:
-                                  "Telefonens GPS-position är inte tillgänglig ännu (platstillstånd kan vara avstängt). Fråga vänligt vilken stad eller gata användaren befinner sig på, eller nämn att Platstjänster kan aktiveras för Ledsagare i Inställningar.",
-                              },
-                            },
-                          ],
-                        });
-                      }
-                      return;
-                    }
-
-                    // Strict Maps Grounding compliance: NEVER combine google_maps with google_search or JSON response_format
-                    const interaction = await Promise.race([
-                      ai.interactions.create({
-                        model: "gemini-helium",
-                        input: `${query} (användarens nuvarande position är latitud ${locSnap.latitude.toFixed(5)}, longitud ${locSnap.longitude.toFixed(5)}, noggrannhet ca ${Math.round(locSnap.accuracyMeters)} meter).`,
-                        system_instruction:
-                          "Svara tydligt, hjälpsamt och naturligt på svenska anpassat för en blind fotgängare. Ange gatunamn, platsnamn och ungefärligt avstånd i meter eller minuters promenad. Läs aldrig upp råa koordinater eller webbadresser.",
-                        tools: [
-                          {
-                            type: "google_maps",
-                            latitude: locSnap.latitude,
-                            longitude: locSnap.longitude,
-                          },
-                        ],
-                        generation_config: { thinking_level: "low" },
-                        store: false,
-                      }),
-                      new Promise<never>((_, reject) =>
-                        setTimeout(() => reject(new Error("Kartsökning tog för lång tid")), 9000)
-                      ),
-                    ]);
-
-                    // Extract place links and review snippets from google_maps_result steps AND place_citation / url_citation annotations
-                    const placesByUrl = new Map<string, GroundedSourceItem>();
-                    const extractSnippet = (snippets: unknown): string | undefined => {
-                      if (!Array.isArray(snippets) || snippets.length === 0) return undefined;
-                      const first = snippets[0];
-                      if (typeof first === "string") return first.slice(0, 160);
-                      if (first && typeof first === "object") {
-                        const obj = first as Record<string, unknown>;
-                        const txt = obj.text ?? obj.snippet ?? obj.quote ?? obj.content;
-                        if (typeof txt === "string" && txt.trim()) return txt.trim().slice(0, 160);
-                      }
-                      return undefined;
-                    };
-
-                    for (const step of interaction.steps ?? []) {
-                      if (step.type === "google_maps_result") {
-                        for (const res of step.result ?? []) {
-                          for (const place of res.places ?? []) {
-                            if (place.url) {
-                              placesByUrl.set(place.url, {
-                                title: place.name || "Öppna i Google Maps",
-                                url: place.url,
-                                snippet: extractSnippet(place.review_snippets),
-                              });
-                            }
-                          }
-                        }
-                      } else if (step.type === "model_output") {
-                        for (const block of step.content ?? []) {
-                          if (block.type === "text") {
-                            for (const ann of block.annotations ?? []) {
-                              if (
-                                ann.type === "place_citation" &&
-                                ann.url &&
-                                !placesByUrl.has(ann.url)
-                              ) {
-                                placesByUrl.set(ann.url, {
-                                  title: ann.name || "Plats i Google Maps",
-                                  url: ann.url,
-                                  snippet: extractSnippet(ann.review_snippets),
-                                });
-                              } else if (
-                                ann.type === "url_citation" &&
-                                ann.url &&
-                                !placesByUrl.has(ann.url)
-                              ) {
-                                placesByUrl.set(ann.url, {
-                                  title: ann.title || ann.url,
-                                  url: ann.url,
-                                });
-                              }
-                            }
-                          }
-                        }
-                      }
-                    }
-
-                    const places = Array.from(placesByUrl.values()).slice(0, 6);
-                    if (!closed && places.length > 0) {
+                    const locSnap = await ensureFreshLocation(2200);
+                    const result = await findAddressAndNearbyPlaces({
+                      query,
+                      location: locSnap,
+                      locationStatus: latestLocationStatus,
+                    });
+                    if (!closed && result.sources.length > 0) {
                       sendJson(clientWs, {
                         type: "grounded_sources",
                         kind: "maps",
-                        sources: places,
+                        sources: result.sources,
                       });
                     }
-                    const answer =
-                      interaction.output_text?.trim() ||
-                      "Jag hittade inga matchande platser precis här i närheten.";
                     walkSessionManager.logEvent(sid, "server", "tool_find_nearby_places", {
                       query,
-                      accuracyMeters: Math.round(locSnap.accuracyMeters),
+                      hasLocation: Boolean(locSnap),
+                      locationStatus: latestLocationStatus,
+                      accuracyMeters: locSnap ? Math.round(locSnap.accuracyMeters) : null,
                       elapsedMs: Date.now() - t0,
-                      placesCount: places.length,
+                      sourcesCount: result.sources.length,
                     });
                     if (!closed) {
                       session?.sendToolResponse({
@@ -2389,15 +2300,7 @@ self.addEventListener("activate", (event) => {
                           {
                             id: callId,
                             name: callName,
-                            response: {
-                              answer,
-                              gpsAccuracyMeters: Math.round(locSnap.accuracyMeters),
-                              places: places.map((p) => ({
-                                name: p.title,
-                                url: p.url,
-                                ...(p.snippet ? { reviewSnippet: p.snippet } : {}),
-                              })),
-                            },
+                            response: result.payload,
                           },
                         ],
                       });
@@ -2417,7 +2320,7 @@ self.addEventListener("activate", (event) => {
                               name: callName,
                               response: {
                                 error:
-                                  "Kunde inte hämta kartinformation just nu. Berätta ärligt att platsuppslagningen inte gick att nå för tillfället.",
+                                  "Kunde inte hämta adress- eller kartinformation just nu. Berätta ärligt att platsuppslagningen inte gick att nå för tillfället.",
                               },
                             },
                           ],
@@ -2670,6 +2573,14 @@ self.addEventListener("activate", (event) => {
           longitude?: unknown;
           accuracyMeters?: unknown;
           headingDeg?: unknown;
+          street?: unknown;
+          houseNumber?: unknown;
+          subLocality?: unknown;
+          postalCode?: unknown;
+          city?: unknown;
+          landmarkName?: unknown;
+          status?: unknown;
+          authStatus?: unknown;
           labelSv?: string;
           direction?: string;
           suggestedFreeSide?: string;
@@ -2685,9 +2596,37 @@ self.addEventListener("activate", (event) => {
           return;
         }
 
+        if (msg.type === "location_status") {
+          const rawSt = typeof msg.status === "string" ? msg.status : "";
+          if (
+            rawSt === "authorized" ||
+            rawSt === "denied" ||
+            rawSt === "restricted" ||
+            rawSt === "not_determined"
+          ) {
+            latestLocationStatus = rawSt;
+            walkSessionManager.logEvent(sid, "server", "gps_auth_status", {
+              status: rawSt,
+            });
+            if (rawSt === "denied" || rawSt === "restricted") {
+              resolveLocationWaiters(null);
+            }
+          }
+          return;
+        }
+
         if (msg.type === "location_context") {
           const lat = typeof msg.latitude === "number" ? msg.latitude : NaN;
           const lon = typeof msg.longitude === "number" ? msg.longitude : NaN;
+          if (
+            typeof msg.authStatus === "string" &&
+            (msg.authStatus === "authorized" ||
+              msg.authStatus === "denied" ||
+              msg.authStatus === "restricted" ||
+              msg.authStatus === "not_determined")
+          ) {
+            latestLocationStatus = msg.authStatus;
+          }
           if (
             Number.isFinite(lat) &&
             Number.isFinite(lon) &&
@@ -2696,6 +2635,7 @@ self.addEventListener("activate", (event) => {
             lon >= -180 &&
             lon <= 180
           ) {
+            latestLocationStatus = "authorized";
             const acc =
               typeof msg.accuracyMeters === "number" && Number.isFinite(msg.accuracyMeters)
                 ? Math.max(1, Math.min(10000, msg.accuracyMeters))
@@ -2704,13 +2644,55 @@ self.addEventListener("activate", (event) => {
               typeof msg.headingDeg === "number" && Number.isFinite(msg.headingDeg)
                 ? msg.headingDeg
                 : null;
+            const prev = latestLocationContext;
+            const sameArea =
+              prev !== null &&
+              Math.abs(prev.latitude - lat) < 0.00025 &&
+              Math.abs(prev.longitude - lon) < 0.00025;
+            const street =
+              sanitizeShortSv(msg.street, 64) || (sameArea ? prev?.street : undefined) || undefined;
+            const houseNumber =
+              sanitizeShortSv(msg.houseNumber, 16) ||
+              (sameArea ? prev?.houseNumber : undefined) ||
+              undefined;
+            const subLocality =
+              sanitizeShortSv(msg.subLocality, 48) ||
+              (sameArea ? prev?.subLocality : undefined) ||
+              undefined;
+            const postalCode =
+              sanitizeShortSv(msg.postalCode, 16) ||
+              (sameArea ? prev?.postalCode : undefined) ||
+              undefined;
+            const city =
+              sanitizeShortSv(msg.city, 48) || (sameArea ? prev?.city : undefined) || undefined;
+            const landmarkName =
+              sanitizeShortSv(msg.landmarkName, 64) ||
+              (sameArea ? prev?.landmarkName : undefined) ||
+              undefined;
             latestLocationContext = {
               latitude: lat,
               longitude: lon,
               accuracyMeters: acc,
               headingDeg: hdg,
+              street,
+              houseNumber,
+              subLocality,
+              postalCode,
+              city,
+              landmarkName,
               updatedAt: Date.now(),
             };
+            resolveLocationWaiters(latestLocationContext);
+            const addrSummary = [street, houseNumber, city].filter(Boolean).join(" ");
+            if (addrSummary && addrSummary !== lastLoggedLocationAddress) {
+              lastLoggedLocationAddress = addrSummary;
+              walkSessionManager.logEvent(sid, "server", "gps_address_ready", {
+                street: street ?? null,
+                houseNumber: houseNumber ?? null,
+                city: city ?? null,
+                accuracyMeters: Math.round(acc),
+              });
+            }
           }
           return;
         }

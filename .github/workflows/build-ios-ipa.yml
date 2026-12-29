@@ -232,8 +232,8 @@ jobs:
                 "name": "Ledsagare",
                 "bundleIdentifier": "se.ledsagare.app",
                 "developerName": "Ledsagare",
-                "subtitle": "28-30 FPS Neural Engine reflexvakt + rubrik-regeln + full AI-assistent vid frågor.",
-                "localizedDescription": "Inbyggd iOS-version av Ledsagare med 28-30 FPS YOLO11s reflexvakt på Neural Engine, 16-strålars 3D-käpp, naturlig rubrikläsning och full AI-assistent vid stillastående frågor inklusive väder, webbsök och lokala platser.",
+                "subtitle": "28-30 FPS Neural Engine reflexvakt + stillastående frizon + full AI-assistent med GPS-adress, väder, nyheter och internetsökning.",
+                "localizedDescription": "Inbyggd iOS-version av Ledsagare med 28-30 FPS YOLO11s reflexvakt på Neural Engine, 16-strålars 3D-käpp, stillastående frizon utan falska Stanna, tvåvägs gyro-lutning, ekospärr för högtalare och full AI-assistent med exakt GPS-adress och husnummer, väder, nyheter och internetsökning.",
                 "iconURL": "${ICON_URL}",
                 "tintColor": "#22C55E",
                 "versions": [
@@ -241,7 +241,7 @@ jobs:
                     "version": "${VERSION}",
                     "buildVersion": "${BUILD_VER}",
                     "date": "${RELEASE_DATE}",
-                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — Automatisk rubrikläsning + full AI-assistent vid muntliga frågor (tv, tavlor, personer, väder och platser i närheten via GPS) med orörd 28-30 FPS lokal säkerhetsvakt från 0.5.9.",
+                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — Stillastående frizon utan falska Stanna, tvåvägs gyro-lutning upp och ner, ekospärr för högtalare samt blixtsnabb AI-assistent för GPS-gata med husnummer, väder, nyheter, internetsökning och datum på förpackningar.",
                     "downloadURL": "${IPA_URL}",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"

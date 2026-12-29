@@ -2277,6 +2277,32 @@ export function useStepOneGuide(): StepOneGuideState {
                   : {}),
               }));
             setGroundedSources(cleaned);
+          } else if (msg.type === "request_location_refresh") {
+            if (typeof navigator !== "undefined" && navigator.geolocation) {
+              navigator.geolocation.getCurrentPosition(
+                (pos) => {
+                  const payload = {
+                    latitude: pos.coords.latitude,
+                    longitude: pos.coords.longitude,
+                    accuracyMeters: pos.coords.accuracy || 25,
+                    headingDeg:
+                      typeof pos.coords.heading === "number" && Number.isFinite(pos.coords.heading)
+                        ? pos.coords.heading
+                        : null,
+                  };
+                  latestGeoRef.current = payload;
+                  if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: "location_context", ...payload }));
+                  }
+                },
+                (err) => {
+                  if (ws.readyState === WebSocket.OPEN && err.code === 1) {
+                    ws.send(JSON.stringify({ type: "location_status", status: "denied" }));
+                  }
+                },
+                { enableHighAccuracy: true, maximumAge: 10000, timeout: 2000 }
+              );
+            }
           } else if (msg.type === "turn_complete") {
             if (cloudReplyWatchdogRef.current !== null) {
               window.clearTimeout(cloudReplyWatchdogRef.current);
@@ -2615,7 +2641,7 @@ export function useStepOneGuide(): StepOneGuideState {
               const payload = {
                 latitude: pos.coords.latitude,
                 longitude: pos.coords.longitude,
-                accuracyMeters: pos.coords.accuracy || 50,
+                accuracyMeters: pos.coords.accuracy || 25,
                 headingDeg:
                   typeof pos.coords.heading === "number" && Number.isFinite(pos.coords.heading)
                     ? pos.coords.heading
@@ -2627,10 +2653,18 @@ export function useStepOneGuide(): StepOneGuideState {
                 liveWs.send(JSON.stringify({ type: "location_context", ...payload }));
               }
             },
-            () => {
-              // Optional location context; never blocks local safety
+            (err) => {
+              const liveWs = wsRef.current;
+              if (
+                err.code === 1 &&
+                liveWs &&
+                liveWs.readyState === WebSocket.OPEN &&
+                liveReadyRef.current
+              ) {
+                liveWs.send(JSON.stringify({ type: "location_status", status: "denied" }));
+              }
             },
-            { enableHighAccuracy: false, maximumAge: 60000, timeout: 10000 }
+            { enableHighAccuracy: true, maximumAge: 15000, timeout: 10000 }
           );
         } catch {
           // Ignore if geolocation unavailable

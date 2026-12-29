@@ -589,7 +589,7 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
         textRequest.recognitionLevel = .accurate
         textRequest.usesLanguageCorrection = true
         textRequest.recognitionLanguages = ["sv-SE", "en-US"]
-        textRequest.minimumTextHeight = 0.015
+        textRequest.minimumTextHeight = 0.010
 
         let handRequest = VNDetectHumanHandPoseRequest()
         handRequest.maximumHandCount = 2
@@ -606,12 +606,12 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
             for item in lines {
                 if !uniqueLines.contains(item.text) {
                     uniqueLines.append(item.text)
-                    if uniqueLines.count >= 10 { break }
+                    if uniqueLines.count >= 12 { break }
                 }
             }
             let joined = uniqueLines.joined(separator: ". ")
             if !joined.isEmpty {
-                recognizedText = String(joined.prefix(320))
+                recognizedText = String(joined.prefix(360))
             }
         }
 

@@ -219,13 +219,13 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         cloudRingBuffer.secondsSinceLastSampleRead()
     }
 
-    /// True while Gemini Live cloud voice audio is currently playing or acoustically decaying from the loudspeaker.
-    /// Holds 0.78s at >=75% loudspeaker volume (0.58s at lower volume) so 100%-volume room reverb never triggers self-echo, and 0.12s on headsets.
+    /// True while Gemini Live cloud voice audio is currently playing or bridging brief inter-sentence pauses on the loudspeaker.
+    /// Holds 1.15s at >=75% loudspeaker volume (0.95s below) so multi-sentence AI answers never drop `cloudPlaying` mid-reply, and 0.12s on headsets.
     var isCloudAudioPlaying: Bool {
         if isExternalHeadsetOrGlassesRoute {
             return cloudRingBuffer.isPlayingOrDraining(tailSec: 0.12)
         }
-        let speakerTail = currentOutputVolume >= 0.75 ? 0.78 : 0.58
+        let speakerTail = currentOutputVolume >= 0.75 ? 1.15 : 0.95
         return cloudRingBuffer.isPlayingOrDraining(tailSec: speakerTail)
     }
 

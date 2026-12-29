@@ -170,6 +170,8 @@ final class ObstacleControlLayer {
     private var lastAimOrTurnTriggeredAt: Double = 0
     private var latestHeadingDeg: Double = -1
     private var latestPitchDeg: Double = 0
+    private var prevPitchDeg: Double = -999
+    private var smoothedPitchRateDegPerSec: Double = 0
     private var isCameraAimedForward = true
     private var tiltChangeSince: Double = 0
 
@@ -263,6 +265,8 @@ final class ObstacleControlLayer {
         lastAimOrTurnTriggeredAt = 0
         latestHeadingDeg = -1
         latestPitchDeg = 0
+        prevPitchDeg = -999
+        smoothedPitchRateDegPerSec = 0
         isCameraAimedForward = true
         tiltChangeSince = 0
         latestVisualMotionPercent = 0
@@ -434,6 +438,16 @@ final class ObstacleControlLayer {
         let dtSec = lastMotionTime > 0 ? max(0.005, min(0.08, now - lastMotionTime)) : 0.02
         lastMotionTime = now
 
+        let rawPitchRate: Double
+        if prevPitchDeg > -180.0 {
+            rawPitchRate = max(-360.0, min(360.0, (reading.pitchDeg - prevPitchDeg) / dtSec))
+        } else {
+            rawPitchRate = 0.0
+        }
+        prevPitchDeg = reading.pitchDeg
+        smoothedPitchRateDegPerSec = 0.35 * rawPitchRate + 0.65 * smoothedPitchRateDegPerSec
+        let absPitchRate = abs(smoothedPitchRateDegPerSec)
+
         latestPitchDeg = reading.pitchDeg
         if reading.headingDeg >= 0 {
             latestHeadingDeg = reading.headingDeg
@@ -495,19 +509,17 @@ final class ObstacleControlLayer {
             }
         }
 
-        // Camera-aim exploration pan & horizon-lift detector (v0.5.7):
-        // Lets a blind user stand or walk slowly outdoors/indoors and pan the phone 28°..59° OR lift camera pitch >= 18°
-        // toward the horizon and get an immediate fresh description without needing a full >= 60° U-turn!
+        // Camera-aim exploration pan & symmetric two-way gyro pitch-tilt detector (v0.6.1):
+        // Lets a blind user pan horizontally 28°..59° OR tilt the phone UP or DOWN >= 18° (e.g. down toward a counter/milk carton
+        // or up toward the room/street) and hold steady to get a fresh view description without false walking stops!
         if isCameraAimedForward {
             if lastAimBaselinePitchDeg < -180.0 {
                 lastAimBaselinePitchDeg = latestPitchDeg
-            } else if latestPitchDeg < lastAimBaselinePitchDeg - 4.0 {
-                lastAimBaselinePitchDeg = latestPitchDeg
-                pitchLiftSteadySince = 0
             }
 
             if absYaw >= 12.0 && absYaw <= 280.0 {
                 aimQuietSince = 0
+                pitchLiftSteadySince = 0
                 if (aimAccumDeg > 12.0 && smoothedYawRateDegPerSec < -18.0)
                     || (aimAccumDeg < -12.0 && smoothedYawRateDegPerSec > 18.0) {
                     aimAccumDeg = 0
@@ -528,17 +540,20 @@ final class ObstacleControlLayer {
                     aimQuietSince = 0
                 }
 
-                // Horizon pitch-up scan (e.g. lifting phone from -45° ground tilt up to -20° street view and holding steady)
-                if (latestPitchDeg - lastAimBaselinePitchDeg) >= 18.0 && latestPitchDeg >= -34.0 && absYaw < 14.0 {
+                // Two-way vertical gyro tilt scan: tilting UP >= +18° OR tilting DOWN <= -18° and holding steady for 0.48s
+                let pitchDelta = abs(latestPitchDeg - lastAimBaselinePitchDeg)
+                if pitchDelta >= 18.0 && reading.gravityZRatio < 0.94 && absYaw < 14.0 && absPitchRate < 13.0 {
                     if pitchLiftSteadySince == 0 {
                         pitchLiftSteadySince = now
-                    } else if (now - pitchLiftSteadySince) >= 0.45 && (now - lastAimOrTurnTriggeredAt) >= 3.4 {
+                    } else if (now - pitchLiftSteadySince) >= 0.48 && (now - lastAimOrTurnTriggeredAt) >= 3.4 {
                         aimExploreCount += 1
                         lastAimOrTurnTriggeredAt = now
                         lastAimBaselinePitchDeg = latestPitchDeg
                         pitchLiftSteadySince = 0
                     }
-                } else {
+                } else if absPitchRate >= 13.0 || absYaw >= 14.0 {
+                    pitchLiftSteadySince = 0
+                } else if pitchDelta < 5.0 {
                     pitchLiftSteadySince = 0
                 }
             }
@@ -587,44 +602,58 @@ final class ObstacleControlLayer {
         aimDownWalkSince = 0
 
         // Signed zero-crossing footstep detector (-0.24 / +0.42 m/s²)
-        if vertSmoothMps2 <= stepArmThresholdMps2 {
-            vertStepArmed = true
-        }
-        if vertStepArmed && vertSmoothMps2 >= stepTriggerThresholdMps2 && (now - lastStepTime) >= minStepIntervalSec {
-            let dtStep = now - lastStepTime
-            lastStepTime = now
+        // Suppress hand/arm jolt false steps during rapid vertical camera tilts (>= 24 deg/s) or fast yaw turns (>= 45 deg/s)
+        let alreadyWalking = (currentState == .walking)
+        let activeVerticalTilt = absPitchRate >= 24.0
+        if activeVerticalTilt && !alreadyWalking {
             vertStepArmed = false
-            totalSteps += 1
-            if recentStepTimes.isEmpty || dtStep <= 1.55 {
-                recentStepTimes.append(now)
-            } else {
-                recentStepTimes = [now]
+            depthBarrierStreak = 0
+            depthCautionStreak = 0
+            visualBarrierStreak = 0
+        } else if !activeVerticalTilt && absYaw < 45.0 {
+            if vertSmoothMps2 <= stepArmThresholdMps2 {
+                vertStepArmed = true
+            }
+            if vertStepArmed && vertSmoothMps2 >= stepTriggerThresholdMps2 && (now - lastStepTime) >= minStepIntervalSec {
+                let dtStep = now - lastStepTime
+                lastStepTime = now
+                vertStepArmed = false
+                totalSteps += 1
+                if recentStepTimes.isEmpty || dtStep <= 1.55 {
+                    recentStepTimes.append(now)
+                } else {
+                    recentStepTimes = [now]
+                }
             }
         }
 
         let stepCutoff = now - stepWindowSec
         recentStepTimes.removeAll { $0 < stepCutoff }
 
-        // Determine locomotion state: active 90°/180° turn takes priority over small pivoting shuffle steps!
+        // v0.6.1 Standing-Still Safe Zone ("Stillastående frizon"):
+        // Transitioning from .standing to .walking STRICTLY requires >= 2 real rhythmic footsteps (recentStepTimes.count >= 2).
+        // A single arm bump, hand raise, or phone tilt while standing still NEVER triggers .walking or false "Stanna!" alerts!
         let turningNow = (now - lastTurnTime) <= 0.32
         let inPostTurnSettle = now < postTurnSettleUntil
         let recentStepActive = lastStepTime > 0 && (now - lastStepTime) <= 1.20
-        let alreadyWalking = (currentState == .walking)
 
         let imuWalking = recentStepActive
+            && !activeVerticalTilt
             && (vertEnergyRms >= 0.22 || latestVisualMotionPercent >= 9.0)
-            && (recentStepTimes.count >= 2
-                || (recentStepTimes.count >= 1 && vertEnergyRms >= 0.34 && (latestVisualMotionPercent >= 8.0 || alreadyWalking)))
+            && recentStepTimes.count >= 2
 
-        let energeticWalk = vertEnergyRms >= 0.44 && latestVisualMotionPercent >= 8.5
+        let energeticWalk = alreadyWalking
+            && !activeVerticalTilt
+            && recentStepTimes.count >= 2
+            && vertEnergyRms >= 0.44
+            && latestVisualMotionPercent >= 8.5
 
         let realWalkNow = !turningNow && (imuWalking || energeticWalk)
         if realWalkNow {
             lastRealWalkTime = now
         }
 
-        // v0.5.7: Non-recursive 1.10s bridge between steps so cautious blind walkers shuffling slowly toward doors/stairs
-        // NEVER drop to 0.0 m/s mid-stride and reset safety streaks!
+        // Non-recursive 1.10s bridge between strides once ALREADY walking (>= 2 footsteps taken) so slow walkers stay protected mid-stride
         let stepBridgeWalking = alreadyWalking && !turningNow && !inPostTurnSettle && lastRealWalkTime > 0 && (now - lastRealWalkTime) <= 1.10
         let walkingNow = !turningNow && (realWalkNow || stepBridgeWalking)
 
@@ -1005,10 +1034,13 @@ final class ObstacleControlLayer {
             let maxStopMeters = obs.isVehicle ? 3.8 : (obs.isMovingClass ? 1.9 : 1.55)
             let maxCautionMeters = obs.isVehicle ? 4.8 : (obs.isMovingClass ? 3.5 : 2.30)
 
-            // CASE A: STANDING STILL OR TURNING
+            // CASE A: STANDING-STILL SAFE ZONE ("STILLASTÅENDE FRIZON") OR TURNING
+            // While standing still, the user can talk freely with Ledsagare, tilt the camera up/down, or hold up fingers/packages
+            // without YOLO ever yelling "Stanna!" on furniture, tables, walls, doors, or a raised hand ("person").
+            // Only a genuine fast-approaching vehicle/cyclist (`obs.isVehicle`) can trigger an emergency warning while stationary!
             if !isActivelyWalking {
                 mem.cautionStreak = 0
-                if !inStopCorridor {
+                if !inStopCorridor || !obs.isVehicle {
                     mem.stopStreak = 0
                     trackMemory[obs.trackId] = mem
                     continue
@@ -1016,33 +1048,22 @@ final class ObstacleControlLayer {
 
                 if mem.stopWarnedAt > 0 {
                     let sinceStop = now - mem.stopWarnedAt
-                    if !obs.isMovingClass || sinceStop < 4.5 || obs.scale < mem.warnedScale * 1.28 {
+                    if sinceStop < 4.5 || obs.scale < mem.warnedScale * 1.28 {
                         trackMemory[obs.trackId] = mem
                         continue
                     }
                 }
 
-                let movingActorApproaching = obs.isMovingClass
-                    && obs.confidence >= (obs.className == "person" ? 0.70 : 0.54)
+                let fastVehicleApproaching = obs.isVehicle
+                    && obs.confidence >= 0.54
                     && obs.consecutiveFrames >= 4
-                    && effectiveDistM <= (obs.isVehicle ? 3.2 : 2.2)
-                    && opticalTtc <= 1.8
-                    && obs.totalGrowth >= 1.25
-                    && (bh >= 0.32 || area >= 0.14)
-
-                let softStepOpticalApproach = !obs.isMovingClass
-                    && !doorTooFarIn3DForHardStop
-                    && !isTurning
-                    && !inStartupGrace
-                    && vertEnergyRms >= 0.22
-                    && latestVisualMotionPercent >= 10.0
-                    && obs.consecutiveFrames >= 3
-                    && effectiveDistM <= 1.20
-                    && (opticalTtc <= 1.65 || (effectiveDistM <= 0.90 && obs.totalGrowth >= 1.15))
-                    && area <= 0.85
+                    && effectiveDistM <= 3.2
+                    && opticalTtc <= 1.6
+                    && obs.totalGrowth >= 1.28
+                    && (bh >= 0.28 || area >= 0.12)
 
                 let fastBypass = obs.isVehicle && opticalTtc <= 1.2
-                if (canFireStop || fastBypass) && (movingActorApproaching || softStepOpticalApproach) {
+                if (canFireStop || fastBypass) && fastVehicleApproaching {
                     mem.stopStreak += 1
                     if mem.stopStreak >= 2 {
                         let ttcVal = min(opticalTtc, 1.5)

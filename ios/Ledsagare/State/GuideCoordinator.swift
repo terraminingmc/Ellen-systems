@@ -22,6 +22,8 @@ private final class CrossLayerSyncState {
     private var latestLiveJpeg: Data?
     private var latestObstacles: [YoloObstacle] = []
     private var cloudTurnTranscript = ""
+    private var cloudTurnSpeakingActive = false
+    private var lastCloudTurnEndedAt: Double = 0
     private var latestCameraFrameAt: Double = 0
     private var isUserStationary = true
 
@@ -42,6 +44,8 @@ private final class CrossLayerSyncState {
         sessionStartedAt = now
         localAlertLockUntil = 0
         lastCloudAudioTime = 0
+        cloudTurnSpeakingActive = false
+        lastCloudTurnEndedAt = 0
         awaitingCloudReplyUntil = 0
         // Seed prompt timestamps to `now` so walk_ahead NEVER fires prematurely during startup!
         lastCloudPromptSentAt = now
@@ -69,6 +73,7 @@ private final class CrossLayerSyncState {
     func markSessionStopped() {
         lock.lock()
         isSessionRunning = false
+        cloudTurnSpeakingActive = false
         awaitingCloudReplyUntil = 0
         stopAfterPromptGeneration &+= 1
         isUserStationary = true
@@ -88,11 +93,18 @@ private final class CrossLayerSyncState {
         lock.unlock()
     }
 
+    func isUserActivelySpeakingQuestion(now: Double = CACurrentMediaTime()) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return micGateOpen || now < forcedDictationUntil || (micLastVoiceAt > 0 && (now - micLastVoiceAt) < 1.25)
+    }
+
     func markLocalPreempt(lockSeconds: Double, now: Double = CACurrentMediaTime()) {
         lock.lock()
         localAlertLockUntil = max(localAlertLockUntil, now + lockSeconds)
         lastStopEventAt = now
         awaitingCloudReplyUntil = 0
+        cloudTurnSpeakingActive = false
         stopAfterPromptGeneration &+= 1
         cloudTurnTranscript = ""
         micGateOpen = false
@@ -110,6 +122,7 @@ private final class CrossLayerSyncState {
         lock.lock()
         awaitingCloudReplyUntil = 0
         lastCloudAudioTime = 0
+        cloudTurnSpeakingActive = false
         cloudTurnTranscript = ""
         micBargeInStreak = 0
         micPostCloudOpenStreak = 0
@@ -167,6 +180,7 @@ private final class CrossLayerSyncState {
         defer { lock.unlock() }
         guard isSessionRunning, now >= localAlertLockUntil else { return false }
         lastCloudAudioTime = now
+        cloudTurnSpeakingActive = true
         awaitingCloudReplyUntil = 0
         return true
     }
@@ -178,18 +192,22 @@ private final class CrossLayerSyncState {
         return cloudTurnTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func flushCloudTranscript() -> String {
+    func flushCloudTranscript(now: Double = CACurrentMediaTime()) -> String {
         lock.lock()
         defer { lock.unlock() }
         awaitingCloudReplyUntil = 0
+        cloudTurnSpeakingActive = false
+        lastCloudTurnEndedAt = now
         let result = cloudTurnTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         cloudTurnTranscript = ""
         return result
     }
 
-    func clearCloudTranscript() {
+    func clearCloudTranscript(now: Double = CACurrentMediaTime()) {
         lock.lock()
         awaitingCloudReplyUntil = 0
+        cloudTurnSpeakingActive = false
+        lastCloudTurnEndedAt = now
         cloudTurnTranscript = ""
         lock.unlock()
     }
@@ -269,11 +287,13 @@ private final class CrossLayerSyncState {
             return .sendAudio([pcmChunk])
         }
 
-        // Priority B: True Full-Duplex Barge-In while Gemini Live is actively playing out of the speaker/headset:
+        // Priority B: True Full-Duplex Barge-In while Gemini Live is actively playing OR mid-turn between sentences on loudspeaker:
         // On external headset/smart glasses: effortless low threshold (0.024).
-        // On built-in iPhone loudspeaker: scale threshold with volume (0.22 at >=80% vol, 0.165 below) across 500ms
-        // so Gemini's own 100%-volume loudspeaker voice can NEVER barge-in on itself!
-        if cloudPlaying {
+        // On built-in iPhone loudspeaker: keep active across up to 2.2s inter-sentence streaming gaps during long AI answers
+        // and require 0.165-0.22 RMS across 5 chunks so Gemini's own loudspeaker voice (measured 0.021-0.042 RMS on iPhone 13 mini) NEVER barges in on itself!
+        let cloudTurnStillActive = cloudTurnSpeakingActive && lastCloudAudioTime > 0 && (now - lastCloudAudioTime) < 2.2
+        let effectiveCloudPlaying = cloudPlaying || (!externalHeadsetOrGlasses && cloudTurnStillActive)
+        if effectiveCloudPlaying {
             micPostCloudOpenStreak = 0
             micAwaitingReplyStreak = 0
             let bargeThreshold: Float = externalHeadsetOrGlasses ? 0.024 : (speakerVolume >= 0.80 ? 0.22 : 0.165)
@@ -285,6 +305,7 @@ private final class CrossLayerSyncState {
                     micGateOpen = true
                     micLastVoiceAt = now
                     micBargeInStreak = 0
+                    cloudTurnSpeakingActive = false
                     awaitingCloudReplyUntil = 0
                     let burst = micPreRollChunks
                     micPreRollChunks.removeAll(keepingCapacity: true)
@@ -301,16 +322,18 @@ private final class CrossLayerSyncState {
 
         micBargeInStreak = 0
 
-        // Priority C: Post-playback room-reverb protection using REAL speaker ring-buffer drain time
-        let postDrainGuardSec: Double = externalHeadsetOrGlasses ? 0.0 : (voiceProcActive ? 1.05 : 1.35)
-        let inPostSpeakerReverbWindow = postDrainGuardSec > 0 && sinceCloudPlaybackDrained < postDrainGuardSec
+        // Priority C: Post-playback room-reverb & AEC decay shield (calibrated on real iPhone 13 mini session ios-20261229-214922:
+        // residual loudspeaker bleed = 0.021-0.042 RMS, real user voice = 0.104-0.230 RMS -> 0.072/0.085 threshold across 3 chunks blocks 100% of echo!).
+        let postDrainGuardSec: Double = externalHeadsetOrGlasses ? 0.0 : (voiceProcActive ? 1.85 : 2.15)
+        let sinceTurnEnd = lastCloudTurnEndedAt > 0 ? (now - lastCloudTurnEndedAt) : 99.0
+        let inPostSpeakerReverbWindow = postDrainGuardSec > 0 && (sinceCloudPlaybackDrained < postDrainGuardSec || sinceTurnEnd < 1.65)
         if inPostSpeakerReverbWindow && !micGateOpen {
             micAwaitingReplyStreak = 0
-            let elevatedThreshold: Float = speakerVolume >= 0.80 ? 0.038 : 0.030
+            let elevatedThreshold: Float = speakerVolume >= 0.80 ? 0.085 : 0.072
             if rms >= elevatedThreshold {
                 micPostCloudOpenStreak += 1
                 pushPreRollLocked(pcmChunk)
-                if micPostCloudOpenStreak >= 2 {
+                if micPostCloudOpenStreak >= 3 {
                     micPostCloudOpenStreak = 0
                     awaitingCloudReplyUntil = 0
                     micGateOpen = true
@@ -329,9 +352,6 @@ private final class CrossLayerSyncState {
         micPostCloudOpenStreak = 0
 
         // Priority D: Outgoing-prompt outdoor footstep / wind shield!
-        // While waiting for Gemini's first audio packet after a proactive walk_ahead / turn_view / new_room prompt,
-        // block low-energy crunching snow footsteps & wind (rms ~0.020-0.045) from opening the mic and stalling Gemini VAD for 4+ seconds,
-        // while allowing deliberate user speech (rms >= 0.068 on speaker, >= 0.026 on headset) across 2 chunks!
         if !micGateOpen && now < awaitingCloudReplyUntil {
             let awaitingVoiceThreshold: Float = externalHeadsetOrGlasses ? 0.026 : 0.068
             if rms >= awaitingVoiceThreshold {
@@ -355,8 +375,8 @@ private final class CrossLayerSyncState {
         }
         micAwaitingReplyStreak = 0
 
-        // When standing still (outside post-speaker reverb & awaiting-reply shields), make calm indoor conversational questions effortless (0.015 vs 0.019 walking)
-        let openThreshold: Float = externalHeadsetOrGlasses ? 0.014 : (isUserStationary ? 0.015 : 0.019)
+        // Normal conversational voice threshold (0.022 stationary / 0.025 walking on built-in loudspeaker blocks 0.016-0.021 residual speaker noise; 0.014 on headset)
+        let openThreshold: Float = externalHeadsetOrGlasses ? 0.014 : (isUserStationary ? 0.022 : 0.025)
         if rms >= openThreshold {
             let openingNow = !micGateOpen
             micGateOpen = true
@@ -467,6 +487,7 @@ final class GuideCoordinator: ObservableObject {
     private var lastFinderPingAt: Double = 0
     private var lastFinderHapticAt: Double = 0
     private var finderReachedStreak: Int = 0
+    private var lastLoggedGpsSummary: String = ""
     private var foregroundObserver: NSObjectProtocol?
 
     init() {
@@ -1032,13 +1053,30 @@ final class GuideCoordinator: ObservableObject {
         let live = self.liveClient
         let control = self.controlLayer
 
-        locationProvider.onLocationUpdate = { lat, lon, acc, heading in
-            live.sendLocationContext(
-                latitude: lat,
-                longitude: lon,
-                accuracyMeters: acc,
-                headingDeg: heading
-            )
+        locationProvider.onAuthorizationStatus = { [weak self] status in
+            live.sendLocationStatus(status)
+            DispatchQueue.main.async {
+                self?.metrics.recordEvent("gps_auth", detail: status)
+            }
+        }
+
+        locationProvider.onLocationSnapshot = { [weak self] snapshot in
+            live.sendLocationContext(snapshot)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let addrParts = [snapshot.street, snapshot.houseNumber, snapshot.city].compactMap { $0 }
+                let summary = addrParts.isEmpty
+                    ? String(format: "fix_acc=%.0fm", snapshot.accuracyMeters)
+                    : "\(addrParts.joined(separator: " ")) (±\(Int(snapshot.accuracyMeters.rounded()))m)"
+                if summary != self.lastLoggedGpsSummary {
+                    self.lastLoggedGpsSummary = summary
+                    self.metrics.recordEvent("gps_fix", detail: String(summary.prefix(80)))
+                }
+            }
+        }
+
+        liveClient.onRequestLocationRefresh = { [weak self] in
+            self?.locationProvider.requestImmediateFix()
         }
 
         liveClient.onStatusChange = { [weak self] status in
@@ -1374,14 +1412,18 @@ final class GuideCoordinator: ObservableObject {
                         "turn_completed",
                         detail: String(format: "%.0f° (%@)", abs(estimate.lastCompletedTurnDeg), dirWord)
                     )
-                    self.scheduleTurnViewPrompt()
+                    if !self.shared.isUserActivelySpeakingQuestion() {
+                        self.scheduleTurnViewPrompt()
+                    }
                 } else if estimate.aimExploreCount > self.lastHandledAimExploreCount {
                     self.lastHandledAimExploreCount = estimate.aimExploreCount
                     self.metrics.recordEvent(
                         "aim_explore",
                         detail: String(format: "pitch=%.0f° v=%.2f", estimate.pitchDeg, estimate.walkingSpeedMps)
                     )
-                    self.scheduleAimExplorePrompt()
+                    if !self.shared.isUserActivelySpeakingQuestion() {
+                        self.scheduleAimExplorePrompt()
+                    }
                 }
                 // Stream sharp 768px frames when stationary/slow (watching TV, counting fingers, reading), 576px when briskly walking
                 self.cameraSession.highDetailLiveStream = (estimate.state != .walking || estimate.walkingSpeedMps < 1.05)
@@ -1459,7 +1501,14 @@ final class GuideCoordinator: ObservableObject {
             }
 
             if decision.shouldSpeakNow, let msg = decision.spokenMessage {
-                let currentWalkSpeed = control.currentMotionEstimate().walkingSpeedMps
+                let motionNow = control.currentMotionEstimate()
+                let currentWalkSpeed = motionNow.walkingSpeedMps
+                let isStationaryNow = (motionNow.state != .walking || currentWalkSpeed < 0.22)
+                let isVehicleHazard = ["Bil", "Buss", "Lastbil", "Motorcykel", "Cykel", "Tåg"].contains(decision.obstacleLabelSv ?? "")
+                // Double safety belt: never let a non-vehicle stop interrupt the user's voice question while standing still!
+                if isStationaryNow && !isVehicleHazard && shared.isUserActivelySpeakingQuestion(now: tDecisionStart) {
+                    return
+                }
                 let stereoPan = DuplexAudioEngine.panForDirectionSv(decision.directionSv)
                 if decision.level == .acuteStop {
                     let isShortStop = (msg == "Stanna!")

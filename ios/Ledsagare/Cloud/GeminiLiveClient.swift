@@ -50,6 +50,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var lastVideoSentAt: Double = 0
     private var turnsCompletedCount = 0
     private var latestLocationPayload: [String: Any]?
+    private var latestLocationStatusPayload: [String: Any]?
 
     // Callbacks (dispatched on background `queue` unless noted; callers hop to main/audio queue as needed)
     var onStatusChange: ((String) -> Void)?
@@ -63,6 +64,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     var onBookmarkCaptured: ((String) -> Void)?
     var onGoAway: (() -> Void)?
     var onToolCall: ((String, String, [String: Any]) -> Void)?
+    var onRequestLocationRefresh: (() -> Void)?
     var onDiagnostic: ((String, String) -> Void)?
 
     init(baseWsUrl: String = "wss://remix-ledsagare-1-1-2361.ai.studio/live") {
@@ -212,24 +214,53 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    /// Streams passive CoreLocation GPS coordinates to `/live` for local weather & Google Maps nearby-place queries.
-    func sendLocationContext(
-        latitude: Double,
-        longitude: Double,
-        accuracyMeters: Double,
-        headingDeg: Double?
-    ) {
-        guard latitude.isFinite, longitude.isFinite else { return }
+    /// Streams CoreLocation authorization status (`authorized`, `denied`, `restricted`, `not_determined`) to `/live`.
+    func sendLocationStatus(_ status: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let payload: [String: Any] = [
+                "type": "location_status",
+                "status": status
+            ]
+            self.latestLocationStatusPayload = payload
+            if self.isReady {
+                self.sendJsonLocked(payload)
+            }
+        }
+    }
+
+    /// Streams high-accuracy CoreLocation GPS + native Swedish `CLGeocoder` street & house number to `/live`.
+    func sendLocationContext(_ snapshot: LocationFixSnapshot) {
+        guard snapshot.latitude.isFinite, snapshot.longitude.isFinite else { return }
         queue.async { [weak self] in
             guard let self else { return }
             var payload: [String: Any] = [
                 "type": "location_context",
-                "latitude": (latitude * 100_000).rounded() / 100_000,
-                "longitude": (longitude * 100_000).rounded() / 100_000,
-                "accuracyMeters": accuracyMeters.rounded()
+                "latitude": (snapshot.latitude * 1_000_000).rounded() / 1_000_000,
+                "longitude": (snapshot.longitude * 1_000_000).rounded() / 1_000_000,
+                "accuracyMeters": snapshot.accuracyMeters.rounded(),
+                "authStatus": snapshot.authStatus
             ]
-            if let h = headingDeg, h.isFinite, h >= 0 {
+            if let h = snapshot.headingDeg, h.isFinite, h >= 0 {
                 payload["headingDeg"] = h.rounded()
+            }
+            if let street = snapshot.street, !street.isEmpty {
+                payload["street"] = street
+            }
+            if let houseNumber = snapshot.houseNumber, !houseNumber.isEmpty {
+                payload["houseNumber"] = houseNumber
+            }
+            if let subLocality = snapshot.subLocality, !subLocality.isEmpty {
+                payload["subLocality"] = subLocality
+            }
+            if let postalCode = snapshot.postalCode, !postalCode.isEmpty {
+                payload["postalCode"] = postalCode
+            }
+            if let city = snapshot.city, !city.isEmpty {
+                payload["city"] = city
+            }
+            if let landmarkName = snapshot.landmarkName, !landmarkName.isEmpty {
+                payload["landmarkName"] = landmarkName
             }
             self.latestLocationPayload = payload
             if self.isReady {
@@ -339,12 +370,18 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         case "ready":
             isReady = true
             reconnectBackoffStep = 0
+            if let locStatus = latestLocationStatusPayload {
+                sendJsonLocked(locStatus)
+            }
             if let loc = latestLocationPayload {
                 sendJsonLocked(loc)
             }
             onStatusChange?("Ansluten")
             onDiagnostic?("live_ready", isReconnectAttempt ? "reconnected" : "initial")
             onReady?(isReconnectAttempt)
+
+        case "request_location_refresh":
+            onRequestLocationRefresh?()
 
         case "interrupted":
             onInterrupted?()
