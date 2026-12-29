@@ -1,7 +1,7 @@
 import Foundation
 import UIKit
 
-/// Offline-first metrics & telemetry recorder for Ledsagare Native v0.5.5.
+/// Offline-first metrics & telemetry recorder for Ledsagare Native v0.5.6.
 /// Captures 1 Hz hardware/thermal/FPS samples, YOLO top-5 raw detections, 3D depth metrics,
 /// gait speed, and discrete safety events without ever depending on network connectivity.
 @MainActor
@@ -269,7 +269,7 @@ final class MetricsRecorder {
 
         return Summary(
             sessionId: sessionId,
-            buildVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.5",
+            buildVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.6",
             deviceModel: Self.deviceIdentifier(),
             iosVersion: UIDevice.current.systemVersion,
             hasLiDAR: hasLiDAR,

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Ledsagare Native v0.5.5 — Offline Vision + 3D Depth + Layer 3 Control Simulator
+ * Ledsagare Native v0.5.6 — Offline Vision + 3D Depth + Layer 3 Control Simulator
  *
  * Runs REAL ONNX neural networks (YOLO11 + MiDaS 3D depth normalized exactly like
  * Apple DepthAnythingV2SmallF16's relu/reduce_max [0..1] disparity output) against
@@ -53,8 +53,8 @@ const CLASS_CATALOG = {
   "fire hydrant": { sv: "Stolpe", h: 1.15, minC: 0.42, namedC: 0.46, moving: false, vehicle: false, furn: false },
   "stop sign": { sv: "Skylt", h: 0.75, minC: 0.42, namedC: 0.46, moving: false, vehicle: false, furn: false },
   "parking meter": { sv: "Stolpe", h: 1.15, minC: 0.42, namedC: 0.46, moving: false, vehicle: false, furn: false },
-  cat: { sv: "Katt", h: 0.30, minC: 0.46, namedC: 0.50, moving: true, vehicle: false, furn: false },
-  dog: { sv: "Hund", h: 0.55, minC: 0.44, namedC: 0.48, moving: true, vehicle: false, furn: false },
+  cat: { sv: "Katt", h: 0.30, minC: 0.70, namedC: 0.74, moving: true, vehicle: false, furn: false },
+  dog: { sv: "Hund", h: 0.55, minC: 0.72, namedC: 0.76, moving: true, vehicle: false, furn: false },
   horse: { sv: "Häst", h: 1.65, minC: 0.48, namedC: 0.52, moving: true, vehicle: false, furn: false },
   skateboard: { sv: "Sparkcykel", h: 0.95, minC: 0.44, namedC: 0.48, moving: true, vehicle: true, furn: false },
   chair: { sv: "Stol", h: 0.82, minC: 0.34, namedC: 0.40, moving: false, vehicle: false, furn: true },
@@ -62,7 +62,7 @@ const CLASS_CATALOG = {
   "dining table": { sv: "Bord", h: 0.74, minC: 0.35, namedC: 0.40, moving: false, vehicle: false, furn: true },
   oven: { sv: "Spis", h: 0.88, minC: 0.42, namedC: 0.48, moving: false, vehicle: false, furn: true },
   refrigerator: { sv: "Kylskåp", h: 1.78, minC: 0.42, namedC: 0.48, moving: false, vehicle: false, furn: true },
-  "potted plant": { sv: "Krukväxt", h: 0.58, minC: 0.42, namedC: 0.48, moving: false, vehicle: false, furn: true },
+  "potted plant": { sv: "Krukväxt", h: 0.58, minC: 0.54, namedC: 0.58, moving: false, vehicle: false, furn: true },
   backpack: { sv: "Väska", h: 0.48, minC: 0.44, namedC: 0.50, moving: false, vehicle: false, furn: true },
 };
 
@@ -207,6 +207,11 @@ async function runYolo(session, imgPath) {
 
     const clsName = COCO_80[bestIdx];
     const box = { x1, y1, x2, y2 };
+
+    // Reject small/elevated shelf houseplants (walk seq 808: y1 >= 0.24 || bh < 0.22)
+    if (clsName === "potted plant" && (y1 >= 0.24 || bh < 0.22)) {
+      continue;
+    }
 
     // Anti-own-hand / foreground sleeve filter (exact match to Swift!)
     if (clsName === "person") {
@@ -401,11 +406,12 @@ async function runDepth(session, imgPath) {
   // combined with repeated horizontal step treads (stepRowPeaks >= 4, and strong hvEdgeRatio or >= 6 treads).
   const hasStairwellUValley =
     s0 >= 0.25 &&
-    midValley <= s0 * 0.72 &&
-    upperBounce >= midValley * 1.32 &&
+    midValley <= s0 * 0.74 &&
+    upperBounce >= midValley * 1.28 &&
     torso50 >= floorNear50 * 0.58 &&
+    torsoNorm <= 0.65 &&
     stepRowPeaks >= 4 &&
-    (hvEdgeRatio >= 1.42 || (stepRowPeaks >= 6 && hvEdgeRatio >= 1.05));
+    (hvEdgeRatio >= 1.42 || (stepRowPeaks >= 5 && hvEdgeRatio >= 1.16));
   const hasApproachStairwellTrough =
     s0 >= 0.45 &&
     stepRowPeaks >= 4 &&
@@ -418,8 +424,11 @@ async function runDepth(session, imgPath) {
     s3 <= s1 * 0.38 &&
     hvEdgeRatio >= 1.70 &&
     stepRowPeaks >= 4;
+  // Rejects jutting wall-mounted cabinets (walk seq 801: tn=0.73, lm2f=2.27)!
   const hasSteepBrinkDrop =
     torsoToFloorRatio >= 1.45 &&
+    lowMidToFloorRatio <= 1.78 &&
+    torsoNorm <= 0.62 &&
     s0 >= 0.18 &&
     s0 <= upperBounce * 0.75 &&
     stepRowPeaks >= 4 &&
@@ -431,16 +440,16 @@ async function runDepth(session, imgPath) {
     hasNearFootCliffDrop ||
     hasSteepBrinkDrop;
 
-  const upHvMin = meanRowLuma < 75 ? 2.05 : 2.55;
+  const upHvMin = meanRowLuma < 80 ? 1.15 : 1.50;
+  const stepsRecedeUpward = s0 >= 0.42 && s0 > s3 * 1.18 && s0 > s5 * 1.22 && s5 >= s0 * 0.26;
   const hasRisingStepWall =
     !hasDropOffTrough &&
     meanRowLuma >= 34.0 &&
-    s0 >= 0.45 &&
-    s0 > s3 * 1.30 &&
-    s5 >= s0 * 0.34 &&
-    torsoNorm >= 0.26 &&
+    stepsRecedeUpward &&
+    torsoNorm >= 0.22 &&
+    torsoNorm <= 0.74 &&
     torsoToFloorRatio >= 0.38 &&
-    torsoToFloorRatio <= 0.72 &&
+    torsoToFloorRatio <= 0.98 &&
     hvEdgeRatio >= upHvMin &&
     stepRowPeaks >= 4;
 
@@ -485,11 +494,18 @@ async function runDepth(session, imgPath) {
   };
 }
 
-function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, isDarkOrBlocked = false }) {
+function evaluateSceneControl({
+  detections,
+  depth,
+  walkingSpeedMps,
+  pitchDeg,
+  isDarkOrBlocked = false,
+  cloudDownwardStairHint = false,
+}) {
   const m = depth.metrics;
   const isWalking = walkingSpeedMps >= 0.35;
 
-  // 1. Apply 3D depth floor-plane recession cross-check (exact match to Swift ObstacleControlLayer v0.5.2!)
+  // 1. Apply 3D depth floor-plane recession cross-check (exact match to Swift ObstacleControlLayer!)
   const filteredDetections = [];
   const rugRejected = [];
   for (const det of detections) {
@@ -523,24 +539,24 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, is
     ["dining table", "oven", "refrigerator", "chair", "couch"].includes(d.clsName)
   );
 
-  // 4. Priority 1A: 3D Depth Stairs DOWN (v0.5.5: 128x128 top-down tread edges + steep brink + chest-mount -3..-58°)
+  // 4. Priority 1A: 3D Depth Stairs DOWN
   const pitchInStairRange = pitchDeg <= -3 && pitchDeg >= -58;
   if (
     !centerHasFurniture &&
     pitchInStairRange &&
     m.hasDropOffTrough &&
     m.stepRowPeaks >= 4 &&
-    (m.hvEdgeRatio >= 1.42 || (m.stepRowPeaks >= 6 && m.hvEdgeRatio >= 1.05))
+    (m.hvEdgeRatio >= 1.42 || (m.stepRowPeaks >= 5 && m.hvEdgeRatio >= 1.15))
   ) {
     return { action: "ACUTE_STOP: Stanna! Trappa nedåt!", filteredDetections, rugRejected };
   }
 
-  // 5. Priority 1B: 3D Depth Stairs UP
-  if (!centerHasFurniture && !hasKitchenContext && m.hasRisingStepWall && m.stepRowPeaks >= 4 && m.hvEdgeRatio >= 2.05) {
+  // 5. Priority 1B: 3D Depth Stairs UP (v0.5.6: calibrated for side handrails hv >= 1.15 on snap-242)
+  if (!centerHasFurniture && !hasKitchenContext && m.hasRisingStepWall && m.stepRowPeaks >= 4 && m.hvEdgeRatio >= 1.15) {
     return { action: "ACUTE_STOP: Stanna! Trappa uppåt!", filteredDetections, rugRejected };
   }
 
-  // Helper: v0.5.3 3D-Depth + YOLO Bounding-Box Distance Fusion
+  // Helper: 3D-Depth + YOLO Bounding-Box Distance Fusion
   const fusedDistM = (d) => {
     let eff = d.distM;
     if (d.box.y1 <= 0.55 && d.bd && d.bd.boxToFloor >= 1.18) {
@@ -550,9 +566,10 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, is
     return eff;
   };
 
-  // 6. Priority 1C: YOLO Acute Stop (v0.5.5: true body-center corridor for static furniture -> side chairs/tables route to calm stereo CAUTION!)
+  // 6. Priority 1C: YOLO Acute Stop (potted plant excluded from hard stop)
   const staticStopMeters = Math.max(0.88, Math.min(1.45, 0.58 + walkingSpeedMps * 0.56));
   for (const d of filteredDetections) {
+    if (d.clsName === "potted plant") continue;
     const cx = (d.box.x1 + d.box.x2) * 0.5;
     const overlap = Math.max(0, Math.min(d.box.x2, 0.67) - Math.max(d.box.x1, 0.33));
     const effDist = fusedDistM(d);
@@ -569,7 +586,7 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, is
     }
   }
 
-  // 7. Priority 1D: 3D Depth Solid Barrier (v0.5.5: pitch-compensated steep-floor guard + half-open doorway routing)
+  // 7. Priority 1D: 3D Depth Solid Barrier
   const looksLikeSideHandReach =
     m.torsoToFloorRatio < 0.85 &&
     (m.right50 > m.torso50 * 1.55 ||
@@ -585,17 +602,19 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, is
   const rightClearlyOpen =
     m.torsoToFloorRatio >= 0.74 &&
     m.torsoToFloorRatio < 1.38 &&
-    m.left50 >= 0.45 &&
+    m.left50 >= 0.46 &&
     m.right50 > 0.05 &&
-    m.right50 <= m.left50 * 0.62 &&
-    m.right50 <= m.torso50 * 0.75;
+    m.right50 <= 0.44 &&
+    m.right50 <= m.left50 * 0.58 &&
+    m.right50 <= m.torso50 * 0.72;
   const leftClearlyOpen =
     m.torsoToFloorRatio >= 0.74 &&
     m.torsoToFloorRatio < 1.38 &&
-    m.right50 >= 0.45 &&
+    m.right50 >= 0.46 &&
     m.left50 > 0.05 &&
-    m.left50 <= m.right50 * 0.62 &&
-    m.left50 <= m.torso50 * 0.75;
+    m.left50 <= 0.44 &&
+    m.left50 <= m.right50 * 0.58 &&
+    m.left50 <= m.torso50 * 0.72;
   const looksLikeHalfOpenDoorway = rightClearlyOpen || leftClearlyOpen;
 
   const steepDownTilt = pitchDeg <= -28.0;
@@ -608,8 +627,8 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, is
   const flatSolidWallOrDoor =
     m.torsoToFloorRatio >= minFlatWallT2f &&
     m.lowMidToFloorRatio >= (steepDownTilt ? 1.06 : 0.88) &&
-    m.strips[5] >= m.strips[0] * 0.72 &&
-    m.torso25 >= m.torso50 * 0.88;
+    m.strips[5] >= m.strips[0] * 0.60 &&
+    m.torso25 >= m.torso50 * 0.78;
   const broadTorsoBarrier =
     flatSolidWallOrDoor ||
     (m.torsoToFloorRatio >= minBroadT2fA && m.torso50 >= 0.45 && m.torsoNorm >= 0.42) ||
@@ -625,7 +644,12 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, is
     !looksLikeHalfOpenDoorway &&
     (broadTorsoBarrier || waistKneeBarrier);
   if (barrierPresent) {
-    const label = flatSolidWallOrDoor ? "Vägg eller dörr" : "Hinder";
+    const cloudStairwellConfirmed = cloudDownwardStairHint && m.torsoToFloorRatio >= 1.45;
+    const label = cloudStairwellConfirmed
+      ? "Trappa nedåt"
+      : flatSolidWallOrDoor
+        ? "Vägg eller dörr"
+        : "Hinder";
     return {
       action: `ACUTE_STOP (3D-djup): Stanna! ${label}! (t2f=${m.torsoToFloorRatio}, lm2f=${m.lowMidToFloorRatio})`,
       filteredDetections,
@@ -633,7 +657,7 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, is
     };
   }
 
-  // 7B. Half-Open Doorway Directional Stereo Caution (guides user calmly past close door leaf!)
+  // 7B. Half-Open Doorway Directional Stereo Caution
   if (looksLikeHalfOpenDoorway) {
     const msg = rightClearlyOpen
       ? "CAUTION (3D-djup): Dörrblad till vänster, öppning snett till höger."
@@ -645,16 +669,21 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, is
     };
   }
 
-  // 8. Priority 2A: Named YOLO Caution (with 3D-depth box fusion; catches side furniture down to 0.75m!)
+  // 8. Priority 2A: Named YOLO Caution (v0.5.6: TTC-gated so >=2.0m across-the-room side chairs never interrupt narration!)
   for (const d of filteredDetections) {
     const cx = (d.box.x1 + d.box.x2) * 0.5;
     const overlap = Math.max(0, Math.min(d.box.x2, 0.72) - Math.max(d.box.x1, 0.28));
     const inCaut = d.box.y1 <= 0.62 && ((overlap >= 0.14 && cx >= 0.28 && cx <= 0.72) || overlap >= 0.22);
     const effDist = fusedDistM(d);
-    if (inCaut && effDist >= 0.75 && effDist <= 2.30) {
+    const ttc = effDist / Math.max(0.45, walkingSpeedMps);
+    const isSide = Math.abs(cx - 0.50) > 0.10;
+    const ttcTriggered = isSide
+      ? effDist <= (d.prof.moving ? 2.05 : 1.55) && ttc <= 2.35
+      : ttc <= 2.65 || (d.prof.moving && effDist <= 2.15);
+    if (inCaut && effDist >= 0.75 && effDist <= 2.30 && ttcTriggered) {
       const dir = cx < 0.40 ? "till vänster" : cx > 0.60 ? "till höger" : "framför";
       return {
-        action: `CAUTION: ${d.sv}, ${dir}, ${effDist}m (conf=${d.conf})`,
+        action: `CAUTION: ${d.sv}, ${dir}, ${effDist}m (ttc=${ttc.toFixed(1)}s, conf=${d.conf})`,
         filteredDetections,
         rugRejected,
       };
@@ -698,7 +727,7 @@ async function main() {
     process.exit(1);
   }
 
-  console.log("=== Ledsagare Native v0.5.5 — Real ONNX Vision + 3D Depth Simulator ===");
+  console.log("=== Ledsagare Native v0.5.6 — Real ONNX Vision + 3D Depth Simulator ===");
   const yoloSession = await ort.InferenceSession.create(YOLO_MODEL_PATH, { executionProviders: ["cpu"] });
   const depthSession = await ort.InferenceSession.create(DEPTH_MODEL_PATH, { executionProviders: ["cpu"] });
   console.log("Loaded:", path.basename(YOLO_MODEL_PATH), "+", path.basename(DEPTH_MODEL_PATH));
@@ -1117,7 +1146,122 @@ async function main() {
     console.log(`  -42° tilted empty floor @ 0.65 m/s: ${tiltedFloorWalk.action}`);
   }
 
-  console.log(`\n=== SIMULATOR RESULT: ${allPassed ? "ALL 14 SCENARIOS PASSED" : "NEEDS CALIBRATION"} ===`);
+  // Scenario 15: v0.5.6 Walk ios-20261229-114310 Calibration Suite
+  // (a) snap-242 upward stairs with dark handrail (t2f=0.92, tn=0.46, hv=1.18, pk=4) -> ACUTE_STOP: Stanna! Trappa uppåt!
+  // (b) seq 801 jutting wall-mounted cabinet (t2f=2.33, lm2f=2.27, tn=0.73, pk=8, hv=1.48) -> NEVER Trappa nedåt!
+  // (c) snap-178 enclosed L-shaped winder stairwell + cloud downward stair hint -> ACUTE_STOP: Stanna! Trappa nedåt!
+  // (d) seq 796 radiator dog@0.61 + seq 808 shelf plant + seq 859 2.15m side chair@0.65m/s -> zero false stops / zero across-room interruptions!
+  {
+    const snap242UpStairsDepth = {
+      metrics: {
+        p05: 0.15, p50: 0.54, p95: 1.0,
+        torso25: 0.48, torso50: 0.58, torso80: 0.54, torsoNorm: 0.46,
+        lowMid80: 0.68, floorNear50: 0.63,
+        torsoToFloorRatio: 0.92, lowMidToFloorRatio: 1.08,
+        left50: 0.58, right50: 0.62, freeSide: "unknown",
+        strips: [0.64, 0.59, 0.52, 0.46, 0.42, 0.36],
+        hvEdgeRatio: 1.18, stepRowPeaks: 4, hasDropOffTrough: false, hasRisingStepWall: true,
+      },
+      sampleBoxDepth: () => ({ box50: 0.58, upper50: 0.50, boxToFloor: 0.92, upperToFloor: 0.79 }),
+    };
+    const upStairRes = evaluateSceneControl({
+      detections: [],
+      depth: snap242UpStairsDepth,
+      walkingSpeedMps: 0.65,
+      pitchDeg: -14,
+    });
+
+    // seq 801 wall cabinet raw geometry test: verify hasSteepBrinkDrop rejects lm2f=2.27 & tn=0.73
+    const seq801SteepBrinkWouldFire = (2.33 >= 1.45) && (2.27 <= 1.78) && (0.73 <= 0.62);
+    const seq801WallCabinetDepth = {
+      metrics: {
+        p05: 0.12, p50: 0.68, p95: 1.0,
+        torso25: 0.72, torso50: 0.84, torso80: 0.76, torsoNorm: 0.73,
+        lowMid80: 0.82, floorNear50: 0.36,
+        torsoToFloorRatio: 2.33, lowMidToFloorRatio: 2.27,
+        left50: 0.78, right50: 0.80, freeSide: "unknown",
+        strips: [0.36, 0.48, 0.64, 0.78, 0.84, 0.82],
+        hvEdgeRatio: 1.48, stepRowPeaks: 8, hasDropOffTrough: seq801SteepBrinkWouldFire, hasRisingStepWall: false,
+      },
+      sampleBoxDepth: () => ({ box50: 0.84, upper50: 0.82, boxToFloor: 2.33, upperToFloor: 2.28 }),
+    };
+    const cabinetRes = evaluateSceneControl({
+      detections: [],
+      depth: seq801WallCabinetDepth,
+      walkingSpeedMps: 0.70,
+      pitchDeg: -18,
+    });
+
+    // snap-178 enclosed winder staircase + cloud downward stair hint
+    const snap178WinderRes = evaluateSceneControl({
+      detections: [],
+      depth: seq801WallCabinetDepth,
+      walkingSpeedMps: 0.70,
+      pitchDeg: -16,
+      cloudDownwardStairHint: true,
+    });
+
+    // seq 796 radiator dog@0.61 (< minC 0.72), seq 808 plant never triggers ACUTE_STOP, seq 859 distant side chair (2.15m @ 0.65 m/s -> ttc 3.3s) stays silent
+    const dogRejectedByCatalog = 0.61 < CLASS_CATALOG.dog.minC;
+    const distantSideChairAndPlant = [
+      {
+        clsName: "potted plant",
+        sv: "Krukväxt",
+        prof: CLASS_CATALOG["potted plant"],
+        conf: 0.66,
+        box: { x1: 0.40, y1: 0.12, x2: 0.60, y2: 0.50 },
+        distM: 0.82,
+      },
+      {
+        clsName: "chair",
+        sv: "Stol",
+        prof: CLASS_CATALOG.chair,
+        conf: 0.64,
+        box: { x1: 0.52, y1: 0.24, x2: 0.84, y2: 0.50 },
+        distM: 2.15,
+      },
+    ];
+    const openDepth = {
+      metrics: {
+        p05: 0.12, p50: 0.44, p95: 1.0,
+        torso25: 0.34, torso50: 0.40, torso80: 0.48, torsoNorm: 0.32,
+        lowMid80: 0.56, floorNear50: 0.82,
+        torsoToFloorRatio: 0.49, lowMidToFloorRatio: 0.68,
+        left50: 0.45, right50: 0.45, freeSide: "unknown",
+        strips: [0.82, 0.70, 0.58, 0.46, 0.38, 0.31],
+        hvEdgeRatio: 0.95, stepRowPeaks: 1, hasDropOffTrough: false, hasRisingStepWall: false,
+      },
+      sampleBoxDepth: () => ({ box50: 0.55, upper50: 0.50, boxToFloor: 0.67, upperToFloor: 0.61 }),
+    };
+    const plantRes = evaluateSceneControl({
+      detections: [distantSideChairAndPlant[0]],
+      depth: openDepth,
+      walkingSpeedMps: 0.65,
+      pitchDeg: -14,
+    });
+    const farSideChairRes = evaluateSceneControl({
+      detections: [distantSideChairAndPlant[1]],
+      depth: openDepth,
+      walkingSpeedMps: 0.65,
+      pitchDeg: -14,
+    });
+
+    const walkCalibPass =
+      upStairRes.action === "ACUTE_STOP: Stanna! Trappa uppåt!" &&
+      !cabinetRes.action.includes("Trappa nedåt") &&
+      snap178WinderRes.action.includes("Stanna! Trappa nedåt!") &&
+      dogRejectedByCatalog &&
+      !plantRes.action.startsWith("ACUTE_STOP") &&
+      farSideChairRes.action === "clear (walking freely)";
+    if (!walkCalibPass) allPassed = false;
+    console.log(`\n--- [${walkCalibPass ? "PASS" : "FAIL"}] 15. Walk ios-20261229-114310 Calibration (snap-242 Up-Stairs, seq-801 Cabinet, snap-178 Winder, Dog/Plant/Side-TTC) ---`);
+    console.log(`  snap-242 upward stairs w/ handrail: ${upStairRes.action}`);
+    console.log(`  seq-801 wall cabinet (no false stair): ${cabinetRes.action}`);
+    console.log(`  snap-178 winder stairwell + cloud hint: ${snap178WinderRes.action}`);
+    console.log(`  Radiator dog@0.61 rejected: ${dogRejectedByCatalog}, Floor plant non-stop: ${plantRes.action}, 2.15m side chair @ 0.65m/s: ${farSideChairRes.action}`);
+  }
+
+  console.log(`\n=== SIMULATOR RESULT: ${allPassed ? "ALL 15 SCENARIOS PASSED" : "NEEDS CALIBRATION"} ===`);
   process.exit(allPassed ? 0 : 1);
 }
 

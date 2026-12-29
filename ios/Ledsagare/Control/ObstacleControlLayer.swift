@@ -129,10 +129,10 @@ final class ObstacleControlLayer {
     private let minStepIntervalSec: Double = 0.335
     private let stepWindowSec: Double = 3.2
 
-    // Global audio pacing
+    // Global audio pacing (v0.5.6: protects Gemini Live room descriptions from rapid side-furniture interruptions)
     private let globalStopCooldownSec: Double = 3.2
-    private let postStopCautionGraceSec: Double = 4.2
-    private let globalCautionCooldownSec: Double = 3.0
+    private let postStopCautionGraceSec: Double = 4.8
+    private let globalCautionCooldownSec: Double = 4.6
     private let startupStaticGraceSec: Double = 1.6
 
     private let lock = NSLock()
@@ -204,6 +204,7 @@ final class ObstacleControlLayer {
     private var darkRoomStreak = 0
     private var brightRoomStreak = 0
     private var lastAutoTorchChangedAt: Double = 0
+    private var recentCloudDownwardStairHintUntil: Double = 0
 
     // Per-track hysteresis & anti-repeat state
     private var sessionStartTime: Double = 0
@@ -278,6 +279,7 @@ final class ObstacleControlLayer {
         darkRoomStreak = 0
         brightRoomStreak = 0
         lastAutoTorchChangedAt = 0
+        recentCloudDownwardStairHintUntil = 0
         sessionStartTime = CACurrentMediaTime()
         trackMemory.removeAll(keepingCapacity: true)
         lastStoppedStaticRegion = nil
@@ -286,6 +288,15 @@ final class ObstacleControlLayer {
         lastWarningLabelSv = nil
         lastWarningDirectionEn = "center"
         lastWarningAt = 0
+    }
+
+    /// Records a 4.5s semantic hint when Layer 1 confirms a downward staircase right ahead,
+    /// allowing enclosed L-shaped winder stairwells (walk snap-178) to speak "Stanna! Trappa nedåt!" with 3-pulse stair haptics
+    /// while keeping the stop trigger itself 100% local and offline.
+    func noteCloudDownwardStairHint(now: Double = CACurrentMediaTime()) {
+        lock.lock()
+        recentCloudDownwardStairHintUntil = now + 4.5
+        lock.unlock()
     }
 
     /// Compact 3D depth telemetry readout for full diagnostic visibility.
@@ -355,7 +366,7 @@ final class ObstacleControlLayer {
         if let dm = latestDepth, (now - latestDepthTime) <= 2.3 {
             if dm.hasDropOffTrough && dm.stepRowPeaks >= 4 {
                 ctx["depthHint"] = "möjlig nivåskillnad eller trappa nedåt nära framför"
-            } else if dm.hasRisingStepWall && dm.stepRowPeaks >= 4 && dm.hvEdgeRatio >= 2.0 {
+            } else if dm.hasRisingStepWall && dm.stepRowPeaks >= 4 && dm.hvEdgeRatio >= 1.15 {
                 ctx["depthHint"] = "trappa uppåt nära framför"
             } else if dm.torsoToFloorRatio >= 0.85 && dm.lowMidToFloorRatio >= 0.88 {
                 ctx["depthHint"] = "vägg, dörr eller stort hinder nära rakt fram"
@@ -923,18 +934,31 @@ final class ObstacleControlLayer {
             let effStopTtc = obs.isMovingClass ? movingStopTtcEnter : staticStopTtcEnter
             let effStopMeters = obs.isMovingClass ? movingStopMetersEnter : staticStopMetersEnter
             let clearlyApproaching = expRate >= 0.05 || obs.totalGrowth >= 1.06 || effectiveDistM <= effStopMeters
+            let canBeAcuteStop = obs.className != "plant"
 
-            let inStopZone = inStopCorridor
+            let inStopZone = canBeAcuteStop
+                && inStopCorridor
                 && effectiveDistM <= maxStopMeters
                 && clearlyApproaching
                 && (fusedTtc <= effStopTtc || effectiveDistM <= effStopMeters)
+
+            let isSideCaution = abs(cx - (0.50 + turnShift)) > 0.10
+            let cautionTtcTriggered: Bool
+            if isSideCaution {
+                // Side furniture ("till vänster" / "till höger") only warns when genuinely passing close (<= 1.55 m & TTC <= 2.35s),
+                // eliminating 2.0–2.3 m across-the-room chatter that interrupted Gemini Live room narration.
+                let maxSideMeters = obs.isMovingClass ? 2.05 : 1.55
+                cautionTtcTriggered = effectiveDistM <= maxSideMeters && fusedTtc <= 2.35
+            } else {
+                cautionTtcTriggered = fusedTtc <= cautionTtcEnter || (obs.isMovingClass && effectiveDistM <= 2.15)
+            }
 
             let inCautionZone = !inStopZone
                 && inCautionCorridor
                 && !inStartupGrace
                 && effectiveDistM <= maxCautionMeters
                 && effectiveDistM >= 0.75
-                && (fusedTtc <= cautionTtcEnter || effectiveDistM <= min(2.15, cautionMetersEnter))
+                && cautionTtcTriggered
 
             let overlapsRecentStaticStop: Bool
             if !obs.isMovingClass, let prevRegion = lastStoppedStaticRegion, (now - prevRegion.at) <= 8.0 {
@@ -1189,7 +1213,7 @@ final class ObstacleControlLayer {
             && pitchInStairRange
             && dm.hasDropOffTrough
             && dm.stepRowPeaks >= 4
-            && (dm.hvEdgeRatio >= 1.42 || (dm.stepRowPeaks >= 6 && dm.hvEdgeRatio >= 1.05))
+            && (dm.hvEdgeRatio >= 1.42 || (dm.stepRowPeaks >= 5 && dm.hvEdgeRatio >= 1.15))
 
         if isActivelyWalking && dropCondition {
             depthDropStreak += 1
@@ -1233,12 +1257,12 @@ final class ObstacleControlLayer {
             return (dec, nil, false)
         }
 
-        // 1B: Upward stairs (strictly rejects kitchen counters, tables, sinks & appliances)
+        // 1B: Upward stairs (calibrated on walk snap-242 with side handrail hv >= 1.15; strictly rejects dressers, counters & appliances)
         let upCondition = !centerHasFurniture
             && !hasRecentKitchenContext
             && dm.hasRisingStepWall
             && dm.stepRowPeaks >= 4
-            && dm.hvEdgeRatio >= 2.05
+            && dm.hvEdgeRatio >= 1.15
             && latestPitchDeg >= -38.0
 
         if isActivelyWalking && upCondition {
@@ -1333,21 +1357,22 @@ final class ObstacleControlLayer {
         let s0 = dm.strips.first ?? 0
         let s5 = dm.strips.last ?? 0
 
-        // Half-open doorway detection (verified on walk snap-239): one side is the angled door leaf/jamb
-        // while the opposite side opens deep into the next room/corridor (<= 0.66 * torso50 and <= 0.66 * opposite side).
-        // Guides user calmly with stereo CAUTION ("Dörrpost till vänster/höger") instead of false "Stanna! Vägg eller dörr!".
+        // Half-open doorway detection (verified on walk snap-239, snap-252, snap-260): one side is the angled door leaf/jamb
+        // while the opposite side genuinely opens deep into the next room/corridor (<= 0.44 normalized disparity).
         let rightOpensPastDoorLeaf = dm.torsoToFloorRatio >= 0.74
             && dm.torsoToFloorRatio < 1.38
-            && dm.left50 >= 0.45
+            && dm.left50 >= 0.46
             && dm.right50 > 0.05
-            && dm.right50 <= dm.torso50 * 0.75
-            && dm.right50 <= dm.left50 * 0.62
+            && dm.right50 <= 0.44
+            && dm.right50 <= dm.torso50 * 0.72
+            && dm.right50 <= dm.left50 * 0.58
         let leftOpensPastDoorLeaf = dm.torsoToFloorRatio >= 0.74
             && dm.torsoToFloorRatio < 1.38
-            && dm.right50 >= 0.45
+            && dm.right50 >= 0.46
             && dm.left50 > 0.05
-            && dm.left50 <= dm.torso50 * 0.75
-            && dm.left50 <= dm.right50 * 0.62
+            && dm.left50 <= 0.44
+            && dm.left50 <= dm.torso50 * 0.72
+            && dm.left50 <= dm.right50 * 0.58
         let looksLikeHalfOpenDoorway = rightOpensPastDoorLeaf || leftOpensPastDoorLeaf
 
         // Pitch-compensated 3D floor-vs-wall thresholds:
@@ -1365,8 +1390,8 @@ final class ObstacleControlLayer {
         let flatSolidWallOrDoor = dm.torsoToFloorRatio >= minFlatWallT2f
             && dm.lowMidToFloorRatio >= minFlatWallLm2f
             && s0 > 0.05
-            && s5 >= s0 * 0.72
-            && dm.torso25 >= dm.torso50 * 0.88
+            && s5 >= s0 * 0.60
+            && dm.torso25 >= dm.torso50 * 0.78
         let broadTorsoBarrier = flatSolidWallOrDoor
             || (dm.torsoToFloorRatio >= minBroadT2fA && dm.torso50 >= 0.45 && dm.torsoNorm >= 0.42)
             || (dm.torsoToFloorRatio >= minBroadT2fB && dm.lowMidToFloorRatio >= 0.98 && dm.torso50 >= 0.40 && dm.torsoNorm >= 0.22)
@@ -1407,8 +1432,9 @@ final class ObstacleControlLayer {
             lastGlobalCautionTime = now
             let approxM = dm.torsoToFloorRatio >= 1.25 ? 0.8 : 1.0
             let ttc = max(0.4, approxM / max(0.55, speedMps))
-            let label = flatSolidWallOrDoor ? "Vägg eller dörr" : "Hinder"
-            let spoken = flatSolidWallOrDoor ? "Stanna! Vägg eller dörr!" : "Stanna! Hinder framför!"
+            let cloudStairwellConfirmed = now < recentCloudDownwardStairHintUntil && dm.torsoToFloorRatio >= 1.45
+            let label = cloudStairwellConfirmed ? "Trappa nedåt" : (flatSolidWallOrDoor ? "Vägg eller dörr" : "Hinder")
+            let spoken = cloudStairwellConfirmed ? "Stanna! Trappa nedåt!" : (flatSolidWallOrDoor ? "Stanna! Vägg eller dörr!" : "Stanna! Hinder framför!")
             lastWarningLabelSv = label
             lastWarningDirectionEn = "center"
             lastWarningAt = now
@@ -1459,7 +1485,7 @@ final class ObstacleControlLayer {
             && !depthBarrierLocked
             && !depthCautionLocked
             && (now - depthBarrierWarnedAt) >= 5.0
-            && (now - depthCautionWarnedAt) >= 7.5
+            && (now - depthCautionWarnedAt) >= 11.0
             && depthCautionStreak >= 2 {
             depthCautionLocked = true
             depthCautionWarnedAt = now
@@ -1540,6 +1566,7 @@ final class ObstacleControlLayer {
         doorwayJambStreak = 0
         armedDoorwayExitUntil = 0
         lastKitchenContextTime = 0
+        recentCloudDownwardStairHintUntil = 0
         // Allow immediate stop/caution in the brand-new heading direction once turn settles
         lastGlobalStopTime = min(lastGlobalStopTime, now - globalStopCooldownSec)
         lastGlobalCautionTime = min(lastGlobalCautionTime, now - globalCautionCooldownSec)

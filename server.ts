@@ -984,23 +984,23 @@ async function startServer() {
           tintColor: "#22C55E",
           versions: [
             {
-              version: "0.5.5",
-              buildVersion: "18",
+              version: "0.5.6",
+              buildVersion: "19",
               date: new Date().toISOString(),
-              localizedDescription: "Senaste bygget av Ledsagare Native v0.5.5.",
+              localizedDescription: "Senaste bygget av Ledsagare Native v0.5.6.",
               downloadURL:
-                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.5.ipa",
-              size: 78829350,
+                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.6.ipa",
+              size: 78834054,
               minOSVersion: "16.0",
             },
             {
-              version: "0.5.4",
-              buildVersion: "17",
-              date: "2026-12-28T23:00:00Z",
-              localizedDescription: "Sparad återställningsversion: Ledsagare Native v0.5.4.",
+              version: "0.5.5",
+              buildVersion: "18",
+              date: "2026-12-29T11:30:00Z",
+              localizedDescription: "Sparad återställningsversion: Ledsagare Native v0.5.5.",
               downloadURL:
-                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.4.ipa",
-              size: 78829350,
+                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.5.ipa",
+              size: 78834054,
               minOSVersion: "16.0",
             },
           ],
@@ -1697,15 +1697,26 @@ self.addEventListener("activate", (event) => {
       }
     };
 
-    const flushPendingUserTranscript = () => {
+    const flushPendingUserTranscript = (): boolean => {
       const userText = pendingUserInputText.trim();
-      if (!userText) return;
+      if (!userText) return false;
       pendingUserInputText = "";
       if (isLikelyModelSelfEcho(userText, turnOutputText, recentCloudTimedUtterances)) {
         walkSessionManager.logEvent(sid, "server", "self_echo_ignored", {
           text: userText.slice(0, 160),
+          suppressedTurn: currentPromptType === null,
         });
-        return;
+        if (currentPromptType === null) {
+          // Hard server-side circuit breaker: if Gemini Live triggered an unsolicited audio-VAD turn
+          // from hearing its own loudspeaker voice, immediately silence & drop that self-reply turn!
+          preemptedTurnActive = true;
+          preemptedUntil = Date.now() + 2600;
+          turnOutputText = "";
+          turnAudioBytes = 0;
+          sendJson(clientWs, { type: "interrupted" });
+          return true;
+        }
+        return false;
       }
       walkSessionManager.logEvent(sid, "server", "user_said", {
         text: userText,
@@ -1716,6 +1727,7 @@ self.addEventListener("activate", (event) => {
         data: { text: userText },
       });
       maybeEmitTranscriptBookmark(userText);
+      return false;
     };
 
     const flushTurnLog = (interrupted: boolean) => {
@@ -1853,7 +1865,9 @@ self.addEventListener("activate", (event) => {
 
             if (content?.outputTranscription?.text) {
               if (!droppingInterruptedTail && !preemptedTurnActive) {
-                flushPendingUserTranscript();
+                if (flushPendingUserTranscript()) {
+                  return;
+                }
                 const nowMs = Date.now();
                 isModelSpeaking = true;
                 lastModelActivityAt = nowMs;
@@ -1892,7 +1906,9 @@ self.addEventListener("activate", (event) => {
                 if (droppingInterruptedTail || preemptedTurnActive) {
                   continue;
                 }
-                flushPendingUserTranscript();
+                if (flushPendingUserTranscript()) {
+                  continue;
+                }
                 const now = Date.now();
                 isModelSpeaking = true;
                 lastModelActivityAt = now;

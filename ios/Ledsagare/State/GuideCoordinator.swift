@@ -28,6 +28,7 @@ private final class CrossLayerSyncState {
     private var micGateOpen = false
     private var micLastVoiceAt: Double = 0
     private var micBargeInStreak = 0
+    private var micPostCloudOpenStreak = 0
     private var forcedDictationUntil: Double = 0
     private var forcedDictationHeardVoice = false
     private var micPreRollChunks: [Data] = []
@@ -52,6 +53,7 @@ private final class CrossLayerSyncState {
         micGateOpen = false
         micLastVoiceAt = 0
         micBargeInStreak = 0
+        micPostCloudOpenStreak = 0
         forcedDictationUntil = 0
         forcedDictationHeardVoice = false
         micPreRollChunks.removeAll(keepingCapacity: true)
@@ -67,6 +69,7 @@ private final class CrossLayerSyncState {
         stopAfterPromptGeneration &+= 1
         micGateOpen = false
         micBargeInStreak = 0
+        micPostCloudOpenStreak = 0
         forcedDictationUntil = 0
         forcedDictationHeardVoice = false
         micPreRollChunks.removeAll(keepingCapacity: true)
@@ -82,6 +85,7 @@ private final class CrossLayerSyncState {
         cloudTurnTranscript = ""
         micGateOpen = false
         micBargeInStreak = 0
+        micPostCloudOpenStreak = 0
         forcedDictationUntil = 0
         forcedDictationHeardVoice = false
         micPreRollChunks.removeAll(keepingCapacity: true)
@@ -95,6 +99,7 @@ private final class CrossLayerSyncState {
         lastCloudAudioTime = 0
         cloudTurnTranscript = ""
         micBargeInStreak = 0
+        micPostCloudOpenStreak = 0
         micGateOpen = false
         forcedDictationHeardVoice = false
         micPreRollChunks.removeAll(keepingCapacity: true)
@@ -204,6 +209,8 @@ private final class CrossLayerSyncState {
         pcmChunk: Data,
         rms: Float,
         cloudPlaying: Bool,
+        sinceCloudPlaybackDrained: Double,
+        speakerVolume: Float,
         localPlaying: Bool,
         liveReady: Bool,
         externalHeadsetOrGlasses: Bool,
@@ -222,6 +229,7 @@ private final class CrossLayerSyncState {
             let wasOpen = micGateOpen
             micGateOpen = false
             micBargeInStreak = 0
+            micPostCloudOpenStreak = 0
             micPreRollChunks.removeAll(keepingCapacity: true)
             return wasOpen ? .sendStreamEnd : .ignore
         }
@@ -246,12 +254,14 @@ private final class CrossLayerSyncState {
             return .sendAudio([pcmChunk])
         }
 
-        // Priority B: True Full-Duplex Barge-In while Gemini Live is speaking (with 300ms pre-roll so first word is NEVER clipped!):
+        // Priority B: True Full-Duplex Barge-In while Gemini Live is actively playing out of the speaker/headset:
         // On external headset/smart glasses: effortless low threshold (0.024).
-        // On built-in iPhone loudspeaker: require strong close-mouth human speech (0.145 across 400ms) so Gemini's own loudspeaker voice (rms ~0.03..0.11) can NEVER barge-in on itself!
+        // On built-in iPhone loudspeaker: scale threshold with volume (0.22 at >=80% vol, 0.165 below) across 500ms
+        // so Gemini's own 100%-volume loudspeaker voice can NEVER barge-in on itself!
         if cloudPlaying {
-            let bargeThreshold: Float = externalHeadsetOrGlasses ? 0.024 : 0.145
-            let requiredChunks: Int = externalHeadsetOrGlasses ? 2 : 4
+            micPostCloudOpenStreak = 0
+            let bargeThreshold: Float = externalHeadsetOrGlasses ? 0.024 : (speakerVolume >= 0.80 ? 0.22 : 0.165)
+            let requiredChunks: Int = externalHeadsetOrGlasses ? 2 : 5
             if rms >= bargeThreshold {
                 micBargeInStreak += 1
                 pushPreRollLocked(pcmChunk)
@@ -275,14 +285,33 @@ private final class CrossLayerSyncState {
 
         micBargeInStreak = 0
 
-        let echoTailSec: Double = externalHeadsetOrGlasses ? 0.0 : (voiceProcActive ? 0.50 : 0.75)
-        let inCloudEchoTail = echoTailSec > 0 && lastCloudAudioTime > 0 && (now - lastCloudAudioTime) < echoTailSec
-        if inCloudEchoTail && !micGateOpen {
-            micPreRollChunks.removeAll(keepingCapacity: true)
+        // Priority C: Post-playback room-reverb protection using REAL speaker ring-buffer drain time
+        // (fixes walk seq 705-723 where WebSocket arrival time had expired 2s before the speaker finished playing!).
+        let postDrainGuardSec: Double = externalHeadsetOrGlasses ? 0.0 : (voiceProcActive ? 1.55 : 1.90)
+        let inPostSpeakerReverbWindow = postDrainGuardSec > 0 && sinceCloudPlaybackDrained < postDrainGuardSec
+        if inPostSpeakerReverbWindow && !micGateOpen {
+            let elevatedThreshold: Float = speakerVolume >= 0.80 ? 0.062 : 0.048
+            if rms >= elevatedThreshold {
+                micPostCloudOpenStreak += 1
+                pushPreRollLocked(pcmChunk)
+                if micPostCloudOpenStreak >= 2 {
+                    micPostCloudOpenStreak = 0
+                    micGateOpen = true
+                    micLastVoiceAt = now
+                    let chunks = drainPreRollPlusCurrentLocked(pcmChunk)
+                    let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 2.2
+                    if shouldSnap { lastAutoVoiceSnapshotAt = now }
+                    return .openAndSendAudio(chunks, shouldCaptureHiRes: shouldSnap)
+                }
+            } else {
+                micPostCloudOpenStreak = 0
+                micPreRollChunks.removeAll(keepingCapacity: true)
+            }
             return .ignore
         }
+        micPostCloudOpenStreak = 0
 
-        let openThreshold: Float = externalHeadsetOrGlasses ? 0.014 : 0.017
+        let openThreshold: Float = externalHeadsetOrGlasses ? 0.014 : 0.019
         if rms >= openThreshold {
             let openingNow = !micGateOpen
             micGateOpen = true
@@ -480,15 +509,23 @@ final class GuideCoordinator: ObservableObject {
                 let motion = self.controlLayer.currentMotionEstimate()
                 let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: sendTime)
                 var extra: [String: Any] = [:]
+                let handStr: String? = (vision != nil && vision!.handCount > 0)
+                    ? "\(vision!.handCount) hand, ca \(vision!.extendedFingerCount) utsträckta fingrar"
+                    : nil
                 if let ocr = vision?.recognizedText, !ocr.isEmpty {
                     extra["localOcrText"] = ocr
                 }
                 if let bc = vision?.barcodeSummary, !bc.isEmpty {
                     extra["barcodeSummary"] = bc
                 }
-                if let v = vision, v.handCount > 0 {
-                    extra["handSummary"] = "\(v.handCount) hand, ca \(v.extendedFingerCount) utsträckta fingrar"
+                if let handStr {
+                    extra["handSummary"] = handStr
                 }
+                self.liveClient.sendVisionContext(
+                    localOcrText: vision?.recognizedText,
+                    barcodeSummary: vision?.barcodeSummary,
+                    handSummary: handStr
+                )
                 self.shared.markPromptSent(now: sendTime)
                 self.liveClient.sendTurnPrompt(
                     type: "describe_now",
@@ -589,15 +626,21 @@ final class GuideCoordinator: ObservableObject {
                 let motion = self.controlLayer.currentMotionEstimate()
                 let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: sendTime)
                 var extra: [String: Any] = [:]
+                let handStr: String? = hands > 0 ? "\(hands) hand, ca \(fingers) utsträckta fingrar" : nil
                 if !ocrText.isEmpty {
                     extra["localOcrText"] = ocrText
                 }
                 if !barcodeText.isEmpty {
                     extra["barcodeSummary"] = barcodeText
                 }
-                if hands > 0 {
-                    extra["handSummary"] = "\(hands) hand, ca \(fingers) utsträckta fingrar"
+                if let handStr {
+                    extra["handSummary"] = handStr
                 }
+                self.liveClient.sendVisionContext(
+                    localOcrText: ocrText,
+                    barcodeSummary: barcodeText,
+                    handSummary: handStr
+                )
                 self.shared.markPromptSent(now: sendTime)
                 self.liveClient.sendTurnPrompt(
                     type: "read_text",
@@ -692,7 +735,7 @@ final class GuideCoordinator: ObservableObject {
                         self.startMetricsTimer()
                         self.startUploadTimer()
                         self.startNarrationTimer()
-                        self.metrics.recordEvent("camera_started", detail: "preset=640x480_4x3_30fps yolo=\(self.stateMachine.yoloModelName)")
+                        self.metrics.recordEvent("camera_started", detail: "preset=960x720_4x3_30fps yolo=\(self.stateMachine.yoloModelName)")
                         self.stateMachine.transition(
                             to: .listening,
                             message: "Aktiv. Lokal hindervarning och Gemini Live är igång."
@@ -859,6 +902,8 @@ final class GuideCoordinator: ObservableObject {
                 pcmChunk: pcm16k,
                 rms: rms,
                 cloudPlaying: audio.isCloudAudioPlaying,
+                sinceCloudPlaybackDrained: audio.secondsSinceCloudPlaybackDrained,
+                speakerVolume: audio.currentOutputVolume,
                 localPlaying: audio.isLocalAudioPlaying,
                 liveReady: live.isLiveReady,
                 externalHeadsetOrGlasses: audio.isExternalHeadsetOrGlassesRoute,
@@ -908,6 +953,7 @@ final class GuideCoordinator: ObservableObject {
         let shared = self.shared
         let audio = self.audioEngine
         let live = self.liveClient
+        let control = self.controlLayer
 
         liveClient.onStatusChange = { [weak self] status in
             DispatchQueue.main.async {
@@ -1014,7 +1060,8 @@ final class GuideCoordinator: ObservableObject {
         }
 
         liveClient.onStairsDownAlert = { _ in
-            audio.triggerCautionHaptic()
+            control.noteCloudDownwardStairHint()
+            audio.triggerStairsStopHaptic()
         }
 
         liveClient.onBookmarkCaptured = { [weak self] note in
@@ -1503,12 +1550,13 @@ final class GuideCoordinator: ObservableObject {
         let now = CACurrentMediaTime()
         let snap = shared.snapshotForPrompt(now: now)
 
-        // Never collide with startup narration, active replies, or recent local stops
+        // Never collide with startup narration, active replies, speaker drain tail, or recent local stops
         guard snap.sessionAgeSec >= 8.0,
               !snap.localLocked,
               !snap.awaitingReply,
               snap.sinceStop >= 4.0,
               snap.sinceCloudAudio >= 5.0,
+              audioEngine.secondsSinceCloudPlaybackDrained >= 4.2,
               snap.sinceLastPrompt >= 6.5,
               snap.sinceWalkAhead >= 8.0 else { return }
 

@@ -443,23 +443,29 @@ final class YoloCoreMLDetector {
             var shouldDispatchDepth = false
             busyLock.lock()
             let openPathFinderActive = (activeFinderSpec?.key == "open_path")
-            let minDepthInterval: Double
+            let baseInterval: Double
             if openPathFinderActive {
-                minDepthInterval = (thermal == .serious || thermal == .critical) ? 0.50 : 0.34
+                baseInterval = (thermal == .serious || thermal == .critical) ? 0.55 : 0.34
             } else if !isUserActivelyMoving {
-                minDepthInterval = 1.40
+                baseInterval = (thermal == .serious || thermal == .critical) ? 2.00 : 1.50
             } else {
                 switch thermal {
                 case .nominal:
-                    minDepthInterval = 0.34
+                    baseInterval = 0.36
                 case .fair:
-                    minDepthInterval = 0.48
+                    baseInterval = 0.52
                 case .serious, .critical:
-                    minDepthInterval = 0.72
+                    baseInterval = 0.85
                 @unknown default:
-                    minDepthInterval = 0.40
+                    baseInterval = 0.45
                 }
             }
+            // Self-regulating <=24% Metal GPU duty-cycle cap: prevents ViT 3D-depth (~215ms on low battery/warm A15)
+            // from overheating the SoC and throttling Apple Neural Engine YOLO11s!
+            let dutyCappedInterval = depthInferEmaMs > 15.0 ? min(1.35, (depthInferEmaMs / 1000.0) * 4.1) : 0.0
+            let minDepthInterval = !isUserActivelyMoving && !openPathFinderActive
+                ? max(baseInterval, dutyCappedInterval)
+                : max(baseInterval, dutyCappedInterval)
             if !isDepthInferring && (timestamp - lastDepthDispatchTime) >= minDepthInterval {
                 isDepthInferring = true
                 lastDepthDispatchTime = timestamp
@@ -506,11 +512,12 @@ final class YoloCoreMLDetector {
             }
         }
 
-        // 2. Dispatch frame to dedicated ANE YOLO11s-384 (full 30 FPS normally; active cooldown if device is thermally serious)
+        // 2. Dispatch frame to dedicated ANE YOLO11s-384: NEVER artificially throttle YOLO while the user is actively walking!
+        // Only pace stationary idle frames to 12.5 Hz if iOS reaches .serious/.critical so the phone actively cools down while standing.
         busyLock.lock()
         let minYoloInterval: Double
-        if thermal == .serious || thermal == .critical {
-            minYoloInterval = isUserActivelyMoving ? 0.044 : 0.080
+        if (thermal == .serious || thermal == .critical) && !isUserActivelyMoving {
+            minYoloInterval = 0.080
         } else {
             minYoloInterval = 0.0
         }
@@ -805,15 +812,16 @@ final class YoloCoreMLDetector {
 
         let (hvEdgeRatio, stepRowPeaks, meanRowLuma) = computeStairTreadEdges(upright: upright, srcW: srcW, srcH: srcH)
 
-        // Downward stairwell drop-off geometry (verified against simulator + real walk snap-223 brink)
+        // Downward stairwell drop-off geometry (calibrated on simulator + walk snap-223 & seq 790; strictly rejects jutting wall cabinets seq 801!)
         let midValley = min(s1, min(s2, s3))
         let upperBounce = max(s4, s5)
         let hasStairwellUValley = s0 >= 0.25
-            && midValley <= s0 * 0.72
-            && upperBounce >= midValley * 1.32
+            && midValley <= s0 * 0.74
+            && upperBounce >= midValley * 1.28
             && torso50 >= floorNear50 * 0.58
+            && torsoNorm <= 0.65
             && stepRowPeaks >= 4
-            && (hvEdgeRatio >= 1.42 || (stepRowPeaks >= 6 && hvEdgeRatio >= 1.05))
+            && (hvEdgeRatio >= 1.42 || (stepRowPeaks >= 5 && hvEdgeRatio >= 1.16))
         let hasApproachStairwellTrough = s0 >= 0.45
             && stepRowPeaks >= 4
             && ((s3 <= s0 * 0.40 && s4 <= s0 * 0.32 && s5 >= s4 * 1.18 && hvEdgeRatio >= 1.65)
@@ -824,25 +832,27 @@ final class YoloCoreMLDetector {
             && s3 <= s1 * 0.38
             && hvEdgeRatio >= 1.70
             && stepRowPeaks >= 4
-        // Steep handheld brink right above downward winder/straight stairs (snap-223: s0 looks down into deep stairwell pit while stairwell wall sits at s4/s5 and >=4 horizontal stair treads appear in y=0.46..0.88)
+        // Steep handheld brink right above downward stairs — strictly rejects wall-mounted cabinets (seq 801: tn=0.73, lm2f=2.27)!
         let hasSteepBrinkDrop = torsoToFloorRatio >= 1.45
+            && lowMidToFloorRatio <= 1.78
+            && torsoNorm <= 0.62
             && s0 >= 0.18
             && s0 <= upperBounce * 0.75
             && stepRowPeaks >= 4
             && hvEdgeRatio >= 1.42
         let hasDropOffTrough = hasStairwellUValley || hasApproachStairwellTrough || hasNearFootCliffDrop || hasSteepBrinkDrop
 
-        // Upward staircase geometry: require readable illumination (meanRowLuma >= 34) so dark night windows
-        // with exterior railings (snap-082) NEVER false-fire as upward stairs!
-        let upHvMin = meanRowLuma < 75.0 ? 2.15 : 2.55
+        // Upward staircase geometry (calibrated on real walk snap-242 with side handrail hv=1.17..1.23, pk=4, t2f=0.92, tn=0.46;
+        // strictly rejects flat vertical dressers snap-235 where tn=0.98 and dark night windows where meanRowLuma < 34):
+        let upHvMin = meanRowLuma < 80.0 ? 1.15 : 1.50
+        let stepsRecedeUpward = s0 >= 0.42 && s0 > s3 * 1.18 && s0 > s5 * 1.22 && s5 >= s0 * 0.26
         let hasRisingStepWall = !hasDropOffTrough
             && meanRowLuma >= 34.0
-            && s0 >= 0.45
-            && s0 > s3 * 1.28
-            && s5 >= s0 * 0.32
-            && torsoNorm >= 0.24
+            && stepsRecedeUpward
+            && torsoNorm >= 0.22
+            && torsoNorm <= 0.74
             && torsoToFloorRatio >= 0.38
-            && torsoToFloorRatio <= 0.78
+            && torsoToFloorRatio <= 0.98
             && hvEdgeRatio >= upHvMin
             && stepRowPeaks >= 4
 
@@ -1270,6 +1280,10 @@ final class YoloCoreMLDetector {
                 if !profile.isMovingActor && y1 > 0.66 {
                     continue
                 }
+                // Small houseplants sitting up on shelves/windowsills (seq 808: y1 >= 0.24 or tiny bh < 0.22) are never floor collision hazards
+                if profile.canonicalKey == "plant" && (y1 >= 0.24 || bh < 0.22) {
+                    continue
+                }
 
                 let box = CGRect(x: x1, y: y1, width: bw, height: bh)
 
@@ -1557,11 +1571,12 @@ final class YoloCoreMLDetector {
         case "skateboard":
             return ClassProfile(canonicalKey: "skateboard", labelSv: "Sparkcykel", nominalHeightM: 0.95, minConfidence: 0.44, minNamedConfidence: 0.48, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
         case "dog":
-            return ClassProfile(canonicalKey: "dog", labelSv: "Hund", nominalHeightM: 0.55, minConfidence: 0.44, minNamedConfidence: 0.48, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
+            // Require high confidence (0.72) so indoor radiators/pillows (seq 796 @ 0.61) NEVER trigger false "Stanna! Hund!"
+            return ClassProfile(canonicalKey: "dog", labelSv: "Hund", nominalHeightM: 0.55, minConfidence: 0.72, minNamedConfidence: 0.76, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
         case "cat":
-            return ClassProfile(canonicalKey: "cat", labelSv: "Katt", nominalHeightM: 0.30, minConfidence: 0.46, minNamedConfidence: 0.50, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "cat", labelSv: "Katt", nominalHeightM: 0.30, minConfidence: 0.70, minNamedConfidence: 0.74, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
         case "horse":
-            return ClassProfile(canonicalKey: "horse", labelSv: "Häst", nominalHeightM: 1.65, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "horse", labelSv: "Häst", nominalHeightM: 1.65, minConfidence: 0.58, minNamedConfidence: 0.62, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
         case "fire hydrant", "parking meter":
             return ClassProfile(canonicalKey: "pole", labelSv: "Stolpe", nominalHeightM: 1.15, minConfidence: 0.42, minNamedConfidence: 0.46, isMovingActor: false, isVehicle: false, isStaticFurniture: false, specificity: 3)
         case "stop sign":
@@ -1581,7 +1596,7 @@ final class YoloCoreMLDetector {
         case "oven":
             return ClassProfile(canonicalKey: "oven", labelSv: "Spis", nominalHeightM: 0.88, minConfidence: 0.42, minNamedConfidence: 0.48, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "potted plant":
-            return ClassProfile(canonicalKey: "plant", labelSv: "Krukväxt", nominalHeightM: 0.58, minConfidence: 0.42, minNamedConfidence: 0.48, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "plant", labelSv: "Krukväxt", nominalHeightM: 0.58, minConfidence: 0.52, minNamedConfidence: 0.56, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "backpack":
             return ClassProfile(canonicalKey: "bag", labelSv: "Väska", nominalHeightM: 0.48, minConfidence: 0.44, minNamedConfidence: 0.50, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         default:

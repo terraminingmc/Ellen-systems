@@ -406,7 +406,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         onStatusChange?("Offline (återansluter...)")
 
         reconnectWorkItem?.cancel()
-        let delays: [Double] = [1.5, 3.0, 5.0, 8.0, 12.0]
+        let delays: [Double] = [0.25, 1.5, 3.0, 5.0, 10.0]
         let delay = delays[min(reconnectBackoffStep, delays.count - 1)]
         reconnectBackoffStep += 1
 

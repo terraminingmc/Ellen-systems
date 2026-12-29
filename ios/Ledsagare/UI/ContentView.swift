@@ -7,7 +7,7 @@ struct ContentView: View {
         NavigationView {
             VStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Ledsagare Native — v0.5.5")
+                    Text("Ledsagare Native — v0.5.6")
                         .font(.title2.bold())
                         .foregroundColor(.white)
 
@@ -35,7 +35,7 @@ struct ContentView: View {
 
                 // Live 3-layer benchmark & obstacle readout (hidden from VoiceOver while actively walking so swipe only hits primary controls)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Hårdvarukontroll (v0.5.5)")
+                    Text("Hårdvarukontroll (v0.5.6)")
                         .font(.subheadline.bold())
                         .foregroundColor(.yellow)
 

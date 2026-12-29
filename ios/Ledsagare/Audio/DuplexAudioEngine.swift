@@ -28,6 +28,14 @@ private final class CloudPcmRingBuffer {
         return active
     }
 
+    /// Exact seconds elapsed since the last PCM sample was pulled by CoreAudio (0.0 while ring buffer still has samples).
+    func secondsSinceLastSampleRead(now: Double = CACurrentMediaTime()) -> Double {
+        lock.lock()
+        let elapsed = count > 0 ? 0.0 : (lastNonEmptyAt > 0 ? max(0.0, now - lastNonEmptyAt) : 999.0)
+        lock.unlock()
+        return elapsed
+    }
+
     /// Hard <0.01 ms silence clear — safe to call from ANY thread (YOLO, main, WebSocket, or audio).
     func clear() {
         lock.lock()
@@ -202,10 +210,23 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         return "\(routeStr) vol=\(volPct)%"
     }
 
+    var currentOutputVolume: Float {
+        AVAudioSession.sharedInstance().outputVolume
+    }
+
+    /// Exact seconds elapsed since the last Gemini Live PCM sample played out of the audio render node (0.0 while playing).
+    var secondsSinceCloudPlaybackDrained: Double {
+        cloudRingBuffer.secondsSinceLastSampleRead()
+    }
+
     /// True while Gemini Live cloud voice audio is currently playing or acoustically decaying from the loudspeaker.
-    /// Holds 0.48s on built-in iPhone loudspeaker so room/speaker echo never triggers false barge-in, and 0.12s on headsets.
+    /// Holds 0.78s at >=75% loudspeaker volume (0.58s at lower volume) so 100%-volume room reverb never triggers self-echo, and 0.12s on headsets.
     var isCloudAudioPlaying: Bool {
-        cloudRingBuffer.isPlayingOrDraining(tailSec: isExternalHeadsetOrGlassesRoute ? 0.12 : 0.48)
+        if isExternalHeadsetOrGlassesRoute {
+            return cloudRingBuffer.isPlayingOrDraining(tailSec: 0.12)
+        }
+        let speakerTail = currentOutputVolume >= 0.75 ? 0.78 : 0.58
+        return cloudRingBuffer.isPlayingOrDraining(tailSec: speakerTail)
     }
 
     /// True while a local chime, stop alert tone, or local Swedish speech is playing (plus short echo tail).
@@ -388,7 +409,8 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                 let hwInFormat = audioEngine.inputNode.outputFormat(forBus: 0)
                 let session = AVAudioSession.sharedInstance()
                 let (_, voiceLabel) = selectBestSwedishVoice()
-                let routeDetail = "\(currentAudioRouteDescription()) inSR=\(Int(hwInFormat.sampleRate)) outSR=\(Int(renderFormat.sampleRate)) mode=\(session.mode.rawValue) eng=\(audioEngine.isRunning) v=\(voiceLabel)"
+                let engineActive = isGraphConnected || audioEngine.isRunning
+                let routeDetail = "\(currentAudioRouteDescription()) inSR=\(Int(hwInFormat.sampleRate)) outSR=\(Int(renderFormat.sampleRate)) mode=\(session.mode.rawValue) eng=\(engineActive) v=\(voiceLabel)"
                 onAudioDiagnostic?("audio_route", routeDetail)
             } catch {
                 startError = error
