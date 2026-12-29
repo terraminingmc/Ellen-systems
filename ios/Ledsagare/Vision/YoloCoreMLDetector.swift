@@ -156,7 +156,7 @@ struct FinderTargetMatch: Sendable {
     let timestamp: Double
 }
 
-/// Layer 2 ("Vakten") v0.5.4: 100% offline, zero-contention Dual-Processor CoreML Vision Engine:
+/// Layer 2 ("Vakten") v0.5.5: 100% offline, zero-contention Dual-Processor CoreML Vision Engine:
 /// - Apple Neural Engine (`yoloQueue`, `.all`): YOLO11s-384 (FP16, raw nms=False) at ~25–29 FPS (~10 ms),
 ///   strictly limited to high-reliability safety classes for collision alerts + isolated 30 FPS Object Finder channel.
 /// - Metal GPU (`depthQueue`, `.cpuAndGPU`): Apple DepthAnythingV2SmallF16 running asynchronously at ~3.1 Hz
@@ -228,6 +228,8 @@ final class YoloCoreMLDetector {
     private static let defaultDepthHeight: Int = 392
     private static let depthGridW: Int = 64
     private static let depthGridH: Int = 48
+    private static let stairGridW: Int = 128
+    private static let stairGridH: Int = 128
     private static let nmsIouThreshold: CGFloat = 0.45
     private static let maxDetectionsPerFrame: Int = 14
 
@@ -236,12 +238,12 @@ final class YoloCoreMLDetector {
         .cropped(to: CGRect(x: 0, y: 0, width: 384, height: 384))
     private static let deviceRgbSpace = CGColorSpaceCreateDeviceRGB()
 
-    // Lightweight 48x36 visual motion/lens-occlusion + 64x48 stair-tread luma buffers
+    // Lightweight 48x36 visual motion/lens-occlusion + 128x128 stair-tread luma buffers
     private static let gridW = 48
     private static let gridH = 36
     private var prevLumaGrid: [UInt8]?
     private var barrierRgbaScratch = [UInt8](repeating: 0, count: 48 * 36 * 4)
-    private var depthLumaRgbaScratch = [UInt8](repeating: 0, count: 64 * 48 * 4)
+    private var depthLumaRgbaScratch = [UInt8](repeating: 0, count: 128 * 128 * 4)
     private var frameCounter = 0
 
     // Separate queues & CIContexts so GPU 3D-Depth NEVER stalls ANE YOLO11s!
@@ -253,7 +255,9 @@ final class YoloCoreMLDetector {
     private let busyLock = NSLock()
     private var isYoloInferring = false
     private var isDepthInferring = false
+    private var lastYoloDispatchTime: Double = 0
     private var lastDepthDispatchTime: Double = 0
+    private var isUserActivelyMoving = false
     private var pendingDepthResult: DepthFrameMetrics?
     private var droppedFramesCount = 0
     private var depthInferEmaMs = 0.0
@@ -384,7 +388,9 @@ final class YoloCoreMLDetector {
         busyLock.lock()
         droppedFramesCount = 0
         pendingDepthResult = nil
+        lastYoloDispatchTime = 0
         lastDepthDispatchTime = 0
+        isUserActivelyMoving = false
         depthInferEmaMs = 0
         busyLock.unlock()
 
@@ -405,6 +411,19 @@ final class YoloCoreMLDetector {
         }
     }
 
+    /// Updates locomotion state so the iPhone 13 mini thermal governor throttles heavy ViT GPU depth
+    /// while standing still (saving ~78% idle GPU heat) and jumps back to 3 Hz immediately on step onset.
+    func setUserMoving(_ moving: Bool) {
+        busyLock.lock()
+        let becameMoving = moving && !isUserActivelyMoving
+        isUserActivelyMoving = moving
+        if becameMoving {
+            // Wake GPU 3D-depth on the very next camera frame (<33 ms) across all thermal states (.nominal/.fair/.serious)
+            lastDepthDispatchTime = 0
+        }
+        busyLock.unlock()
+    }
+
     /// Clears transient optical-expansion YOLO tracks immediately after a 90°/180° turn
     /// so smeared pan boxes from the old direction cannot carry into the new direction.
     func clearTracksOnTurn() {
@@ -413,17 +432,34 @@ final class YoloCoreMLDetector {
         }
     }
 
-    /// Processes a live camera frame with zero queueing and zero camera-pool starvation:
-    /// - EVERY camera frame goes straight to fast ANE YOLO11s-384 (~10 ms -> 25–29 FPS).
-    /// - Every ~320 ms (or ~520 ms when warm), a fast memcpy (<0.15 ms) copies the frame into `depthSourceCopyBuffer`
-    ///   before dispatching Metal GPU `depthQueue`, so AVCaptureVideoDataOutput's pixel buffer is released IMMEDIATELY!
+    /// Processes a live camera frame with zero queueing, zero camera-pool starvation, and smart iPhone 13 mini thermal pacing:
+    /// - Full 28–30 FPS ANE YOLO11s-384 in `.nominal`/`.fair`; gentle thermal recovery pacing only if iOS reaches `.serious`/`.critical`.
+    /// - Adaptive Metal GPU 3D-Depth: 3.0 Hz walking `.nominal`, 2.1 Hz walking `.fair`, 1.4 Hz walking `.serious`, and 0.7 Hz stationary.
     func processFrame(_ pixelBuffer: CVPixelBuffer, timestamp: Double) {
-        // 1. Independently schedule GPU 3D-Depth every ~320ms (~3.1 Hz) if GPU depth queue is idle
+        let thermal = ProcessInfo.processInfo.thermalState
+
+        // 1. Independently schedule GPU 3D-Depth if GPU depth queue is idle
         if let dModel = depthModel {
-            let thermal = ProcessInfo.processInfo.thermalState
-            let minDepthInterval: Double = (thermal == .serious || thermal == .critical) ? 0.52 : 0.32
             var shouldDispatchDepth = false
             busyLock.lock()
+            let openPathFinderActive = (activeFinderSpec?.key == "open_path")
+            let minDepthInterval: Double
+            if openPathFinderActive {
+                minDepthInterval = (thermal == .serious || thermal == .critical) ? 0.50 : 0.34
+            } else if !isUserActivelyMoving {
+                minDepthInterval = 1.40
+            } else {
+                switch thermal {
+                case .nominal:
+                    minDepthInterval = 0.34
+                case .fair:
+                    minDepthInterval = 0.48
+                case .serious, .critical:
+                    minDepthInterval = 0.72
+                @unknown default:
+                    minDepthInterval = 0.40
+                }
+            }
             if !isDepthInferring && (timestamp - lastDepthDispatchTime) >= minDepthInterval {
                 isDepthInferring = true
                 lastDepthDispatchTime = timestamp
@@ -470,14 +506,23 @@ final class YoloCoreMLDetector {
             }
         }
 
-        // 2. Dispatch EVERY frame to dedicated ANE YOLO11s-384 (drop immediately if busy)
+        // 2. Dispatch frame to dedicated ANE YOLO11s-384 (full 30 FPS normally; active cooldown if device is thermally serious)
         busyLock.lock()
-        if isYoloInferring {
-            droppedFramesCount += 1
+        let minYoloInterval: Double
+        if thermal == .serious || thermal == .critical {
+            minYoloInterval = isUserActivelyMoving ? 0.044 : 0.080
+        } else {
+            minYoloInterval = 0.0
+        }
+        if isYoloInferring || (minYoloInterval > 0 && (timestamp - lastYoloDispatchTime) < minYoloInterval) {
+            if isYoloInferring {
+                droppedFramesCount += 1
+            }
             busyLock.unlock()
             return
         }
         isYoloInferring = true
+        lastYoloDispatchTime = timestamp
         busyLock.unlock()
 
         yoloQueue.async { [weak self] in
@@ -760,15 +805,15 @@ final class YoloCoreMLDetector {
 
         let (hvEdgeRatio, stepRowPeaks, meanRowLuma) = computeStairTreadEdges(upright: upright, srcW: srcW, srcH: srcH)
 
-        // Downward stairwell drop-off geometry (verified in simulator + real walk)
+        // Downward stairwell drop-off geometry (verified against simulator + real walk snap-223 brink)
         let midValley = min(s1, min(s2, s3))
         let upperBounce = max(s4, s5)
         let hasStairwellUValley = s0 >= 0.25
             && midValley <= s0 * 0.72
             && upperBounce >= midValley * 1.32
-            && torso50 >= floorNear50 * 0.72
+            && torso50 >= floorNear50 * 0.58
             && stepRowPeaks >= 4
-            && (hvEdgeRatio >= 1.55 || (stepRowPeaks >= 6 && hvEdgeRatio >= 1.05))
+            && (hvEdgeRatio >= 1.42 || (stepRowPeaks >= 6 && hvEdgeRatio >= 1.05))
         let hasApproachStairwellTrough = s0 >= 0.45
             && stepRowPeaks >= 4
             && ((s3 <= s0 * 0.40 && s4 <= s0 * 0.32 && s5 >= s4 * 1.18 && hvEdgeRatio >= 1.65)
@@ -779,7 +824,13 @@ final class YoloCoreMLDetector {
             && s3 <= s1 * 0.38
             && hvEdgeRatio >= 1.70
             && stepRowPeaks >= 4
-        let hasDropOffTrough = hasStairwellUValley || hasApproachStairwellTrough || hasNearFootCliffDrop
+        // Steep handheld brink right above downward winder/straight stairs (snap-223: s0 looks down into deep stairwell pit while stairwell wall sits at s4/s5 and >=4 horizontal stair treads appear in y=0.46..0.88)
+        let hasSteepBrinkDrop = torsoToFloorRatio >= 1.45
+            && s0 >= 0.18
+            && s0 <= upperBounce * 0.75
+            && stepRowPeaks >= 4
+            && hvEdgeRatio >= 1.42
+        let hasDropOffTrough = hasStairwellUValley || hasApproachStairwellTrough || hasNearFootCliffDrop || hasSteepBrinkDrop
 
         // Upward staircase geometry: require readable illumination (meanRowLuma >= 34) so dark night windows
         // with exterior railings (snap-082) NEVER false-fire as upward stairs!
@@ -955,10 +1006,11 @@ final class YoloCoreMLDetector {
         return "ma_\(shape)"
     }
 
-    /// Computes horizontal vs vertical edge dominance and repeated horizontal step-tread peaks in center corridor [0.30..0.70, 0.46..0.88].
+    /// Computes horizontal vs vertical edge dominance and repeated horizontal step-tread peaks in center corridor [0.30..0.70, 0.46..0.88]
+    /// at 128x128 top-down resolution (1-to-1 identical to 256x256 sampled every 2px in vision_simulator.mjs).
     private func computeStairTreadEdges(upright: CIImage, srcW: CGFloat, srcH: CGFloat) -> (Double, Int, Double) {
-        let gw = Self.depthGridW
-        let gh = Self.depthGridH
+        let gw = Self.stairGridW
+        let gh = Self.stairGridH
         let scaled = upright.transformed(by: CGAffineTransform(scaleX: CGFloat(gw) / srcW, y: CGFloat(gh) / srcH))
         depthLumaRgbaScratch.withUnsafeMutableBytes { ptr in
             guard let base = ptr.baseAddress else { return }
@@ -977,9 +1029,9 @@ final class YoloCoreMLDetector {
         let ey1 = max(1, Int(floor(0.46 * Double(gh))))
         let ey2 = min(gh - 2, Int(ceil(0.88 * Double(gh))))
 
+        // CIContext.render(toBitmap:) writes row 0 = top of image (maxY) and row gh-1 = bottom/floor (minY).
         func luma(_ y: Int, _ x: Int) -> Double {
-            let bitmapRow = (gh - 1) - y
-            let p = (bitmapRow * gw + x) * 4
+            let p = (y * gw + x) * 4
             return 0.299 * Double(depthLumaRgbaScratch[p])
                 + 0.587 * Double(depthLumaRgbaScratch[p + 1])
                 + 0.114 * Double(depthLumaRgbaScratch[p + 2])
@@ -1630,15 +1682,16 @@ final class YoloCoreMLDetector {
         let globalMean = meanSum / Double(count)
         let isDarkOrBlocked = globalMean < 18.0 && cStd < 7.0
 
-        // Bottom-strip finger-on-lens detector (bottom 4 rows in bottom-up bitmap = lowest 11% of image):
-        // A finger touching the lens creates a blurry, warm reddish-pink band (R > G + 18, R > B + 20)
-        // with very low edge energy (<= 3.8) while the upper center scene has sharp edges (>= 6.5).
+        // Bottom-strip finger-on-lens detector (lowest 12% of top-down toBitmap buffer: rows gh-botRows ..< gh):
+        // A finger touching the lens creates a blurry, warm reddish-pink band (R > G + 16, R > B + 18)
+        // with very low edge energy (<= 3.8) while the upper center scene has sharp edges (>= 6.0).
         let botRows = max(3, Int(Double(gh) * 0.12))
+        let startBotY = max(0, gh - botRows)
         var botEdgeSum = 0.0
         var botEdgeCnt = 0
         var warmSkinPixels = 0
         var botPixels = 0
-        for y in 0..<botRows {
+        for y in startBotY..<gh {
             let rowOff = y * gw
             for x in 4..<(gw - 4) {
                 let p = (rowOff + x) * 4
@@ -1649,7 +1702,7 @@ final class YoloCoreMLDetector {
                     warmSkinPixels += 1
                 }
                 botPixels += 1
-                if x + 1 < gw - 4 && y + 1 < botRows {
+                if x + 1 < gw - 4 && y + 1 < gh {
                     let v = Double(luma[rowOff + x])
                     let gx = abs(Double(luma[rowOff + x + 1]) - v)
                     let gy = abs(Double(luma[(y + 1) * gw + x]) - v)

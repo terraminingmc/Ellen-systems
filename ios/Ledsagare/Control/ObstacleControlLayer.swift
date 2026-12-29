@@ -352,7 +352,7 @@ final class ObstacleControlLayer {
             ctx["obstacles"] = obsPayload
         }
 
-        if let dm = latestDepth, (now - latestDepthTime) <= 1.8 {
+        if let dm = latestDepth, (now - latestDepthTime) <= 2.3 {
             if dm.hasDropOffTrough && dm.stepRowPeaks >= 4 {
                 ctx["depthHint"] = "möjlig nivåskillnad eller trappa nedåt nära framför"
             } else if dm.hasRisingStepWall && dm.stepRowPeaks >= 4 && dm.hvEdgeRatio >= 2.0 {
@@ -707,7 +707,7 @@ final class ObstacleControlLayer {
         }
 
         // Step 1: Filter low-confidence static floor boxes using true 3D floor-plane recession (keeps real distant 2.5m chairs/tables!)
-        let freshDepthForBoxes: DepthFrameMetrics? = (latestDepth != nil && (now - latestDepthTime) <= 1.8) ? latestDepth : nil
+        let freshDepthForBoxes: DepthFrameMetrics? = (latestDepth != nil && (now - latestDepthTime) <= 2.3) ? latestDepth : nil
         let verifiedObstacles: [YoloObstacle] = obstacles.filter { obs in
             guard obs.isStaticFurniture, obs.confidence < 0.42, let dm = freshDepthForBoxes else {
                 return true
@@ -763,12 +763,14 @@ final class ObstacleControlLayer {
         }
 
         // Step 3: Evaluate YOLO11s tracked obstacles (speed-adapted stopping margins + optical Tau-margin TTC)
-        let staticStopTtcEnter = 1.55
-        let staticStopMetersEnter = max(1.05, min(1.50, 0.80 + speedMps * 0.48))
+        // v0.5.5 anti-alarm-fatigue calibration: reserve ACUTE_STOP ("Stanna!") during slow indoor exploration
+        // for genuinely close center-path impact (< ~0.9m at 0.55 m/s), while routing 0.9–2.2m & side furniture to calm stereo CAUTION.
+        let staticStopTtcEnter = 1.40
+        let staticStopMetersEnter = max(0.88, min(1.45, 0.58 + speedMps * 0.56))
         let movingStopTtcEnter = 2.15
         let movingStopMetersEnter = max(1.35, min(2.30, 0.95 + speedMps * 0.85))
-        let cautionTtcEnter = 2.60
-        let cautionMetersEnter = max(2.00, min(2.80, staticStopMetersEnter + 0.95))
+        let cautionTtcEnter = 2.65
+        let cautionMetersEnter = max(2.05, min(2.80, staticStopMetersEnter + 1.05))
 
         struct Candidate {
             let obs: YoloObstacle
@@ -803,12 +805,21 @@ final class ObstacleControlLayer {
             }
 
             let overlapStop = max(0.0, min(Double(box.maxX), stopRight) - max(Double(box.minX), stopLeft))
-            let inStopCorridor = box.minY <= 0.60
-                && ((overlapStop >= 0.18 && cx >= (0.35 + turnShift) && cx <= (0.65 + turnShift)) || overlapStop >= 0.27)
+            let inStopCorridor: Bool
+            if obs.isMovingClass {
+                inStopCorridor = box.minY <= 0.60
+                    && ((overlapStop >= 0.18 && cx >= (0.35 + turnShift) && cx <= (0.65 + turnShift)) || overlapStop >= 0.27)
+            } else {
+                // Static indoor furniture off to the side ("till vänster" / "till höger") should emit stereo CAUTION rather than hard STOP
+                // unless its center sits directly in the body corridor [0.38..0.62] or it blocks >= 0.30 of the center at <= 0.85 m.
+                inStopCorridor = box.minY <= 0.60
+                    && ((overlapStop >= 0.18 && cx >= (0.38 + turnShift) && cx <= (0.62 + turnShift))
+                        || (overlapStop >= 0.30 && effectiveDistM <= 0.85))
+            }
 
             let overlapCaution = max(0.0, min(Double(box.maxX), cautRight) - max(Double(box.minX), cautLeft))
             let inCautionCorridor = box.minY <= 0.62
-                && ((overlapCaution >= 0.15 && cx >= (0.31 + turnShift) && cx <= (0.69 + turnShift)) || overlapCaution >= 0.22)
+                && ((overlapCaution >= 0.14 && cx >= (0.28 + turnShift) && cx <= (0.72 + turnShift)) || overlapCaution >= 0.20)
 
             let dirSv = Self.directionLabelSv(cx: cx, center: 0.50 + turnShift)
 
@@ -922,8 +933,8 @@ final class ObstacleControlLayer {
                 && inCautionCorridor
                 && !inStartupGrace
                 && effectiveDistM <= maxCautionMeters
-                && effectiveDistM >= 1.05
-                && (fusedTtc <= cautionTtcEnter || effectiveDistM <= min(2.0, cautionMetersEnter))
+                && effectiveDistM >= 0.75
+                && (fusedTtc <= cautionTtcEnter || effectiveDistM <= min(2.15, cautionMetersEnter))
 
             let overlapsRecentStaticStop: Bool
             if !obs.isMovingClass, let prevRegion = lastStoppedStaticRegion, (now - prevRegion.at) <= 8.0 {
@@ -1032,8 +1043,8 @@ final class ObstacleControlLayer {
             return depthBarrier
         }
 
-        // Priority 1E: Close flat wall / closed door visual backup (ONLY when 3D depth is unavailable or >2.5s stale)
-        let depthIsFresh = latestDepth != nil && (now - latestDepthTime) <= 2.5
+        // Priority 1E: Close flat wall / closed door visual backup (ONLY when 3D depth is unavailable or >2.8s stale)
+        let depthIsFresh = latestDepth != nil && (now - latestDepthTime) <= 2.8
         if !depthIsFresh, let vm = visualMetrics, !isTurning, !inStartupGrace {
             let closeFlatWallOrDoor = !vm.isDarkOrBlocked
                 && vm.centerMeanLuma >= 28.0
@@ -1178,7 +1189,7 @@ final class ObstacleControlLayer {
             && pitchInStairRange
             && dm.hasDropOffTrough
             && dm.stepRowPeaks >= 4
-            && (dm.hvEdgeRatio >= 1.55 || (dm.stepRowPeaks >= 6 && dm.hvEdgeRatio >= 1.05))
+            && (dm.hvEdgeRatio >= 1.42 || (dm.stepRowPeaks >= 6 && dm.hvEdgeRatio >= 1.05))
 
         if isActivelyWalking && dropCondition {
             depthDropStreak += 1
@@ -1281,11 +1292,11 @@ final class ObstacleControlLayer {
 
         // 1D: Close solid barrier straight ahead (closed door, wall, wardrobe, dresser, kitchen counter)
         // Safety rule: NEVER promise "fritt till vänster/höger" because camera cannot see 90 deg sideways!
-        let looksLikeSideHandReach = dm.right50 > dm.torso50 * 1.55
-            || dm.left50 > dm.torso50 * 1.55
-            || (dm.torsoToFloorRatio < 1.35
-                && ((dm.right50 > dm.left50 * 3.8 && dm.right50 > dm.torso50 * 1.12)
-                    || (dm.left50 > dm.right50 * 3.8 && dm.left50 > dm.torso50 * 1.12)))
+        let looksLikeSideHandReach = dm.torsoToFloorRatio < 0.85
+            && (dm.right50 > dm.torso50 * 1.55
+                || dm.left50 > dm.torso50 * 1.55
+                || (dm.right50 > dm.left50 * 3.8 && dm.right50 > dm.torso50 * 1.12)
+                || (dm.left50 > dm.right50 * 3.8 && dm.left50 > dm.torso50 * 1.12))
         let looksLikeForwardReachArm = dm.torsoToFloorRatio < 0.65
             && dm.torso25 < dm.floorNear50 * 0.72
             && (dm.right50 > dm.left50 * 1.65 || dm.left50 > dm.right50 * 1.65)
@@ -1321,20 +1332,51 @@ final class ObstacleControlLayer {
 
         let s0 = dm.strips.first ?? 0
         let s5 = dm.strips.last ?? 0
-        let flatSolidWallOrDoor = dm.torsoToFloorRatio >= 0.82
-            && dm.lowMidToFloorRatio >= 0.88
+
+        // Half-open doorway detection (verified on walk snap-239): one side is the angled door leaf/jamb
+        // while the opposite side opens deep into the next room/corridor (<= 0.66 * torso50 and <= 0.66 * opposite side).
+        // Guides user calmly with stereo CAUTION ("Dörrpost till vänster/höger") instead of false "Stanna! Vägg eller dörr!".
+        let rightOpensPastDoorLeaf = dm.torsoToFloorRatio >= 0.74
+            && dm.torsoToFloorRatio < 1.38
+            && dm.left50 >= 0.45
+            && dm.right50 > 0.05
+            && dm.right50 <= dm.torso50 * 0.75
+            && dm.right50 <= dm.left50 * 0.62
+        let leftOpensPastDoorLeaf = dm.torsoToFloorRatio >= 0.74
+            && dm.torsoToFloorRatio < 1.38
+            && dm.right50 >= 0.45
+            && dm.left50 > 0.05
+            && dm.left50 <= dm.torso50 * 0.75
+            && dm.left50 <= dm.right50 * 0.62
+        let looksLikeHalfOpenDoorway = rightOpensPastDoorLeaf || leftOpensPastDoorLeaf
+
+        // Pitch-compensated 3D floor-vs-wall thresholds:
+        // When handheld phone tilts steeply down (<= -28°), an empty floor 1.0–1.4 m ahead naturally yields t2f ~ 0.70..0.90 & lm2f ~ 0.90..1.08.
+        // Real close walls, closed doors, and dressers at <= -28° produce t2f >= 1.05 or lm2f >= 1.22.
+        let steepDownPitch = latestPitchDeg <= -28.0
+        let minFlatWallT2f = steepDownPitch ? 1.05 : 0.82
+        let minFlatWallLm2f = steepDownPitch ? 1.02 : 0.88
+        let minBroadT2fA = steepDownPitch ? 1.08 : 0.90
+        let minBroadT2fB = steepDownPitch ? 1.16 : 1.04
+        let minWaistLm2fA = steepDownPitch ? 1.24 : 1.05
+        let minWaistLm2fB = steepDownPitch ? 1.20 : 0.88
+        let minWaistT2fB = steepDownPitch ? 0.96 : 0.70
+
+        let flatSolidWallOrDoor = dm.torsoToFloorRatio >= minFlatWallT2f
+            && dm.lowMidToFloorRatio >= minFlatWallLm2f
             && s0 > 0.05
             && s5 >= s0 * 0.72
             && dm.torso25 >= dm.torso50 * 0.88
         let broadTorsoBarrier = flatSolidWallOrDoor
-            || (dm.torsoToFloorRatio >= 0.90 && dm.torso50 >= 0.45 && dm.torsoNorm >= 0.42)
-            || (dm.torsoToFloorRatio >= 1.04 && dm.lowMidToFloorRatio >= 0.98 && dm.torso50 >= 0.40 && dm.torsoNorm >= 0.22)
-        let waistKneeBarrier = (dm.torsoToFloorRatio >= 0.40 && dm.lowMidToFloorRatio >= 1.05 && dm.lowMid80 >= 0.56 && dm.torsoNorm >= 0.35)
-            || (dm.torsoToFloorRatio >= 0.70 && dm.lowMidToFloorRatio >= 0.88 && dm.lowMid80 >= 0.58 && dm.torsoNorm >= 0.44)
+            || (dm.torsoToFloorRatio >= minBroadT2fA && dm.torso50 >= 0.45 && dm.torsoNorm >= 0.42)
+            || (dm.torsoToFloorRatio >= minBroadT2fB && dm.lowMidToFloorRatio >= 0.98 && dm.torso50 >= 0.40 && dm.torsoNorm >= 0.22)
+        let waistKneeBarrier = (dm.torsoToFloorRatio >= 0.40 && dm.lowMidToFloorRatio >= minWaistLm2fA && dm.lowMid80 >= 0.56 && dm.torsoNorm >= 0.35)
+            || (dm.torsoToFloorRatio >= minWaistT2fB && dm.lowMidToFloorRatio >= minWaistLm2fB && dm.lowMid80 >= 0.58 && dm.torsoNorm >= 0.44)
 
         let barrierPresent = !looksLikeSideHandReach
             && !looksLikeForwardReachArm
             && !looksLikeOpenDoorway
+            && !looksLikeHalfOpenDoorway
             && (broadTorsoBarrier || waistKneeBarrier)
 
         if isActivelyWalking && barrierPresent {
@@ -1363,9 +1405,9 @@ final class ObstacleControlLayer {
             depthCautionStreak = 0
             lastGlobalStopTime = now
             lastGlobalCautionTime = now
-            let approxM = dm.torsoToFloorRatio >= 1.15 ? 0.8 : 1.1
+            let approxM = dm.torsoToFloorRatio >= 1.25 ? 0.8 : 1.0
             let ttc = max(0.4, approxM / max(0.55, speedMps))
-            let label = flatSolidWallOrDoor ? "Vägg eller dörr" : "Hinder framför"
+            let label = flatSolidWallOrDoor ? "Vägg eller dörr" : "Hinder"
             let spoken = flatSolidWallOrDoor ? "Stanna! Vägg eller dörr!" : "Stanna! Hinder framför!"
             lastWarningLabelSv = label
             lastWarningDirectionEn = "center"
@@ -1384,18 +1426,21 @@ final class ObstacleControlLayer {
             return (dec, nil, false)
         }
 
-        // 2B: Medium-range (~1.8–2.0 m) flat wall or closed door caution while walking (before acute stop threshold 0.82)
+        // 2B: Half-open doorway stereo caution OR Medium-range (~1.8–2.0 m) flat wall/closed door caution while walking
+        let minCautT2f = steepDownPitch ? 0.90 : 0.72
+        let maxCautT2f = minFlatWallT2f
         let mediumRangeWallOrDoor = !barrierPresent
             && !centerHasFurniture
-            && !looksLikeSideHandReach
             && !looksLikeForwardReachArm
             && !looksLikeOpenDoorway
-            && dm.torsoToFloorRatio >= 0.72
-            && dm.torsoToFloorRatio < 0.82
-            && dm.lowMidToFloorRatio >= 0.84
-            && s0 > 0.05
-            && s5 >= s0 * 0.65
-            && dm.torso25 >= dm.torso50 * 0.86
+            && (looksLikeHalfOpenDoorway
+                || (!looksLikeSideHandReach
+                    && dm.torsoToFloorRatio >= minCautT2f
+                    && dm.torsoToFloorRatio < maxCautT2f
+                    && dm.lowMidToFloorRatio >= 0.84
+                    && s0 > 0.05
+                    && s5 >= s0 * 0.65
+                    && dm.torso25 >= dm.torso50 * 0.86))
 
         if isActivelyWalking && mediumRangeWallOrDoor {
             depthCautionStreak += 1
@@ -1421,20 +1466,39 @@ final class ObstacleControlLayer {
             depthCautionStreak = 0
             depthCautionClearStreak = 0
             lastGlobalCautionTime = now
-            let approxM = 1.8
+            let approxM = looksLikeHalfOpenDoorway ? 1.2 : 1.8
             let ttc = max(0.8, approxM / max(0.55, speedMps))
-            lastWarningLabelSv = "Vägg eller dörr"
-            lastWarningDirectionEn = "center"
+            let cautLabel: String
+            let cautDirSv: String
+            let cautSpoken: String
+            if looksLikeHalfOpenDoorway {
+                cautLabel = "Öppen dörr"
+                if rightOpensPastDoorLeaf {
+                    cautDirSv = "till vänster"
+                    cautSpoken = "Dörrblad till vänster, öppning snett till höger."
+                    lastWarningDirectionEn = "left"
+                } else {
+                    cautDirSv = "till höger"
+                    cautSpoken = "Dörrblad till höger, öppning snett till vänster."
+                    lastWarningDirectionEn = "right"
+                }
+            } else {
+                cautLabel = "Vägg eller dörr"
+                cautDirSv = "framför"
+                cautSpoken = "Vägg eller dörr framför, två meter."
+                lastWarningDirectionEn = "center"
+            }
+            lastWarningLabelSv = cautLabel
             lastWarningAt = now
             let cautDec = ControlDecision(
                 level: .caution,
-                spokenMessage: "Vägg eller dörr framför, två meter.",
-                obstacleLabelSv: "Vägg eller dörr",
+                spokenMessage: cautSpoken,
+                obstacleLabelSv: cautLabel,
                 sourceTag: "d",
-                directionSv: "framför",
+                directionSv: cautDirSv,
                 distanceM: approxM,
                 timeToCollisionSec: (ttc * 10).rounded() / 10,
-                confidence: 0.82,
+                confidence: 0.84,
                 shouldSpeakNow: true,
                 didPassDoorway: passedDoorway
             )

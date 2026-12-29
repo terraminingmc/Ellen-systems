@@ -31,6 +31,7 @@ private final class CrossLayerSyncState {
     private var forcedDictationUntil: Double = 0
     private var forcedDictationHeardVoice = false
     private var micPreRollChunks: [Data] = []
+    private var lastAutoVoiceSnapshotAt: Double = 0
 
     func resetForSessionStart(now: Double = CACurrentMediaTime()) {
         lock.lock()
@@ -54,6 +55,7 @@ private final class CrossLayerSyncState {
         forcedDictationUntil = 0
         forcedDictationHeardVoice = false
         micPreRollChunks.removeAll(keepingCapacity: true)
+        lastAutoVoiceSnapshotAt = 0
         latestCameraFrameAt = now
         lock.unlock()
     }
@@ -176,7 +178,8 @@ private final class CrossLayerSyncState {
     enum MicGateAction {
         case ignore
         case sendAudio([Data])
-        case bargeInAndSendAudio([Data])
+        case openAndSendAudio([Data], shouldCaptureHiRes: Bool)
+        case bargeInAndSendAudio([Data], shouldCaptureHiRes: Bool)
         case sendStreamEnd
     }
 
@@ -244,9 +247,11 @@ private final class CrossLayerSyncState {
         }
 
         // Priority B: True Full-Duplex Barge-In while Gemini Live is speaking (with 300ms pre-roll so first word is NEVER clipped!):
+        // On external headset/smart glasses: effortless low threshold (0.024).
+        // On built-in iPhone loudspeaker: require strong close-mouth human speech (0.145 across 400ms) so Gemini's own loudspeaker voice (rms ~0.03..0.11) can NEVER barge-in on itself!
         if cloudPlaying {
-            let bargeThreshold: Float = externalHeadsetOrGlasses ? 0.024 : (voiceProcActive ? 0.048 : 0.075)
-            let requiredChunks: Int = externalHeadsetOrGlasses ? 2 : (voiceProcActive ? 3 : 4)
+            let bargeThreshold: Float = externalHeadsetOrGlasses ? 0.024 : 0.145
+            let requiredChunks: Int = externalHeadsetOrGlasses ? 2 : 4
             if rms >= bargeThreshold {
                 micBargeInStreak += 1
                 pushPreRollLocked(pcmChunk)
@@ -257,7 +262,9 @@ private final class CrossLayerSyncState {
                     awaitingCloudReplyUntil = 0
                     let burst = micPreRollChunks
                     micPreRollChunks.removeAll(keepingCapacity: true)
-                    return .bargeInAndSendAudio(burst)
+                    let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 2.2
+                    if shouldSnap { lastAutoVoiceSnapshotAt = now }
+                    return .bargeInAndSendAudio(burst, shouldCaptureHiRes: shouldSnap)
                 }
             } else {
                 micBargeInStreak = 0
@@ -268,7 +275,7 @@ private final class CrossLayerSyncState {
 
         micBargeInStreak = 0
 
-        let echoTailSec: Double = externalHeadsetOrGlasses ? 0.0 : (voiceProcActive ? 0.30 : 0.65)
+        let echoTailSec: Double = externalHeadsetOrGlasses ? 0.0 : (voiceProcActive ? 0.50 : 0.75)
         let inCloudEchoTail = echoTailSec > 0 && lastCloudAudioTime > 0 && (now - lastCloudAudioTime) < echoTailSec
         if inCloudEchoTail && !micGateOpen {
             micPreRollChunks.removeAll(keepingCapacity: true)
@@ -280,8 +287,13 @@ private final class CrossLayerSyncState {
             let openingNow = !micGateOpen
             micGateOpen = true
             micLastVoiceAt = now
-            let chunks = openingNow ? drainPreRollPlusCurrentLocked(pcmChunk) : [pcmChunk]
-            return .sendAudio(chunks)
+            if openingNow {
+                let chunks = drainPreRollPlusCurrentLocked(pcmChunk)
+                let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 2.2
+                if shouldSnap { lastAutoVoiceSnapshotAt = now }
+                return .openAndSendAudio(chunks, shouldCaptureHiRes: shouldSnap)
+            }
+            return .sendAudio([pcmChunk])
         }
 
         if micGateOpen {
@@ -511,10 +523,19 @@ final class GuideCoordinator: ObservableObject {
         audioEngine.triggerStartHaptic()
         audioEngine.playDictationReadyPip()
         stateMachine.transition(to: .listening, message: "Lyssnar på din fråga — tala i vanlig samtalston...")
-        // Push a crisp 960px frame right as the user starts asking their question so TV/fingers/objects are razor-sharp!
-        cameraSession.captureSnapshot(maxDim: 960.0, quality: 0.70, runLocalVision: false) { [weak self] hiJpeg, _ in
+        // Push a crisp 960px frame + offline Apple Vision OCR/barcode/3D-hand check right as the user starts asking their question!
+        cameraSession.captureSnapshot(maxDim: 960.0, quality: 0.72, runLocalVision: true) { [weak self] hiJpeg, vision in
+            guard let self else { return }
             if let hiJpeg {
-                self?.liveClient.sendVideoFrame(hiJpeg, force: true)
+                self.liveClient.sendVideoFrame(hiJpeg, force: true)
+            }
+            if let v = vision {
+                let handStr = v.handCount > 0 ? "\(v.handCount) hand, ca \(v.extendedFingerCount) utsträckta fingrar" : nil
+                self.liveClient.sendVisionContext(
+                    localOcrText: v.recognizedText,
+                    barcodeSummary: v.barcodeSummary,
+                    handSummary: handStr
+                )
             }
         }
         metrics.recordEvent("dictation_started", detail: "tap_to_dictate")
@@ -604,6 +625,7 @@ final class GuideCoordinator: ObservableObject {
         controlLayer.reset()
         yoloDetector.resetTracking()
         yoloDetector.setFinderTarget(nil)
+        yoloDetector.setUserMoving(false)
         lastHandledTurnResetCount = 0
         isCameraPausedBySystem = false
         lastCameraPauseWarnedAt = 0
@@ -723,6 +745,7 @@ final class GuideCoordinator: ObservableObject {
         audioEngine.speakLocal("Ledsagare avstängd.", urgent: false, delaySeconds: 0.22)
         cameraSession.stop()
         yoloDetector.setFinderTarget(nil)
+        yoloDetector.setUserMoving(false)
         yoloDetector.resetTracking()
         controlLayer.reset()
         lastHandledTurnResetCount = 0
@@ -812,6 +835,24 @@ final class GuideCoordinator: ObservableObject {
             }
         }
 
+        let cam = self.cameraSession
+
+        let captureHiResVoiceContext: () -> Void = {
+            cam.captureSnapshot(maxDim: 960.0, quality: 0.72, runLocalVision: true) { hiJpeg, vision in
+                if let hiJpeg {
+                    live.sendVideoFrame(hiJpeg, force: true)
+                }
+                if let v = vision {
+                    let handStr = v.handCount > 0 ? "\(v.handCount) hand, ca \(v.extendedFingerCount) utsträckta fingrar" : nil
+                    live.sendVisionContext(
+                        localOcrText: v.recognizedText,
+                        barcodeSummary: v.barcodeSummary,
+                        handSummary: handStr
+                    )
+                }
+            }
+        }
+
         // Delivered on `micEmitQueue` (NEVER on CoreAudio IO thread!)
         audioEngine.onMicPcm16kChunk = { pcm16k, rms in
             let action = shared.evaluateMicChunk(
@@ -830,11 +871,21 @@ final class GuideCoordinator: ObservableObject {
                 for ch in chunks {
                     live.sendAudioPcm16k(ch)
                 }
-            case .bargeInAndSendAudio(let chunks):
+            case .openAndSendAudio(let chunks, let shouldCaptureHiRes):
+                for ch in chunks {
+                    live.sendAudioPcm16k(ch)
+                }
+                if shouldCaptureHiRes {
+                    captureHiResVoiceContext()
+                }
+            case .bargeInAndSendAudio(let chunks, let shouldCaptureHiRes):
                 audio.preemptCloudAudioImmediately()
                 live.sendLocalPreempt()
                 for ch in chunks {
                     live.sendAudioPcm16k(ch)
+                }
+                if shouldCaptureHiRes {
+                    captureHiResVoiceContext()
                 }
             case .sendStreamEnd:
                 live.sendAudioStreamEnd()
@@ -1129,6 +1180,7 @@ final class GuideCoordinator: ObservableObject {
         // Layer 3: 50 Hz CoreMotion step detection + gyro/compass heading + 90°/180° turn reset
         cameraSession.onMotionReading = { [weak self] reading in
             let estimate = control.ingestMotion(reading)
+            yolo.setUserMoving(estimate.state == .walking && estimate.walkingSpeedMps >= 0.30)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.latestPitchDeg = estimate.pitchDeg

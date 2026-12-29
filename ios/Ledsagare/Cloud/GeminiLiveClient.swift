@@ -194,6 +194,23 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    /// Streams offline Apple Vision OCR, barcode, and 3D finger-pose context to the `/live` bridge cache
+    /// WITHOUT closing or interrupting an active user voice stream (`0x02` audio VAD).
+    func sendVisionContext(localOcrText: String?, barcodeSummary: String?, handSummary: String?) {
+        let ocr = localOcrText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let bc = barcodeSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hand = handSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !ocr.isEmpty || !bc.isEmpty || !hand.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self, self.isReady else { return }
+            var payload: [String: Any] = ["type": "vision_context"]
+            if !ocr.isEmpty { payload["localOcrText"] = ocr }
+            if !bc.isEmpty { payload["barcodeSummary"] = bc }
+            if !hand.isEmpty { payload["handSummary"] = hand }
+            self.sendJsonLocked(payload)
+        }
+    }
+
     func sendToolResponse(id: String, name: String, response: [String: Any] = ["result": "OK"]) {
         queue.async { [weak self] in
             guard let self, self.isReady else { return }

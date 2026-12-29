@@ -6,3 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
+walk_logs/
+tmp_walk_replay/

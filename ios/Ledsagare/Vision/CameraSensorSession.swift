@@ -614,24 +614,34 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
         var detectedHands = 0
         var totalExtendedFingers = 0
-        for hand in handRequest.results ?? [] where hand.confidence >= 0.45 {
-            guard let wrist = try? hand.recognizedPoint(.wrist), wrist.confidence >= 0.30 else { continue }
+        for hand in handRequest.results ?? [] where hand.confidence >= 0.40 {
+            guard let wrist = try? hand.recognizedPoint(.wrist), wrist.confidence >= 0.25 else { continue }
             detectedHands += 1
 
-            let fingerPairs: [(VNHumanHandPoseObservation.JointName, VNHumanHandPoseObservation.JointName)] = [
-                (.indexTip, .indexPIP),
-                (.middleTip, .middlePIP),
-                (.ringTip, .ringPIP),
-                (.littleTip, .littlePIP)
+            let fingerJoints: [(
+                VNHumanHandPoseObservation.JointName,
+                VNHumanHandPoseObservation.JointName,
+                VNHumanHandPoseObservation.JointName
+            )] = [
+                (.indexTip, .indexPIP, .indexMCP),
+                (.middleTip, .middlePIP, .middleMCP),
+                (.ringTip, .ringPIP, .ringMCP),
+                (.littleTip, .littlePIP, .littleMCP)
             ]
-            for (tipJoint, pipJoint) in fingerPairs {
+            for (tipJoint, pipJoint, mcpJoint) in fingerJoints {
                 if let tip = try? hand.recognizedPoint(tipJoint),
                    let pip = try? hand.recognizedPoint(pipJoint),
-                   tip.confidence >= 0.35,
-                   pip.confidence >= 0.30 {
-                    let tipDist = hypot(tip.location.x - wrist.location.x, tip.location.y - wrist.location.y)
-                    let pipDist = max(0.01, hypot(pip.location.x - wrist.location.x, pip.location.y - wrist.location.y))
-                    if tipDist >= pipDist * 1.18 {
+                   tip.confidence >= 0.32,
+                   pip.confidence >= 0.28 {
+                    let tipToWrist = hypot(tip.location.x - wrist.location.x, tip.location.y - wrist.location.y)
+                    let pipToWrist = max(0.01, hypot(pip.location.x - wrist.location.x, pip.location.y - wrist.location.y))
+                    if let mcp = try? hand.recognizedPoint(mcpJoint), mcp.confidence >= 0.25 {
+                        let tipToMcp = hypot(tip.location.x - mcp.location.x, tip.location.y - mcp.location.y)
+                        let pipToMcp = max(0.01, hypot(pip.location.x - mcp.location.x, pip.location.y - mcp.location.y))
+                        if tipToWrist >= pipToWrist * 1.13 && tipToMcp >= pipToMcp * 1.12 {
+                            totalExtendedFingers += 1
+                        }
+                    } else if tipToWrist >= pipToWrist * 1.15 {
                         totalExtendedFingers += 1
                     }
                 }
@@ -641,13 +651,13 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
                let thumbIp = try? hand.recognizedPoint(.thumbIP),
                let pinkyMcp = try? hand.recognizedPoint(.littleMCP),
                let indexMcp = try? hand.recognizedPoint(.indexMCP),
-               thumbTip.confidence >= 0.35,
-               thumbIp.confidence >= 0.30,
-               pinkyMcp.confidence >= 0.30 {
+               thumbTip.confidence >= 0.32,
+               thumbIp.confidence >= 0.28,
+               pinkyMcp.confidence >= 0.25 {
                 let tipToPinky = hypot(thumbTip.location.x - pinkyMcp.location.x, thumbTip.location.y - pinkyMcp.location.y)
                 let ipToPinky = max(0.01, hypot(thumbIp.location.x - pinkyMcp.location.x, thumbIp.location.y - pinkyMcp.location.y))
                 let tipToIndex = hypot(thumbTip.location.x - indexMcp.location.x, thumbTip.location.y - indexMcp.location.y)
-                if tipToPinky >= ipToPinky * 1.16 && tipToIndex >= 0.055 {
+                if tipToPinky >= ipToPinky * 1.12 && tipToIndex >= 0.045 {
                     totalExtendedFingers += 1
                 }
             }

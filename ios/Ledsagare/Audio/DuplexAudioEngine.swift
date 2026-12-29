@@ -21,9 +21,9 @@ private final class CloudPcmRingBuffer {
         self.storage = [Float](repeating: 0, count: self.capacity)
     }
 
-    var isPlayingOrDraining: Bool {
+    func isPlayingOrDraining(tailSec: Double) -> Bool {
         lock.lock()
-        let active = count > 0 || (lastNonEmptyAt > 0 && (CACurrentMediaTime() - lastNonEmptyAt) < 0.18)
+        let active = count > 0 || (lastNonEmptyAt > 0 && (CACurrentMediaTime() - lastNonEmptyAt) < tailSec)
         lock.unlock()
         return active
     }
@@ -202,9 +202,10 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         return "\(routeStr) vol=\(volPct)%"
     }
 
-    /// True while Gemini Live cloud voice audio is currently playing or draining from the ring buffer.
+    /// True while Gemini Live cloud voice audio is currently playing or acoustically decaying from the loudspeaker.
+    /// Holds 0.48s on built-in iPhone loudspeaker so room/speaker echo never triggers false barge-in, and 0.12s on headsets.
     var isCloudAudioPlaying: Bool {
-        cloudRingBuffer.isPlayingOrDraining
+        cloudRingBuffer.isPlayingOrDraining(tailSec: isExternalHeadsetOrGlassesRoute ? 0.12 : 0.48)
     }
 
     /// True while a local chime, stop alert tone, or local Swedish speech is playing (plus short echo tail).

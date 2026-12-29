@@ -1,6 +1,9 @@
 import { useState } from "react";
 
 const LATEST_IPA_URL =
+  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.5.ipa";
+
+const ROLLBACK_IPA_URL =
   "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.4.ipa";
 
 function fallbackCopy(text: string): boolean {
@@ -48,13 +51,23 @@ function speakStatus(message: string) {
 }
 
 export function CopyHubPage() {
-  const [copied, setCopied] = useState(false);
+  const [copiedVersion, setCopiedVersion] = useState<"0.5.5" | "0.5.4" | null>(null);
 
   const handleCopyLatestIpa = async () => {
     const ok = await copyTextReliably(LATEST_IPA_URL);
     if (ok) {
-      setCopied(true);
-      speakStatus("Klart! Länken till Ledsagare version 0.5.4 är kopierad till urklipp.");
+      setCopiedVersion("0.5.5");
+      speakStatus("Klart! Länken till nya Ledsagare version 0.5.5 är kopierad till urklipp.");
+    }
+  };
+
+  const handleCopyRollbackIpa = async () => {
+    const ok = await copyTextReliably(ROLLBACK_IPA_URL);
+    if (ok) {
+      setCopiedVersion("0.5.4");
+      speakStatus(
+        "Klart! Återställningslänken till föregående version Ledsagare 0.5.4 är kopierad till urklipp."
+      );
     }
   };
 
@@ -63,9 +76,11 @@ export function CopyHubPage() {
       <h1 className="text-2xl font-bold">Ledsagare — Kopiera fil-länk</h1>
 
       <p role="status" aria-live="assertive" className="text-lg font-semibold text-amber-300">
-        {copied
-          ? "Länken till Ledsagare 0.5.4 ligger nu i ditt urklipp. Klistra in den manuellt i AltLoad när du själv vill."
-          : "Den här knappen kopierar bara textlänken till urklipp. Den öppnar inga appar och startar inga genvägar."}
+        {copiedVersion === "0.5.5"
+          ? "Länken till nya Ledsagare 0.5.5 ligger nu i ditt urklipp. Klistra in den manuellt i AltLoad när du själv vill."
+          : copiedVersion === "0.5.4"
+            ? "Återställningslänken till sparade Ledsagare 0.5.4 ligger nu i ditt urklipp. Klistra in den i AltLoad om du vill rulla tillbaka."
+            : "Välj senaste versionen 0.5.5 eller sparad återställning 0.5.4. Knapparna kopierar bara textlänken till urklipp."}
       </p>
 
       <button
@@ -73,9 +88,19 @@ export function CopyHubPage() {
         onClick={() => void handleCopyLatestIpa()}
         className="w-full min-h-32 px-6 py-5 rounded-2xl bg-amber-300 text-black text-2xl font-extrabold text-left active:scale-[0.98]"
       >
-        {copied
-          ? "Kopierad! (Ledsagare 0.5.4)"
-          : "Kopiera länk till Ledsagare 0.5.4"}
+        {copiedVersion === "0.5.5"
+          ? "Kopierad! (Ledsagare 0.5.5)"
+          : "Kopiera länk till Ledsagare 0.5.5"}
+      </button>
+
+      <button
+        type="button"
+        onClick={() => void handleCopyRollbackIpa()}
+        className="w-full min-h-24 px-6 py-4 rounded-2xl border-2 border-neutral-400 bg-neutral-900 text-white text-xl font-bold text-left active:scale-[0.98]"
+      >
+        {copiedVersion === "0.5.4"
+          ? "Kopierad återställning! (Ledsagare 0.5.4)"
+          : "Återställ föregående version (Ledsagare 0.5.4)"}
       </button>
     </main>
   );

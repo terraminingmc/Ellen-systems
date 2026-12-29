@@ -160,6 +160,17 @@ jobs:
           zip -r -y Ledsagare-unsigned.ipa Payload
           ls -lh Ledsagare-unsigned.ipa
 
+      - name: Fetch existing builds branch for guaranteed rollback preservation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf prev_builds
+          if git clone --depth 1 --branch builds "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" prev_builds; then
+            ls -lh prev_builds
+          else
+            mkdir -p prev_builds
+          fi
+
       - name: Generate AltLoad/AltStore source manifest (apps.json)
         working-directory: ios
         run: |
@@ -172,6 +183,23 @@ jobs:
           cp Ledsagare-unsigned.ipa "${VERSIONED_IPA}"
           IPA_URL="https://raw.githubusercontent.com/${REPO}/builds/${VERSIONED_IPA}"
           ICON_URL="https://raw.githubusercontent.com/${REPO}/main/public/pwa-512x512.png"
+
+          ROLLBACK_ENTRY=""
+          if [ "${VERSION}" != "0.5.4" ] && [ -f "../prev_builds/Ledsagare-0.5.4.ipa" ]; then
+            RB_SIZE=$(stat -f%z "../prev_builds/Ledsagare-0.5.4.ipa")
+            RB_URL="https://raw.githubusercontent.com/${REPO}/builds/Ledsagare-0.5.4.ipa"
+            ROLLBACK_ENTRY=",
+                  {
+                    \"version\": \"0.5.4\",
+                    \"buildVersion\": \"17\",
+                    \"date\": \"2026-12-29T00:00:00Z\",
+                    \"localizedDescription\": \"Sparad återställningsversion Ledsagare 0.5.4 (17).\",
+                    \"downloadURL\": \"${RB_URL}\",
+                    \"size\": ${RB_SIZE},
+                    \"minOSVersion\": \"16.0\"
+                  }"
+          fi
+
           cat > apps.json <<EOF
           {
             "name": "Ledsagare Native",
@@ -197,11 +225,11 @@ jobs:
                     "version": "${VERSION}",
                     "buildVersion": "${BUILD_VER}",
                     "date": "${RELEASE_DATE}",
-                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — Full 3-lagers Ledsagare: 28 FPS YOLO11s-384 (ANE) + parallellt 3D-djup (GPU), riktig trapp-/arm-/linsskydd och live Gemini rums- och objektsbeskrivning.",
+                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — Värmestyrning för iPhone 13 mini, kalibrerad Stopp/Försiktighet utan larmtrötthet, dörröppnings- och trappgeometri, ekosäkrad full-duplex samt 960px + 3D-hand/OCR vid spontana röstfrågor.",
                     "downloadURL": "${IPA_URL}",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"
-                  }
+                  }${ROLLBACK_ENTRY}
                 ],
                 "permissions": [],
                 "userPermissions": {}
@@ -212,21 +240,29 @@ jobs:
           EOF
           cat apps.json
 
-      - name: Publish zero-redirect IPA and apps.json to builds branch
+      - name: Publish zero-redirect IPA and apps.json to builds branch (preserving v0.5.4 rollback)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" ios/build/Ledsagare.app/Info.plist)
           TMP_DIR=$(mktemp -d)
+          # Always preserve pinned v0.5.4 rollback IPA plus up to 2 most recent versioned IPAs
+          if [ -f "prev_builds/Ledsagare-0.5.4.ipa" ]; then
+            cp "prev_builds/Ledsagare-0.5.4.ipa" "$TMP_DIR/"
+          fi
+          for old_ipa in $(ls -1 prev_builds/Ledsagare-[0-9]*.ipa 2>/dev/null | sort -V | tail -n 2); do
+            cp "$old_ipa" "$TMP_DIR/"
+          done
           cp "ios/Ledsagare-${VERSION}.ipa" "$TMP_DIR/"
           cp ios/Ledsagare-unsigned.ipa "$TMP_DIR/Ledsagare-latest.ipa"
           cp ios/apps.json "$TMP_DIR/"
+          ls -lh "$TMP_DIR"
           cd "$TMP_DIR"
           git init -b builds
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .
-          git commit -m "build: Ledsagare ${VERSION}"
+          git commit -m "build: Ledsagare ${VERSION} (with rollback)"
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push --force origin builds
 

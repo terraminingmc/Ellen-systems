@@ -123,6 +123,16 @@ const REMEMBER_OBJECT_TOOL: FunctionDeclaration = {
   },
 };
 
+const GET_LOCAL_DETAIL_TOOL: FunctionDeclaration = {
+  name: "get_local_detail_reading",
+  description:
+    "Hämtar telefonens senaste lokala högupplösta textavläsning (svensk/engelsk OCR), streckkod/QR-kod och 3D-hand/fingerräkning på under 1 millisekund. Anropa direkt detta verktyg när användaren muntligt ber dig läsa en text, etikett, flaska, förpackning, skylt, skärm eller post, eller frågar hur många fingrar som hålls upp.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {},
+  },
+};
+
 const SESSION_MEMORY_TTL_MS = 2 * 60 * 60 * 1000;
 const liveResumptionHandles = new Map<string, { handle: string; updatedAt: number }>();
 const walkVisualMemory = new Map<
@@ -189,9 +199,9 @@ BESKRIVNINGAR I GÅNGORDNING & TEMPO:
 - Vid vändning i samma rum (90 eller 180 grader): säg BARA EN enda kort mening om vad som nu är rakt fram och verkligt avstånd — ge INTE en ny rumsbeskrivning.
 
 TEXTLÄSNING, TV, VARDAGSDETALJER, LJUDFYR, VISUELLT MINNE & TYSTNAD:
-- Läs skyltar, husnummer, menyer, post, displayer, apparatknappar, förpackningar, streckkoder/QR-koder och dokument exakt när användaren ber om det eller när det hjälper. Säg tydligt om något är svårläst eller delvis skymt.
+- Läs skyltar, husnummer, menyer, post, displayer, apparatknappar, förpackningar, streckkoder/QR-koder och dokument exakt när användaren ber om det eller när det hjälper. Om användaren muntligt ber dig läsa en text/etikett/förpackning/kod, anropa get_local_detail_reading direkt som stöd mot den högupplösta kamerabilden. Säg tydligt om något är svårläst eller delvis skymt.
 - TV & SKÄRMAR: När användaren tittar på TV eller en skärm och frågar vad som visas, beskriv bilden konkret och levande (vem eller vad som syns och vad som händer i scenen) och läs eventuell undertext, matchställning eller rubrik högt.
-- FINGRAR, HÄNDER & HITTA SAKER MED 3D-LJUDFYR: Om användaren frågar hur många fingrar som hålls upp, räkna noggrant i bilden (med stöd av lokal handdata om den finns) och svara rakt. Om användaren ber om att hitta eller greppa ett föremål eller en fri öppning (t.ex. "Hitta min kopp", "Hitta fjärrkontrollen", "Hitta en stol", "Var är väskan?", "Ljudfyr mot öppningen"), anropa direkt set_object_finder så att telefonens 30 FPS 3D-ljudfyr i stereo leder handen rätt, och ange även kort läget i decimeter/centimeter om du ser objektet (t.ex. "Kaffekoppen står tjugo centimeter snett till höger, ljudfyren är igång."). Stäng av med set_object_finder(target="off") om användaren ber dig sluta söka.
+- FINGRAR, HÄNDER & HITTA SAKER MED 3D-LJUDFYR: Om användaren frågar hur många fingrar som hålls upp, anropa get_local_detail_reading och räkna noggrant i bilden (med stöd av lokal 3D-handdata om den finns) och svara rakt. Om användaren ber om att hitta eller greppa ett föremål eller en fri öppning (t.ex. "Hitta min kopp", "Hitta fjärrkontrollen", "Hitta en stol", "Var är väskan?", "Ljudfyr mot öppningen"), anropa direkt set_object_finder så att telefonens 30 FPS 3D-ljudfyr i stereo leder handen rätt, och ange även kort läget i decimeter/centimeter om du ser objektet (t.ex. "Kaffekoppen står tjugo centimeter snett till höger, ljudfyren är igång."). Stäng av med set_object_finder(target="off") om användaren ber dig sluta söka.
 - VISUELLT KORTTIDSMINNE: Om du tydligt ser personliga småsaker (t.ex. nycklar, plånbok, glasögon, fjärrkontroll, kaffekopp, medicin, jacka, väska) eller om användaren ber dig komma ihåg var något ligger, anropa remember_object_location så att du minns platsen om användaren frågar senare under passet.
 - KAMERALAMPA: Om användaren ber dig tända eller släcka lampan/ficklampan, anropa direkt set_flashlight och bekräfta kort.
 - Svara rakt, kort och tydligt på frågor. Hälsa ALDRIG med "Välkommen" eller presentera dig själv — börja alltid direkt med det du ser.
@@ -464,6 +474,49 @@ function formatDynamicSyncCue(
     obstacleCount: obstacleTexts.length,
     hadRecentWarning,
   };
+}
+
+function normalizeEchoWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-zåäö0-9\s]/gi, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+}
+
+function isLikelyModelSelfEcho(
+  userText: string,
+  currentModelText: string,
+  recentModelUtterances: Array<{ text: string; at: number }>,
+  now = Date.now()
+): boolean {
+  const trimmed = userText.trim();
+  if (!trimmed || trimmed.includes("?")) return false;
+  if (/^(?:var|vad|hur|vem|vilken|vilket|finns|kan|läs|hitta|markera|anteckna|notera|missade|falsklarm|tänd|släck|avsluta|stäng)\b/i.test(trimmed)) {
+    return false;
+  }
+  const userWords = normalizeEchoWords(trimmed);
+  if (userWords.length < 3) return false;
+
+  const candidates: string[] = [];
+  if (currentModelText.trim()) candidates.push(currentModelText);
+  for (const item of recentModelUtterances) {
+    if (now - item.at <= 14000 && item.text.trim()) {
+      candidates.push(item.text);
+    }
+  }
+  for (const cand of candidates) {
+    const modelWords = new Set(normalizeEchoWords(cand));
+    if (modelWords.size < 3) continue;
+    let hits = 0;
+    for (const w of userWords) {
+      if (modelWords.has(w)) hits += 1;
+    }
+    if (hits >= 3 && hits / userWords.length >= 0.72) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function sendJson(ws: WebSocket, payload: Record<string, unknown>) {
@@ -931,13 +984,23 @@ async function startServer() {
           tintColor: "#22C55E",
           versions: [
             {
+              version: "0.5.5",
+              buildVersion: "18",
+              date: new Date().toISOString(),
+              localizedDescription: "Senaste bygget av Ledsagare Native v0.5.5.",
+              downloadURL:
+                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.5.ipa",
+              size: 78829350,
+              minOSVersion: "16.0",
+            },
+            {
               version: "0.5.4",
               buildVersion: "17",
-              date: new Date().toISOString(),
-              localizedDescription: "Senaste bygget av Ledsagare Native v0.5.4.",
+              date: "2026-12-28T23:00:00Z",
+              localizedDescription: "Sparad återställningsversion: Ledsagare Native v0.5.4.",
               downloadURL:
                 "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.4.ipa",
-              size: 125242,
+              size: 78829350,
               minOSVersion: "16.0",
             },
           ],
@@ -1563,6 +1626,45 @@ self.addEventListener("activate", (event) => {
     let currentPromptMotionState: string | null = null;
     let currentPromptTempo: string | null = null;
     const recentCloudUtterances: string[] = [];
+    const recentCloudTimedUtterances: Array<{ text: string; at: number }> = [];
+    let latestLocalVisionContext: {
+      localOcrText: string;
+      barcodeSummary: string;
+      handSummary: string;
+      updatedAt: number;
+    } | null = null;
+
+    const cacheIncomingLocalVision = (
+      rawOcr: unknown,
+      rawBarcode: unknown,
+      rawHand: unknown
+    ) => {
+      const cleanOcr =
+        typeof rawOcr === "string"
+          ? rawOcr
+              .replace(/[\r\n\t]+/g, " / ")
+              .replace(/[^a-zA-ZåäöÅÄÖ0-9 .,;:!?/+\-()%'"€$kr]/g, "")
+              .trim()
+              .slice(0, 360)
+          : "";
+      const cleanBarcode =
+        typeof rawBarcode === "string"
+          ? rawBarcode
+              .replace(/[\r\n\t]+/g, " ")
+              .replace(/[^a-zA-ZåäöÅÄÖ0-9 .,;:!?/+\-_=#&%]/g, "")
+              .trim()
+              .slice(0, 180)
+          : "";
+      const cleanHand = sanitizeShortSv(rawHand, 80);
+      if (cleanOcr || cleanBarcode || cleanHand) {
+        latestLocalVisionContext = {
+          localOcrText: cleanOcr,
+          barcodeSummary: cleanBarcode,
+          handSummary: cleanHand,
+          updatedAt: Date.now(),
+        };
+      }
+    };
 
     const maybeEmitTranscriptBookmark = (spokenText: string) => {
       const trimmed = spokenText.trim();
@@ -1599,6 +1701,12 @@ self.addEventListener("activate", (event) => {
       const userText = pendingUserInputText.trim();
       if (!userText) return;
       pendingUserInputText = "";
+      if (isLikelyModelSelfEcho(userText, turnOutputText, recentCloudTimedUtterances)) {
+        walkSessionManager.logEvent(sid, "server", "self_echo_ignored", {
+          text: userText.slice(0, 160),
+        });
+        return;
+      }
       walkSessionManager.logEvent(sid, "server", "user_said", {
         text: userText,
       });
@@ -1633,6 +1741,10 @@ self.addEventListener("activate", (event) => {
         recentCloudUtterances.push(trimmedText.slice(0, 95));
         if (recentCloudUtterances.length > 3) {
           recentCloudUtterances.shift();
+        }
+        recentCloudTimedUtterances.push({ text: trimmedText.slice(0, 220), at: now });
+        if (recentCloudTimedUtterances.length > 6) {
+          recentCloudTimedUtterances.shift();
         }
       }
       walkSessionManager.logEvent(sid, "server", "cloud_turn_end", turnSummary);
@@ -1691,6 +1803,7 @@ self.addEventListener("activate", (event) => {
                 SET_FLASHLIGHT_TOOL,
                 SET_OBJECT_FINDER_TOOL,
                 REMEMBER_OBJECT_TOOL,
+                GET_LOCAL_DETAIL_TOOL,
               ],
             },
           ],
@@ -1891,6 +2004,41 @@ self.addEventListener("activate", (event) => {
                         id: call.id,
                         name: call.name,
                         response: { result: "OK" },
+                      },
+                    ],
+                  });
+                } catch {
+                  // Ignore if session closing
+                }
+              } else if (call.id && call.name === "get_local_detail_reading") {
+                const nowTs = Date.now();
+                const freshCtx =
+                  latestLocalVisionContext && nowTs - latestLocalVisionContext.updatedAt <= 15000
+                    ? latestLocalVisionContext
+                    : null;
+                const toolResp: Record<string, unknown> = freshCtx
+                  ? {
+                      localOcrText: freshCtx.localOcrText || null,
+                      barcodeSummary: freshCtx.barcodeSummary || null,
+                      handSummary: freshCtx.handSummary || null,
+                      ageMs: nowTs - freshCtx.updatedAt,
+                    }
+                  : {
+                      status:
+                        "Ingen färsk lokal detaljavläsning cachad — läs direkt ur den högupplösta kamerabilden.",
+                    };
+                walkSessionManager.logEvent(sid, "server", "tool_get_local_detail", {
+                  hasFreshCtx: Boolean(freshCtx),
+                  hasOcr: Boolean(freshCtx?.localOcrText),
+                  hasHand: Boolean(freshCtx?.handSummary),
+                });
+                try {
+                  session?.sendToolResponse({
+                    functionResponses: [
+                      {
+                        id: call.id,
+                        name: call.name,
+                        response: toolResp,
                       },
                     ],
                   });
@@ -2144,6 +2292,11 @@ self.addEventListener("activate", (event) => {
           response?: Record<string, unknown>;
         };
 
+        if (msg.type === "vision_context") {
+          cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary);
+          return;
+        }
+
         if (msg.type === "audio_stream_end") {
           closeOpenAudioStream("client_gate_closed");
           return;
@@ -2247,6 +2400,7 @@ self.addEventListener("activate", (event) => {
             );
           }
         } else if (msg.type === "describe_now") {
+          cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary);
           if (isModelSpeaking) {
             droppingInterruptedTail = true;
             dropTailUntil = Date.now() + 650;
@@ -2274,6 +2428,7 @@ self.addEventListener("activate", (event) => {
             { ...speedMeta, tempo: syncInfo.tempo }
           );
         } else if (msg.type === "read_text") {
+          cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary);
           if (isModelSpeaking) {
             droppingInterruptedTail = true;
             dropTailUntil = Date.now() + 650;

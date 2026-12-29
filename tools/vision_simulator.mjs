@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Ledsagare Native v0.5.4 — Offline Vision + 3D Depth + Layer 3 Control Simulator
+ * Ledsagare Native v0.5.5 — Offline Vision + 3D Depth + Layer 3 Control Simulator
  *
  * Runs REAL ONNX neural networks (YOLO11 + MiDaS 3D depth normalized exactly like
  * Apple DepthAnythingV2SmallF16's relu/reduce_max [0..1] disparity output) against
@@ -403,9 +403,9 @@ async function runDepth(session, imgPath) {
     s0 >= 0.25 &&
     midValley <= s0 * 0.72 &&
     upperBounce >= midValley * 1.32 &&
-    torso50 >= floorNear50 * 0.72 &&
+    torso50 >= floorNear50 * 0.58 &&
     stepRowPeaks >= 4 &&
-    (hvEdgeRatio >= 1.55 || (stepRowPeaks >= 6 && hvEdgeRatio >= 1.05));
+    (hvEdgeRatio >= 1.42 || (stepRowPeaks >= 6 && hvEdgeRatio >= 1.05));
   const hasApproachStairwellTrough =
     s0 >= 0.45 &&
     stepRowPeaks >= 4 &&
@@ -418,11 +418,18 @@ async function runDepth(session, imgPath) {
     s3 <= s1 * 0.38 &&
     hvEdgeRatio >= 1.70 &&
     stepRowPeaks >= 4;
+  const hasSteepBrinkDrop =
+    torsoToFloorRatio >= 1.45 &&
+    s0 >= 0.18 &&
+    s0 <= upperBounce * 0.75 &&
+    stepRowPeaks >= 4 &&
+    hvEdgeRatio >= 1.42;
 
   const hasDropOffTrough =
     hasStairwellUValley ||
     hasApproachStairwellTrough ||
-    hasNearFootCliffDrop;
+    hasNearFootCliffDrop ||
+    hasSteepBrinkDrop;
 
   const upHvMin = meanRowLuma < 75 ? 2.05 : 2.55;
   const hasRisingStepWall =
@@ -516,14 +523,14 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, is
     ["dining table", "oven", "refrigerator", "chair", "couch"].includes(d.clsName)
   );
 
-  // 4. Priority 1A: 3D Depth Stairs DOWN (v0.5.3: supports chest-mount -3..-14° as well as handheld -14..-58°!)
+  // 4. Priority 1A: 3D Depth Stairs DOWN (v0.5.5: 128x128 top-down tread edges + steep brink + chest-mount -3..-58°)
   const pitchInStairRange = pitchDeg <= -3 && pitchDeg >= -58;
   if (
     !centerHasFurniture &&
     pitchInStairRange &&
     m.hasDropOffTrough &&
     m.stepRowPeaks >= 4 &&
-    (m.hvEdgeRatio >= 1.55 || (m.stepRowPeaks >= 6 && m.hvEdgeRatio >= 1.05))
+    (m.hvEdgeRatio >= 1.42 || (m.stepRowPeaks >= 6 && m.hvEdgeRatio >= 1.05))
   ) {
     return { action: "ACUTE_STOP: Stanna! Trappa nedåt!", filteredDetections, rugRejected };
   }
@@ -543,15 +550,17 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, is
     return eff;
   };
 
-  // 6. Priority 1C: YOLO Acute Stop (center corridor + close distance/TTC with 3D-depth box fusion)
-  const staticStopMeters = Math.max(1.05, Math.min(1.50, 0.80 + walkingSpeedMps * 0.48));
+  // 6. Priority 1C: YOLO Acute Stop (v0.5.5: true body-center corridor for static furniture -> side chairs/tables route to calm stereo CAUTION!)
+  const staticStopMeters = Math.max(0.88, Math.min(1.45, 0.58 + walkingSpeedMps * 0.56));
   for (const d of filteredDetections) {
     const cx = (d.box.x1 + d.box.x2) * 0.5;
     const overlap = Math.max(0, Math.min(d.box.x2, 0.67) - Math.max(d.box.x1, 0.33));
-    const inStopCorridor = d.box.y1 <= 0.60 && ((overlap >= 0.18 && cx >= 0.35 && cx <= 0.65) || overlap >= 0.27);
     const effDist = fusedDistM(d);
+    const inStopCorridor = d.prof.moving
+      ? d.box.y1 <= 0.62 && ((overlap >= 0.18 && cx >= 0.34 && cx <= 0.66) || overlap >= 0.27)
+      : d.box.y1 <= 0.58 && ((overlap >= 0.20 && cx >= 0.38 && cx <= 0.62) || (overlap >= 0.30 && effDist <= 0.85));
     const ttc = effDist / Math.max(0.45, walkingSpeedMps);
-    if (inStopCorridor && effDist <= 1.55 && (ttc <= 1.55 || effDist <= staticStopMeters)) {
+    if (inStopCorridor && effDist <= 1.48 && (ttc <= 1.40 || effDist <= staticStopMeters)) {
       return {
         action: `ACUTE_STOP: Stanna! ${d.sv}! (d=${effDist}m, rawD=${d.distM}m, ttc=${ttc.toFixed(1)}s, conf=${d.conf})`,
         filteredDetections,
@@ -560,10 +569,11 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, is
     }
   }
 
-  // 7. Priority 1D: 3D Depth Solid Barrier (closed door, wall, wardrobe, dresser, counter)
+  // 7. Priority 1D: 3D Depth Solid Barrier (v0.5.5: pitch-compensated steep-floor guard + half-open doorway routing)
   const looksLikeSideHandReach =
-    m.right50 > m.torso50 * 1.55 ||
-    m.left50 > m.torso50 * 1.55;
+    m.torsoToFloorRatio < 0.85 &&
+    (m.right50 > m.torso50 * 1.55 ||
+      m.left50 > m.torso50 * 1.55);
   const looksLikeForwardReachArm =
     m.torsoToFloorRatio < 0.65 &&
     m.torso25 < m.floorNear50 * 0.72 &&
@@ -572,36 +582,76 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, is
     m.torso25 > 0 &&
     m.torso25 < m.floorNear50 * 0.76 &&
     m.torso25 < m.torso50 * 0.78;
+  const rightClearlyOpen =
+    m.torsoToFloorRatio >= 0.74 &&
+    m.torsoToFloorRatio < 1.38 &&
+    m.left50 >= 0.45 &&
+    m.right50 > 0.05 &&
+    m.right50 <= m.left50 * 0.62 &&
+    m.right50 <= m.torso50 * 0.75;
+  const leftClearlyOpen =
+    m.torsoToFloorRatio >= 0.74 &&
+    m.torsoToFloorRatio < 1.38 &&
+    m.right50 >= 0.45 &&
+    m.left50 > 0.05 &&
+    m.left50 <= m.right50 * 0.62 &&
+    m.left50 <= m.torso50 * 0.75;
+  const looksLikeHalfOpenDoorway = rightClearlyOpen || leftClearlyOpen;
+
+  const steepDownTilt = pitchDeg <= -28.0;
+  const minFlatWallT2f = steepDownTilt ? 1.05 : 0.82;
+  const minBroadT2fA = steepDownTilt ? 1.10 : 0.90;
+  const minBroadT2fB = steepDownTilt ? 1.18 : 1.04;
+  const minWaistLm2fA = steepDownTilt ? 1.24 : 1.05;
+  const minWaistLm2fB = steepDownTilt ? 1.20 : 0.88;
+
   const flatSolidWallOrDoor =
-    m.torsoToFloorRatio >= 0.82 &&
-    m.lowMidToFloorRatio >= 0.88 &&
+    m.torsoToFloorRatio >= minFlatWallT2f &&
+    m.lowMidToFloorRatio >= (steepDownTilt ? 1.06 : 0.88) &&
     m.strips[5] >= m.strips[0] * 0.72 &&
     m.torso25 >= m.torso50 * 0.88;
   const broadTorsoBarrier =
     flatSolidWallOrDoor ||
-    (m.torsoToFloorRatio >= 0.90 && m.torso50 >= 0.45 && m.torsoNorm >= 0.42) ||
-    (m.torsoToFloorRatio >= 1.04 && m.lowMidToFloorRatio >= 0.98 && m.torso50 >= 0.40 && m.torsoNorm >= 0.22);
+    (m.torsoToFloorRatio >= minBroadT2fA && m.torso50 >= 0.45 && m.torsoNorm >= 0.42) ||
+    (m.torsoToFloorRatio >= minBroadT2fB && m.lowMidToFloorRatio >= (steepDownTilt ? 1.12 : 0.98) && m.torso50 >= 0.40 && m.torsoNorm >= 0.22);
   const waistKneeBarrier =
-    (m.torsoToFloorRatio >= 0.40 && m.lowMidToFloorRatio >= 1.05 && m.lowMid80 >= 0.56 && m.torsoNorm >= 0.35) ||
-    (m.torsoToFloorRatio >= 0.70 && m.lowMidToFloorRatio >= 0.88 && m.lowMid80 >= 0.58 && m.torsoNorm >= 0.44);
+    (m.torsoToFloorRatio >= (steepDownTilt ? 0.82 : 0.40) && m.lowMidToFloorRatio >= minWaistLm2fA && m.lowMid80 >= 0.56 && m.torsoNorm >= 0.35) ||
+    (m.torsoToFloorRatio >= (steepDownTilt ? 0.96 : 0.70) && m.lowMidToFloorRatio >= minWaistLm2fB && m.lowMid80 >= 0.58 && m.torsoNorm >= 0.44);
 
-  const barrierPresent = !looksLikeSideHandReach && !looksLikeForwardReachArm && !looksLikeOpenDoorway && (broadTorsoBarrier || waistKneeBarrier);
+  const barrierPresent =
+    !looksLikeSideHandReach &&
+    !looksLikeForwardReachArm &&
+    !looksLikeOpenDoorway &&
+    !looksLikeHalfOpenDoorway &&
+    (broadTorsoBarrier || waistKneeBarrier);
   if (barrierPresent) {
     const label = flatSolidWallOrDoor ? "Vägg eller dörr" : "Hinder";
     return {
-      action: `ACUTE_STOP (3D-djup): Stanna! ${label} framför! (t2f=${m.torsoToFloorRatio}, lm2f=${m.lowMidToFloorRatio})`,
+      action: `ACUTE_STOP (3D-djup): Stanna! ${label}! (t2f=${m.torsoToFloorRatio}, lm2f=${m.lowMidToFloorRatio})`,
       filteredDetections,
       rugRejected,
     };
   }
 
-  // 8. Priority 2A: Named YOLO Caution (with 3D-depth box fusion)
+  // 7B. Half-Open Doorway Directional Stereo Caution (guides user calmly past close door leaf!)
+  if (looksLikeHalfOpenDoorway) {
+    const msg = rightClearlyOpen
+      ? "CAUTION (3D-djup): Dörrblad till vänster, öppning snett till höger."
+      : "CAUTION (3D-djup): Dörrblad till höger, öppning snett till vänster.";
+    return {
+      action: msg,
+      filteredDetections,
+      rugRejected,
+    };
+  }
+
+  // 8. Priority 2A: Named YOLO Caution (with 3D-depth box fusion; catches side furniture down to 0.75m!)
   for (const d of filteredDetections) {
     const cx = (d.box.x1 + d.box.x2) * 0.5;
-    const overlap = Math.max(0, Math.min(d.box.x2, 0.70) - Math.max(d.box.x1, 0.30));
-    const inCaut = d.box.y1 <= 0.62 && ((overlap >= 0.15 && cx >= 0.31 && cx <= 0.69) || overlap >= 0.22);
+    const overlap = Math.max(0, Math.min(d.box.x2, 0.72) - Math.max(d.box.x1, 0.28));
+    const inCaut = d.box.y1 <= 0.62 && ((overlap >= 0.14 && cx >= 0.28 && cx <= 0.72) || overlap >= 0.22);
     const effDist = fusedDistM(d);
-    if (inCaut && effDist <= 2.30) {
+    if (inCaut && effDist >= 0.75 && effDist <= 2.30) {
       const dir = cx < 0.40 ? "till vänster" : cx > 0.60 ? "till höger" : "framför";
       return {
         action: `CAUTION: ${d.sv}, ${dir}, ${effDist}m (conf=${d.conf})`,
@@ -618,6 +668,8 @@ function evaluateSceneControl({ detections, depth, walkingSpeedMps, pitchDeg, is
     !looksLikeSideHandReach &&
     !looksLikeForwardReachArm &&
     !looksLikeOpenDoorway &&
+    !looksLikeHalfOpenDoorway &&
+    !steepDownTilt &&
     m.torsoToFloorRatio >= 0.72 &&
     m.torsoToFloorRatio < 0.82 &&
     m.lowMidToFloorRatio >= 0.84 &&
@@ -646,7 +698,7 @@ async function main() {
     process.exit(1);
   }
 
-  console.log("=== Ledsagare Native v0.5.4 — Real ONNX Vision + 3D Depth Simulator ===");
+  console.log("=== Ledsagare Native v0.5.5 — Real ONNX Vision + 3D Depth Simulator ===");
   const yoloSession = await ort.InferenceSession.create(YOLO_MODEL_PATH, { executionProviders: ["cpu"] });
   const depthSession = await ort.InferenceSession.create(DEPTH_MODEL_PATH, { executionProviders: ["cpu"] });
   console.log("Loaded:", path.basename(YOLO_MODEL_PATH), "+", path.basename(DEPTH_MODEL_PATH));
@@ -982,7 +1034,90 @@ async function main() {
     console.log(`  Standing: ${fusedStand.action}`);
   }
 
-  console.log(`\n=== SIMULATOR RESULT: ${allPassed ? "ALL 12 SCENARIOS PASSED" : "NEEDS CALIBRATION"} ===`);
+  // Scenario 13: v0.5.5 Half-Open Doorway (Lars Walk snap-239: close left door leaf + open 4m hallway on right)
+  {
+    const halfOpenDoorDepth = {
+      metrics: {
+        p05: 0.14, p50: 0.62, p95: 1.0,
+        torso25: 0.68, torso50: 0.74, torso80: 0.86, torsoNorm: 0.65,
+        lowMid80: 0.84, floorNear50: 0.72,
+        torsoToFloorRatio: 1.03, lowMidToFloorRatio: 1.17,
+        left50: 0.92, right50: 0.34, freeSide: "right",
+        strips: [0.72, 0.74, 0.74, 0.75, 0.73, 0.70],
+        hvEdgeRatio: 0.82, stepRowPeaks: 1, hasDropOffTrough: false, hasRisingStepWall: false,
+      },
+      sampleBoxDepth: () => ({ box50: 0.74, upper50: 0.72, boxToFloor: 1.03, upperToFloor: 1.0 }),
+    };
+    const walkHalfDoor = evaluateSceneControl({ detections: [], depth: halfOpenDoorDepth, walkingSpeedMps: 0.65, pitchDeg: -14 });
+    const standHalfDoor = evaluateSceneControl({ detections: [], depth: halfOpenDoorDepth, walkingSpeedMps: 0.0, pitchDeg: -14 });
+    const halfDoorPass =
+      walkHalfDoor.action === "CAUTION (3D-djup): Dörrblad till vänster, öppning snett till höger." &&
+      standHalfDoor.action.startsWith("silent");
+    if (!halfDoorPass) allPassed = false;
+    console.log(`\n--- [${halfDoorPass ? "PASS" : "FAIL"}] 13. Half-Open Doorway (snap-239: Close Left Door Leaf + Open Right Hallway) ---`);
+    console.log(`  Walking: ${walkHalfDoor.action}`);
+    console.log(`  Standing: ${standHalfDoor.action}`);
+  }
+
+  // Scenario 14: v0.5.5 Anti-Alarm-Fatigue (Slow Walk Side Chair -> Stereo Caution + Steep -42° Tilted Empty Floor -> Clear)
+  {
+    const openRoomDepth = {
+      metrics: {
+        p05: 0.12, p50: 0.44, p95: 1.0,
+        torso25: 0.34, torso50: 0.40, torso80: 0.48, torsoNorm: 0.32,
+        lowMid80: 0.56, floorNear50: 0.82,
+        torsoToFloorRatio: 0.49, lowMidToFloorRatio: 0.68,
+        left50: 0.45, right50: 0.45, freeSide: "unknown",
+        strips: [0.82, 0.70, 0.58, 0.46, 0.38, 0.31],
+        hvEdgeRatio: 0.95, stepRowPeaks: 1, hasDropOffTrough: false, hasRisingStepWall: false,
+      },
+      sampleBoxDepth: () => ({ box50: 0.55, upper50: 0.50, boxToFloor: 0.67, upperToFloor: 0.61 }),
+    };
+    const sideChair = [
+      {
+        clsName: "chair",
+        sv: "Stol",
+        prof: CLASS_CATALOG.chair,
+        conf: 0.68,
+        // Off-center to the right (cx = 0.64), 1.02m away while walking slowly indoors at 0.60 m/s
+        box: { x1: 0.48, y1: 0.18, x2: 0.80, y2: 0.56 },
+        distM: 1.02,
+      },
+    ];
+    const sideWalk = evaluateSceneControl({
+      detections: sideChair,
+      depth: openRoomDepth,
+      walkingSpeedMps: 0.60,
+      pitchDeg: -16,
+    });
+    const tiltedEmptyFloorDepth = {
+      metrics: {
+        p05: 0.22, p50: 0.66, p95: 1.0,
+        torso25: 0.64, torso50: 0.68, torso80: 0.74, torsoNorm: 0.52,
+        lowMid80: 0.84, floorNear50: 0.80,
+        torsoToFloorRatio: 0.85, lowMidToFloorRatio: 1.05,
+        left50: 0.68, right50: 0.69, freeSide: "unknown",
+        strips: [0.80, 0.77, 0.73, 0.70, 0.66, 0.61],
+        hvEdgeRatio: 0.92, stepRowPeaks: 1, hasDropOffTrough: false, hasRisingStepWall: false,
+      },
+      sampleBoxDepth: () => ({ box50: 0.68, upper50: 0.64, boxToFloor: 0.85, upperToFloor: 0.80 }),
+    };
+    const tiltedFloorWalk = evaluateSceneControl({
+      detections: [],
+      depth: tiltedEmptyFloorDepth,
+      walkingSpeedMps: 0.65,
+      pitchDeg: -42,
+    });
+    const antiFatiguePass =
+      sideWalk.action.startsWith("CAUTION: Stol, till höger") &&
+      tiltedFloorWalk.action === "clear (walking freely)";
+    if (!antiFatiguePass) allPassed = false;
+    console.log(`\n--- [${antiFatiguePass ? "PASS" : "FAIL"}] 14. Anti-Alarm-Fatigue (Side Chair -> Stereo Caution & -42° Tilted Empty Floor -> Clear) ---`);
+    console.log(`  Side chair @ 0.60 m/s: ${sideWalk.action}`);
+    console.log(`  -42° tilted empty floor @ 0.65 m/s: ${tiltedFloorWalk.action}`);
+  }
+
+  console.log(`\n=== SIMULATOR RESULT: ${allPassed ? "ALL 14 SCENARIOS PASSED" : "NEEDS CALIBRATION"} ===`);
   process.exit(allPassed ? 0 : 1);
 }
 
