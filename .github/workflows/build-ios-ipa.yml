@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   export-coreml:
-    name: Export Dual CoreML Models (YOLO11s-384 + DepthAnythingV2SmallF16)
+    name: Export Dual CoreML Models (YOLOE-11s-Univ46-384 + DepthAnythingV2SmallF16)
     runs-on: ubuntu-latest
 
     steps:
@@ -21,7 +21,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: coreml_out
-          key: coreml-yolo11s-384-depthv2-f16-v2
+          key: coreml-yoloe11s-univ46-384-depthv2-f16-v1
 
       - name: Set up Python 3.11
         if: steps.cache-pkg.outputs.cache-hit != 'true'
@@ -29,12 +29,14 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Export YOLO11s (COCO-80, 384px, Raw) and download Apple DepthAnythingV2SmallF16
+      - name: Export YOLOE-11s (Universal 46 World Classes, 384px, Raw) and download Apple DepthAnythingV2SmallF16
         if: steps.cache-pkg.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch" "torchvision" "coremltools>=9.0" "ultralytics>=8.3.0" "huggingface_hub>=0.23.0"
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+            "torch" "torchvision" "coremltools>=8.0" "ultralytics>=8.3.80" \
+            "huggingface_hub>=0.23.0" "git+https://github.com/ultralytics/CLIP.git"
           mkdir -p coreml_work coreml_out
           cd coreml_work
           python - <<'PY'
@@ -43,35 +45,67 @@ jobs:
           import shutil
           import coremltools as ct
           from huggingface_hub import snapshot_download
-          from ultralytics import YOLO
 
-          # 1. Export YOLO11s (COCO-80, 384px, FP16, raw nms=False — proven 10.4 ms / 28 FPS on iPhone 13 mini ANE)
-          print("\n=== Exporting yolo11s.pt -> yolo11s.mlpackage (384px, FP16, nms=False) ===")
-          model = YOLO("yolo11s.pt")
-          names_dict = model.names
-          ordered_names = [names_dict[i] for i in range(len(names_dict))]
-          json_path = os.path.abspath("../coreml_out/yolo11s_classes.json")
-          with open(json_path, "w", encoding="utf-8") as f:
-              json.dump(ordered_names, f, ensure_ascii=False)
-          print(f"Saved {len(ordered_names)} COCO class names to yolo11s_classes.json")
+          # Exact 46-class Universal World vocabulary (must match YoloCoreMLDetector.swift & vision_simulator.mjs)
+          UNIVERSAL_CLASSES = [
+              "door", "open door", "glass door", "elevator door",
+              "stairs", "escalator",
+              "pole", "pillar", "bollard", "street sign", "railing",
+              "person", "dog", "stroller", "wheelchair", "bicycle", "electric scooter",
+              "motorcycle", "car", "bus", "truck", "train",
+              "chair", "couch", "bench", "dining table", "counter", "bed",
+              "cabinet", "shopping cart", "trash can", "suitcase", "potted plant",
+              "cup", "bottle", "bowl", "remote", "cell phone", "book", "backpack",
+              "umbrella", "tv", "laptop", "refrigerator", "sink", "door handle",
+          ]
+          assert len(UNIVERSAL_CLASSES) == 46, f"Expected 46 classes, got {len(UNIVERSAL_CLASSES)}"
 
-          exported = str(model.export(format="coreml", nms=False, imgsz=384))
-          assert os.path.exists(exported), f"Missing exported model at {exported}"
+          # 1. Export YOLOE-11s baked offline with Universal 46 text embeddings (zero CLIP runtime overhead on iPhone!)
+          exported = None
+          export_source = "yoloe-11s-seg"
+          try:
+              print("\n=== Exporting YOLOE('yoloe-11s-seg.pt') baked with 46 Universal World Classes (384px, FP16, nms=False) ===")
+              from ultralytics import YOLOE
+              model = YOLOE("yoloe-11s-seg.pt")
+              text_pe = model.get_text_pe(UNIVERSAL_CLASSES)
+              model.set_classes(UNIVERSAL_CLASSES, text_pe)
+              exported = str(model.export(format="coreml", nms=False, imgsz=384))
+          except Exception as yoloe_err:
+              print(f"[WARN] YOLOE CoreML export fallback triggered ({yoloe_err}); exporting YOLOWorld('yolov8s-worldv2.pt') with identical 46 Universal Classes...")
+              from ultralytics import YOLOWorld
+              export_source = "yolov8s-worldv2"
+              model = YOLOWorld("yolov8s-worldv2.pt")
+              model.set_classes(UNIVERSAL_CLASSES)
+              exported = str(model.export(format="coreml", nms=False, imgsz=384))
+
+          assert exported and os.path.exists(exported), f"Missing exported model at {exported}"
           ml = ct.models.MLModel(exported)
           spec = ml.get_spec()
           inputs = [(i.name, i.type.WhichOneof("Type")) for i in spec.description.input]
           outputs = [(o.name, o.type.WhichOneof("Type"), list(o.type.multiArrayType.shape)) for o in spec.description.output]
-          print("YOLO11s Spec type:", spec.WhichOneof("Type"))
-          print("YOLO11s Inputs:", inputs)
-          print("YOLO11s Outputs:", outputs)
-          assert len(outputs) >= 1, "Expected at least 1 output tensor from YOLO11s"
+          print(f"Exported ({export_source}) Spec type:", spec.WhichOneof("Type"))
+          print("Inputs:", inputs)
+          print("Outputs:", outputs)
+
+          expected_c = 4 + len(UNIVERSAL_CLASSES)
+          valid_det_outputs = [
+              (name, shape) for (name, _, shape) in outputs
+              if len(shape) in (2, 3) and any(d >= 1000 for d in shape) and (expected_c in shape or (expected_c + 32) in shape)
+          ]
+          assert len(valid_det_outputs) >= 1, f"Expected 2D/3D detection tensor with {expected_c} (or {expected_c + 32}) channels, got {outputs}"
+          print("Verified raw detection output tensor:", valid_det_outputs[0])
+
+          json_path = os.path.abspath("../coreml_out/yolo11s_classes.json")
+          with open(json_path, "w", encoding="utf-8") as f:
+              json.dump(UNIVERSAL_CLASSES, f, ensure_ascii=False)
+          print(f"Saved {len(UNIVERSAL_CLASSES)} Universal World class names to yolo11s_classes.json")
 
           yolo_dst = os.path.abspath("../coreml_out/yolo11s.mlpackage")
           if os.path.exists(yolo_dst):
               shutil.rmtree(yolo_dst)
           shutil.copytree(exported, yolo_dst)
 
-          # 2. Download Apple's official DepthAnythingV2SmallF16.mlpackage (Apache-2.0, ~49MB, ANE-optimized)
+          # 2. Download Apple's official DepthAnythingV2SmallF16.mlpackage (Apache-2.0, ~49MB, ANE/GPU-optimized)
           print("\n=== Downloading apple/coreml-depth-anything-v2-small (DepthAnythingV2SmallF16.mlpackage) ===")
           hf_dir = os.path.abspath("hf_depth")
           snapshot_download(
@@ -166,6 +200,9 @@ jobs:
         run: |
           rm -rf prev_builds
           if git clone --depth 1 --branch builds "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" prev_builds; then
+            if [ ! -f "prev_builds/Ledsagare-0.5.7.ipa" ] && [ -f "prev_builds/Ledsagare-latest.ipa" ]; then
+              cp "prev_builds/Ledsagare-latest.ipa" "prev_builds/Ledsagare-0.5.7.ipa"
+            fi
             ls -lh prev_builds
           else
             mkdir -p prev_builds
@@ -185,15 +222,15 @@ jobs:
           ICON_URL="https://raw.githubusercontent.com/${REPO}/main/public/pwa-512x512.png"
 
           ROLLBACK_ENTRY=""
-          if [ "${VERSION}" != "0.5.5" ] && [ -f "../prev_builds/Ledsagare-0.5.5.ipa" ]; then
-            RB_SIZE=$(stat -f%z "../prev_builds/Ledsagare-0.5.5.ipa")
-            RB_URL="https://raw.githubusercontent.com/${REPO}/builds/Ledsagare-0.5.5.ipa"
+          if [ "${VERSION}" != "0.5.7" ] && [ -f "../prev_builds/Ledsagare-0.5.7.ipa" ]; then
+            RB_SIZE=$(stat -f%z "../prev_builds/Ledsagare-0.5.7.ipa")
+            RB_URL="https://raw.githubusercontent.com/${REPO}/builds/Ledsagare-0.5.7.ipa"
             ROLLBACK_ENTRY=",
                   {
-                    \"version\": \"0.5.5\",
-                    \"buildVersion\": \"18\",
-                    \"date\": \"2026-12-29T11:30:00Z\",
-                    \"localizedDescription\": \"Sparad återställningsversion Ledsagare 0.5.5 (18).\",
+                    \"version\": \"0.5.7\",
+                    \"buildVersion\": \"20\",
+                    \"date\": \"2026-12-29T15:30:00Z\",
+                    \"localizedDescription\": \"Låst återställningsversion Ledsagare 0.5.7 (Bygge 20).\",
                     \"downloadURL\": \"${RB_URL}\",
                     \"size\": ${RB_SIZE},
                     \"minOSVersion\": \"16.0\"
@@ -216,8 +253,8 @@ jobs:
                 "name": "Ledsagare",
                 "bundleIdentifier": "se.ledsagare.app",
                 "developerName": "Ledsagare",
-                "subtitle": "Lokal 25-30 FPS YOLO11s + 3D-djup + realtids Gemini Live röstguide.",
-                "localizedDescription": "Inbyggd iOS-version av Ledsagare med komplett 3-lagers arkitektur: blixtsnabb YOLO11s-384 (ANE), parallellt 3D-djup (GPU), lokalt kontrolllager och full-duplex Gemini Live röst- och rumsbeskrivning.",
+                "subtitle": "Lokal 25-30 FPS YOLOE-11s (46 klasser) + 16-strålars 3D-käpp + Gemini Live.",
+                "localizedDescription": "Inbyggd iOS-version av Ledsagare med 3-lagers arkitektur: YOLOE-11s med 46 universella hinderklasser (ANE), 16-strålars 3D-djupkäpp för utstickande dörrblad/stolpar/trappor (GPU) och direkt Gemini Live röstöverlämning.",
                 "iconURL": "${ICON_URL}",
                 "tintColor": "#22C55E",
                 "versions": [
@@ -225,7 +262,7 @@ jobs:
                     "version": "${VERSION}",
                     "buildVersion": "${BUILD_VER}",
                     "date": "${RELEASE_DATE}",
-                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — Säker detektion av trappor nedåt (även sneda utetrappor och branta trapphus), eliminerat falskt Kylskåp/Trappa uppåt, sängdetektion, snabb utomhusuppdatering och direkt fingerräkning vid talslut.",
+                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — YOLOE-11s med 46 universella världsklasser (dörrar, glasdörrar, hissdörrar, trappor, rulltrappor, stolpar, räcken, elsparkcyklar m.m.), 16-strålars 3D-käpp för halvöppna dörrblad och smala stolpar samt blixtsnabb molnöverlämning efter kort Stanna!",
                     "downloadURL": "${IPA_URL}",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"
@@ -240,13 +277,16 @@ jobs:
           EOF
           cat apps.json
 
-      - name: Publish zero-redirect IPA and apps.json to builds branch (preserving v0.5.5 rollback)
+      - name: Publish zero-redirect IPA and apps.json to builds branch (preserving v0.5.7 & v0.5.5 rollback)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" ios/build/Ledsagare.app/Info.plist)
           TMP_DIR=$(mktemp -d)
-          # Always preserve pinned v0.5.5 rollback IPA plus up to 2 most recent versioned IPAs
+          # Always preserve pinned v0.5.7 rollback IPA (and v0.5.5 backup) plus up to 2 most recent versioned IPAs
+          if [ -f "prev_builds/Ledsagare-0.5.7.ipa" ]; then
+            cp "prev_builds/Ledsagare-0.5.7.ipa" "$TMP_DIR/"
+          fi
           if [ -f "prev_builds/Ledsagare-0.5.5.ipa" ]; then
             cp "prev_builds/Ledsagare-0.5.5.ipa" "$TMP_DIR/"
           fi
@@ -262,7 +302,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .
-          git commit -m "build: Ledsagare ${VERSION} (with rollback)"
+          git commit -m "build: Ledsagare ${VERSION} (with pinned 0.5.7 rollback)"
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push --force origin builds
 

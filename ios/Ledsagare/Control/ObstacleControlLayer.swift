@@ -123,7 +123,7 @@ final class ObstacleControlLayer {
     }
 
     private static let kitchenContextClasses: Set<String> = [
-        "table", "oven", "chair", "couch", "bed"
+        "table", "counter", "oven", "chair", "couch", "bed"
     ]
 
     // Signed vertical step-wave thresholds (in m/s², verified on Lars's iPhone 13 mini)
@@ -191,6 +191,14 @@ final class ObstacleControlLayer {
     private var depthUpStairClearStreak = 0
     private var depthUpStairLocked = false
     private var depthUpStairWarnedAt: Double = 0
+    private var depthPoleStreak = 0
+    private var depthPoleClearStreak = 0
+    private var depthPoleLocked = false
+    private var depthPoleWarnedAt: Double = 0
+    private var depthDoorLeafStreak = 0
+    private var depthDoorLeafClearStreak = 0
+    private var depthDoorLeafLocked = false
+    private var depthDoorLeafWarnedAt: Double = 0
     private var depthBarrierStreak = 0
     private var depthBarrierClearStreak = 0
     private var depthBarrierLocked = false
@@ -272,6 +280,14 @@ final class ObstacleControlLayer {
         depthUpStairClearStreak = 0
         depthUpStairLocked = false
         depthUpStairWarnedAt = 0
+        depthPoleStreak = 0
+        depthPoleClearStreak = 0
+        depthPoleLocked = false
+        depthPoleWarnedAt = 0
+        depthDoorLeafStreak = 0
+        depthDoorLeafClearStreak = 0
+        depthDoorLeafLocked = false
+        depthDoorLeafWarnedAt = 0
         depthBarrierStreak = 0
         depthBarrierClearStreak = 0
         depthBarrierLocked = false
@@ -320,7 +336,7 @@ final class ObstacleControlLayer {
         defer { lock.unlock() }
         guard let d = latestDepth else { return "ej-djup" }
         return String(
-            format: "t2f=%.2f lm2f=%.2f tn=%.2f hv=%.2f pk=%d c2pk=%d dr=%d up=%d fr=%@ ms=%.0f",
+            format: "t2f=%.2f lm2f=%.2f tn=%.2f hv=%.2f pk=%d c2pk=%d dr=%d up=%d pl=%d dl=%d fr=%@ ms=%.0f",
             d.torsoToFloorRatio,
             d.lowMidToFloorRatio,
             d.torsoNorm,
@@ -329,6 +345,8 @@ final class ObstacleControlLayer {
             d.subColTop2Peaks,
             d.hasDropOffTrough ? 1 : 0,
             d.hasRisingStepWall ? 1 : 0,
+            d.hasNarrowVerticalPole ? 1 : 0,
+            d.hasProtrudingDoorLeaf ? 1 : 0,
             d.freeSide,
             d.depthInferMs
         )
@@ -384,6 +402,10 @@ final class ObstacleControlLayer {
                 ctx["depthHint"] = "möjlig nivåskillnad eller trappa nedåt nära framför"
             } else if dm.hasRisingStepWall && dm.stepRowPeaks >= 4 && dm.hvEdgeRatio >= 1.15 {
                 ctx["depthHint"] = "trappa uppåt nära framför"
+            } else if dm.hasProtrudingDoorLeaf {
+                ctx["depthHint"] = "halvöppen dörr / utstickande dörrblad nära framför"
+            } else if dm.hasNarrowVerticalPole {
+                ctx["depthHint"] = "smal stolpe rakt fram"
             } else if dm.torsoToFloorRatio >= 0.85 && dm.lowMidToFloorRatio >= 0.88 {
                 ctx["depthHint"] = "vägg, dörr eller stort hinder nära rakt fram"
             } else if dm.torsoToFloorRatio < 0.55 && dm.lowMidToFloorRatio < 0.65 {
@@ -613,6 +635,8 @@ final class ObstacleControlLayer {
             depthCautionStreak = 0
             depthDropStreak = 0
             depthUpStairStreak = 0
+            depthPoleStreak = 0
+            depthDoorLeafStreak = 0
             visualBarrierStreak = 0
             doorwayJambStreak = 0
             armedDoorwayExitUntil = 0
@@ -662,11 +686,12 @@ final class ObstacleControlLayer {
         return makeEstimateLocked()
     }
 
-    /// Evaluates tracked YOLO11s obstacles + 5 Hz DepthAnythingV2 3D depth + visual backup against real locomotion & TTC.
+    /// Evaluates tracked YOLOE-11s obstacles + DepthAnythingV2 3D depth (with 16-Ray Virtual White Cane) + visual backup against real locomotion & TTC.
     func evaluate(
         obstacles: [YoloObstacle],
         visualMetrics: VisualFrameMetrics? = nil,
         depthMetrics: DepthFrameMetrics? = nil,
+        isCloudLiveReady: Bool = false,
         now: Double = CACurrentMediaTime()
     ) -> ControlDecision {
         lock.lock()
@@ -687,6 +712,8 @@ final class ObstacleControlLayer {
             visualBarrierStreak = 0
             depthDropStreak = 0
             depthUpStairStreak = 0
+            depthPoleStreak = 0
+            depthDoorLeafStreak = 0
             depthBarrierStreak = 0
             depthCautionStreak = 0
             doorwayJambStreak = 0
@@ -783,11 +810,23 @@ final class ObstacleControlLayer {
             brightRoomStreak = 0
         }
 
-        // Step 1: Filter static floor boxes using true 3D floor-plane recession:
-        // For "bed" ("Säng"), apply rug rejection up to conf < 0.78 so flat patterned carpets NEVER trigger "Säng",
-        // while real 60cm-tall beds (which rise physically above the floor plane) pass cleanly!
+        // Step 1: Filter static floor boxes & wide-open doorway frames using true 3D depth:
+        // - v0.5.8 Doorway Walk-Through Safety Rule: When YOLOE-11s outputs a "door" / "open door" bounding box framing a wide-open doorway
+        //   where 3D depth sees open space straight ahead (`centerSeesOpenDoorway`) AND the 16-ray virtual white cane sees NO protruding door leaf,
+        //   suppress the open doorframe box so the blind walker passes cleanly through open doorways!
+        // - For "bed" ("Säng"), apply rug rejection up to conf < 0.78 so flat patterned carpets NEVER trigger "Säng".
         let freshDepthForBoxes: DepthFrameMetrics? = (latestDepth != nil && (now - latestDepthTime) <= 2.3) ? latestDepth : nil
+        let centerSeesOpenDoorway: Bool = {
+            guard let dm = freshDepthForBoxes else { return false }
+            let openJamb = dm.torso25 > 0 && dm.torso25 < dm.floorNear50 * 0.76 && dm.torso25 < dm.torso50 * 0.78
+            let wideOpenPortal = dm.torso25 > 0 && dm.torso25 < dm.floorNear50 * 0.60 && dm.torsoToFloorRatio < 0.62 && dm.lowMidToFloorRatio < 0.86
+            return openJamb || wideOpenPortal
+        }()
+
         let verifiedObstacles: [YoloObstacle] = obstacles.filter { obs in
+            if obs.isDoorClass, let dm = freshDepthForBoxes, centerSeesOpenDoorway, !dm.hasProtrudingDoorLeaf {
+                return false
+            }
             let maxRugCheckConf: Float = obs.className == "bed" ? 0.78 : 0.42
             guard obs.isStaticFurniture, obs.confidence < maxRugCheckConf, let dm = freshDepthForBoxes else {
                 return true
@@ -806,7 +845,7 @@ final class ObstacleControlLayer {
         var centerBlocksDownStairs = false
 
         for obs in verifiedObstacles {
-            if !obs.isMovingClass {
+            if !obs.isMovingClass && !obs.isDoorClass && !obs.isStairClass {
                 let cx = obs.centerX
                 let ov = max(0.0, min(Double(obs.boundingBox.maxX), 0.72) - max(Double(obs.boundingBox.minX), 0.28))
                 if ov >= 0.14 && cx >= 0.24 && cx <= 0.76 && obs.boundingBox.minY <= 0.65 {
@@ -840,20 +879,22 @@ final class ObstacleControlLayer {
                 centerHasFurniture: centerHasFurniture,
                 centerBlocksDownStairs: centerBlocksDownStairs,
                 hasRecentKitchenContext: hasRecentKitchenContext,
+                isCloudLiveReady: isCloudLiveReady,
                 now: now
             )
             pendingDepthStop = depthEval.stop
             pendingDepthCaution = depthEval.caution
             didPassDoorwayThisTick = depthEval.passedDoorway
-            // Priority 1A/1B: Downward & upward stairs ALWAYS take highest priority immediately!
+            // Priority 1A/1B/1B-2: Downward/upward stairs AND 16-Ray Virtual White Cane protruding door leaves / narrow poles
+            // ALWAYS take highest immediate safety priority!
             if let depthDecision = pendingDepthStop,
-               depthDecision.obstacleLabelSv == "Trappa nedåt" || depthDecision.obstacleLabelSv == "Trappa uppåt" {
+               let lbl = depthDecision.obstacleLabelSv,
+               ["Trappa nedåt", "Trappa uppåt", "Dörrblad", "Stolpe"].contains(lbl) {
                 return depthDecision
             }
         }
 
-        // Step 3: Evaluate YOLO11s tracked obstacles (v0.5.7 safe 1.02m / 1.65s center-corridor cushion for cautious blind walkers,
-        // while keeping off-center side furniture outside [0.38..0.62] in calm stereo CAUTION without alarm fatigue)
+        // Step 3: Evaluate YOLOE-11s tracked obstacles
         let staticStopTtcEnter = 1.65
         let staticStopMetersEnter = max(1.02, min(1.48, 0.68 + speedMps * 0.56))
         let movingStopTtcEnter = 2.15
@@ -863,6 +904,7 @@ final class ObstacleControlLayer {
 
         struct Candidate {
             let obs: YoloObstacle
+            let resolvedLabelSv: String
             let effectiveDistM: Double
             let ttcSec: Double
             let directionSv: String
@@ -870,7 +912,7 @@ final class ObstacleControlLayer {
 
         var bestStop: Candidate?
         var bestCaution: Candidate?
-        var closestInfo: (obs: YoloObstacle, distM: Double, ttc: Double, dir: String)?
+        var closestInfo: (obs: YoloObstacle, labelSv: String, distM: Double, ttc: Double, dir: String)?
 
         for obs in verifiedObstacles {
             let box = obs.boundingBox
@@ -912,13 +954,40 @@ final class ObstacleControlLayer {
 
             let dirSv = Self.directionLabelSv(cx: cx, center: 0.50 + turnShift)
 
+            // Resolve 3D-fused label for YOLO doors (upgrade to "Dörrblad" on protruding 3D cliff) and YOLO stairs (fuse direction with 3D slope!)
+            var resolvedLabelSv = obs.labelSv
+            var doorTooFarIn3DForHardStop = false
+            if let dm = freshDepthForBoxes {
+                if obs.isDoorClass {
+                    if dm.hasProtrudingDoorLeaf && obs.className == "door" {
+                        resolvedLabelSv = "Dörrblad"
+                    }
+                    if !dm.hasProtrudingDoorLeaf && dm.torsoToFloorRatio < 0.78 {
+                        let boxRatios = dm.sampleBoxDepthRatios(visionBox: box)
+                        if boxRatios.boxToFloor < 0.88 {
+                            doorTooFarIn3DForHardStop = true
+                        }
+                    }
+                } else if obs.className == "stairs" {
+                    let s0 = dm.strips.first ?? 0
+                    let s3 = dm.strips.count > 3 ? dm.strips[3] : s0
+                    if dm.hasDropOffTrough || (dm.torsoToFloorRatio <= 0.62 && s0 > s3 * 1.35 && latestPitchDeg <= -6.0) {
+                        resolvedLabelSv = "Trappa nedåt"
+                    } else if dm.hasRisingStepWall || (dm.torsoToFloorRatio >= 0.70 && s3 >= s0 * 0.55) {
+                        resolvedLabelSv = "Trappa uppåt"
+                    } else {
+                        resolvedLabelSv = "Trappa"
+                    }
+                }
+            }
+
             let expRate = obs.opticalExpansionRatePerSec
             let opticalTtc = expRate > 0.07 ? max(0.25, min(12.0, 1.0 / expRate)) : 99.0
             let opticalClosingMps = opticalTtc < 12.0 ? min(12.0, effectiveDistM / opticalTtc) : 0.0
 
             if closestInfo == nil || effectiveDistM < closestInfo!.distM {
                 let infoSpeed = max(0.5, max(speedMps, opticalClosingMps))
-                closestInfo = (obs, effectiveDistM, min(opticalTtc, effectiveDistM / infoSpeed), dirSv)
+                closestInfo = (obs, resolvedLabelSv, effectiveDistM, min(opticalTtc, effectiveDistM / infoSpeed), dirSv)
             }
 
             var mem = trackMemory[obs.trackId] ?? TrackMemory()
@@ -962,6 +1031,7 @@ final class ObstacleControlLayer {
                     && (bh >= 0.32 || area >= 0.14)
 
                 let softStepOpticalApproach = !obs.isMovingClass
+                    && !doorTooFarIn3DForHardStop
                     && !isTurning
                     && !inStartupGrace
                     && vertEnergyRms >= 0.22
@@ -977,7 +1047,7 @@ final class ObstacleControlLayer {
                     if mem.stopStreak >= 2 {
                         let ttcVal = min(opticalTtc, 1.5)
                         if bestStop == nil || ttcVal < bestStop!.ttcSec {
-                            bestStop = Candidate(obs: obs, effectiveDistM: effectiveDistM, ttcSec: ttcVal, directionSv: dirSv)
+                            bestStop = Candidate(obs: obs, resolvedLabelSv: resolvedLabelSv, effectiveDistM: effectiveDistM, ttcSec: ttcVal, directionSv: dirSv)
                         }
                     }
                 } else {
@@ -988,7 +1058,7 @@ final class ObstacleControlLayer {
             }
 
             // CASE B: ACTIVELY WALKING -> Two-tier fused TTC evaluation
-            if area > 0.88 && expRate < 0.06 {
+            if area > 0.88 && expRate < 0.06 && !obs.isDoorClass && !obs.isStairClass {
                 trackMemory[obs.trackId] = mem
                 continue
             }
@@ -1012,7 +1082,7 @@ final class ObstacleControlLayer {
             let effStopTtc = obs.isMovingClass ? movingStopTtcEnter : staticStopTtcEnter
             let effStopMeters = obs.isMovingClass ? movingStopMetersEnter : staticStopMetersEnter
             let clearlyApproaching = expRate >= 0.05 || obs.totalGrowth >= 1.06 || effectiveDistM <= effStopMeters
-            let canBeAcuteStop = obs.className != "plant"
+            let canBeAcuteStop = obs.className != "plant" && !doorTooFarIn3DForHardStop
 
             let inStopZone = canBeAcuteStop
                 && inStopCorridor
@@ -1023,15 +1093,18 @@ final class ObstacleControlLayer {
             let isSideCaution = abs(cx - (0.50 + turnShift)) > 0.10
             let cautionTtcTriggered: Bool
             if isSideCaution {
-                // Side furniture ("till vänster" / "till höger") only warns when genuinely passing close (<= 1.55 m & TTC <= 2.35s),
-                // eliminating 2.0–2.3 m across-the-room chatter that interrupted Gemini Live room narration.
                 let maxSideMeters = obs.isMovingClass ? 2.05 : 1.55
                 cautionTtcTriggered = effectiveDistM <= maxSideMeters && fusedTtc <= 2.35
             } else {
                 cautionTtcTriggered = fusedTtc <= cautionTtcEnter || (obs.isMovingClass && effectiveDistM <= 2.15)
             }
 
+            // When Gemini Live is actively online, keep medium-range cautions focused on named safety hazards
+            // (doors, door leaves, stairs, poles, moving people/vehicles) and close side furniture (<= 1.45m)
+            // so general room furniture doesn't double-talk over Gemini Live's continuous spatial narration!
+            let allowCautionSpeech = !isCloudLiveReady || obs.isNamedSafetyHazard || effectiveDistM <= 1.45
             let inCautionZone = !inStopZone
+                && allowCautionSpeech
                 && inCautionCorridor
                 && !inStartupGrace
                 && effectiveDistM <= maxCautionMeters
@@ -1070,7 +1143,7 @@ final class ObstacleControlLayer {
                 let fastVehicleBypass = obs.isVehicle && fusedTtc <= 1.2
                 if (canFireStop || fastVehicleBypass) && !suppressed && mem.stopStreak >= 2 {
                     if bestStop == nil || fusedTtc < bestStop!.ttcSec {
-                        bestStop = Candidate(obs: obs, effectiveDistM: effectiveDistM, ttcSec: fusedTtc, directionSv: dirSv)
+                        bestStop = Candidate(obs: obs, resolvedLabelSv: resolvedLabelSv, effectiveDistM: effectiveDistM, ttcSec: fusedTtc, directionSv: dirSv)
                     }
                 }
                 trackMemory[obs.trackId] = mem
@@ -1087,7 +1160,7 @@ final class ObstacleControlLayer {
                     || overlapsRecentStaticStop
                 if canFireCaution && !alreadyWarned && mem.cautionStreak >= 3 {
                     if bestCaution == nil || fusedTtc < bestCaution!.ttcSec {
-                        bestCaution = Candidate(obs: obs, effectiveDistM: effectiveDistM, ttcSec: fusedTtc, directionSv: dirSv)
+                        bestCaution = Candidate(obs: obs, resolvedLabelSv: resolvedLabelSv, effectiveDistM: effectiveDistM, ttcSec: fusedTtc, directionSv: dirSv)
                     }
                 }
             } else {
@@ -1097,9 +1170,14 @@ final class ObstacleControlLayer {
             trackMemory[obs.trackId] = mem
         }
 
-        // Priority 1C: Named YOLO ACUTE STOP (gives exact object name: Stol, Bord, Soffa, Person, Cykel, Bil...)
+        // Priority 1C: YOLOE-11s ACUTE STOP (Smart Reflex-to-Cloud Speech Division:
+        // - Named safety hazards (doors, door leaves, glass/elevator doors, stairs, escalators, poles, moving actors/vehicles)
+        //   ALWAYS speak "Stanna! <Fara>!" immediately both online and offline!
+        // - Generic static furniture/appliances speak crisp 0.35s "Stanna!" when Gemini Live is online so Gemini Live
+        //   names the exact object ~0.5s later without wrong guesses, and full Swedish name when offline!)
         if let stop = bestStop {
             let obs = stop.obs
+            let resolvedLabel = stop.resolvedLabelSv
             let fusedM = stop.effectiveDistM
             lastGlobalStopTime = now
             lastGlobalCautionTime = now
@@ -1122,14 +1200,19 @@ final class ObstacleControlLayer {
                 lastStoppedStaticRegion = StoppedStaticRegion(box: obs.boundingBox, minMeters: minM, at: now)
             }
 
-            lastWarningLabelSv = obs.labelSv
+            lastWarningLabelSv = resolvedLabel
             lastWarningDirectionEn = stop.directionSv == "till vänster" ? "left" : (stop.directionSv == "till höger" ? "right" : "center")
             lastWarningAt = now
 
+            let spoken = Self.formatAcuteStopUtterance(
+                labelSv: resolvedLabel,
+                isNamedSafetyHazard: obs.isNamedSafetyHazard,
+                isCloudLiveReady: isCloudLiveReady
+            )
             return ControlDecision(
                 level: .acuteStop,
-                spokenMessage: "Stanna! \(obs.labelSv)!",
-                obstacleLabelSv: obs.labelSv,
+                spokenMessage: spoken,
+                obstacleLabelSv: resolvedLabel,
                 sourceTag: obs.sourceTag,
                 directionSv: stop.directionSv,
                 distanceM: (fusedM * 10).rounded() / 10,
@@ -1178,9 +1261,10 @@ final class ObstacleControlLayer {
                 lastGlobalCautionTime = now
                 let approxM = 0.8
                 let ttc = max(0.4, approxM / max(0.55, speedMps))
+                let spoken = isCloudLiveReady ? "Stanna!" : "Stanna! Vägg eller dörr!"
                 return ControlDecision(
                     level: .acuteStop,
-                    spokenMessage: "Stanna! Vägg eller dörr!",
+                    spokenMessage: spoken,
                     obstacleLabelSv: "Vägg eller dörr",
                     sourceTag: "v",
                     directionSv: "framför",
@@ -1197,6 +1281,7 @@ final class ObstacleControlLayer {
         // Priority 2A: Named YOLO CAUTION (calm forward guidance while walking)
         if let caution = bestCaution {
             let obs = caution.obs
+            let resolvedLabel = caution.resolvedLabelSv
             let fusedM = caution.effectiveDistM
             lastGlobalCautionTime = now
             var mem = trackMemory[obs.trackId] ?? TrackMemory()
@@ -1208,14 +1293,14 @@ final class ObstacleControlLayer {
             trackMemory[obs.trackId] = mem
 
             let distText = Self.spokenMetersSv(fusedM)
-            let msg = "\(obs.labelSv), \(caution.directionSv), \(distText)."
-            lastWarningLabelSv = obs.labelSv
+            let msg = "\(resolvedLabel), \(caution.directionSv), \(distText)."
+            lastWarningLabelSv = resolvedLabel
             lastWarningDirectionEn = caution.directionSv == "till vänster" ? "left" : (caution.directionSv == "till höger" ? "right" : "center")
             lastWarningAt = now
             return ControlDecision(
                 level: .caution,
                 spokenMessage: msg,
-                obstacleLabelSv: obs.labelSv,
+                obstacleLabelSv: resolvedLabel,
                 sourceTag: obs.sourceTag,
                 directionSv: caution.directionSv,
                 distanceM: (fusedM * 10).rounded() / 10,
@@ -1237,7 +1322,7 @@ final class ObstacleControlLayer {
             return ControlDecision(
                 level: .info,
                 spokenMessage: nil,
-                obstacleLabelSv: info.obs.labelSv,
+                obstacleLabelSv: info.labelSv,
                 sourceTag: info.obs.sourceTag,
                 directionSv: info.dir,
                 distanceM: (info.distM * 10).rounded() / 10,
@@ -1283,6 +1368,7 @@ final class ObstacleControlLayer {
         centerHasFurniture: Bool,
         centerBlocksDownStairs: Bool,
         hasRecentKitchenContext: Bool,
+        isCloudLiveReady: Bool,
         now: Double
     ) -> (stop: ControlDecision?, caution: ControlDecision?, passedDoorway: Bool) {
         // 1A: Downward stairs / stairwell drop-off (straight, diagonal, and open outdoor stairs!)
@@ -1341,7 +1427,7 @@ final class ObstacleControlLayer {
             return (dec, nil, false)
         }
 
-        // 1B: Upward stairs (calibrated on walk snap-242; strictly rejects patio doors snap-016, kitchen floors snap-034 & striped rugs snap-080)
+        // 1B: Upward stairs (medium range snap-242 AND <0.9m close wooden stairs walk ios-20261229-153315 #831!)
         let upCondition = !centerHasFurniture
             && !hasRecentKitchenContext
             && dm.hasRisingStepWall
@@ -1362,18 +1448,21 @@ final class ObstacleControlLayer {
             }
         }
 
+        let closeCertainUpStairs = dm.torsoToFloorRatio >= 1.15 && dm.subColTop2Peaks >= 6 && dm.hvEdgeRatio >= 1.38
+        let requiredUpStreak = closeCertainUpStairs ? 1 : 2
+
         if canFireStop
             && !depthUpStairLocked
             && (now - depthUpStairWarnedAt) >= 7.5
-            && depthUpStairStreak >= 2 {
+            && depthUpStairStreak >= requiredUpStreak {
             depthUpStairLocked = true
             depthUpStairWarnedAt = now
             depthUpStairStreak = 0
             depthUpStairClearStreak = 0
             lastGlobalStopTime = now
             lastGlobalCautionTime = now
-            let approxM = 1.2
-            let ttc = max(0.5, approxM / max(0.50, speedMps))
+            let approxM = closeCertainUpStairs ? 0.9 : 1.2
+            let ttc = max(0.4, approxM / max(0.50, speedMps))
             lastWarningLabelSv = "Trappa uppåt"
             lastWarningDirectionEn = "center"
             lastWarningAt = now
@@ -1385,7 +1474,7 @@ final class ObstacleControlLayer {
                 directionSv: "framför",
                 distanceM: approxM,
                 timeToCollisionSec: (ttc * 10).rounded() / 10,
-                confidence: 0.88,
+                confidence: 0.89,
                 shouldSpeakNow: true
             )
             return (dec, nil, false)
@@ -1398,22 +1487,121 @@ final class ObstacleControlLayer {
             return (nil, nil, false)
         }
 
-        // 1D: Close solid barrier straight ahead (closed door, wall, wardrobe, dresser, kitchen counter, low bed)
-        // Safety rule: NEVER promise "fritt till vänster/höger" because camera cannot see 90 deg sideways!
-        let looksLikeSideHandReach = dm.torsoToFloorRatio < 0.85
+        let steepDownPitch = latestPitchDeg <= -28.0
+        // Note: A full-height plumb-line door leaf (`dm.hasProtrudingDoorLeaf`, where upper frame >= 0.80 * mid)
+        // is NEVER a low reaching hand/arm!
+        let looksLikeSideHandReach = !dm.hasProtrudingDoorLeaf
+            && dm.torsoToFloorRatio < 0.85
             && (dm.right50 > dm.torso50 * 1.55
                 || dm.left50 > dm.torso50 * 1.55
                 || (dm.right50 > dm.left50 * 3.8 && dm.right50 > dm.torso50 * 1.12)
                 || (dm.left50 > dm.right50 * 3.8 && dm.left50 > dm.torso50 * 1.12))
-        let looksLikeForwardReachArm = dm.torsoToFloorRatio < 0.65
+        let looksLikeForwardReachArm = !dm.hasProtrudingDoorLeaf
+            && dm.torsoToFloorRatio < 0.65
             && dm.torso25 < dm.floorNear50 * 0.72
             && (dm.right50 > dm.left50 * 1.65 || dm.left50 > dm.right50 * 1.65)
         let looksLikeOpenDoorway = dm.torso25 > 0
             && dm.torso25 < dm.floorNear50 * 0.76
             && dm.torso25 < dm.torso50 * 0.78
 
+        // 1B-2: 16-Ray 3D "Virtual White Cane" — Narrow Vertical Pole ("Stanna! Stolpe!") & Close Center-Corridor Protruding Door Leaf ("Stanna! Dörrblad!")
+        let poleCondition = !steepDownPitch
+            && !looksLikeSideHandReach
+            && !looksLikeForwardReachArm
+            && dm.hasNarrowVerticalPole
+        if isActivelyWalking && poleCondition {
+            depthPoleStreak += 1
+            depthPoleClearStreak = 0
+        } else {
+            depthPoleStreak = 0
+            if !dm.hasNarrowVerticalPole {
+                depthPoleClearStreak += 1
+                if depthPoleClearStreak >= 2 {
+                    depthPoleLocked = false
+                }
+            }
+        }
+        if canFireStop
+            && !depthPoleLocked
+            && (now - depthPoleWarnedAt) >= 6.0
+            && depthPoleStreak >= 2 {
+            depthPoleLocked = true
+            depthPoleWarnedAt = now
+            depthPoleStreak = 0
+            depthPoleClearStreak = 0
+            lastGlobalStopTime = now
+            lastGlobalCautionTime = now
+            let approxM = 0.9
+            let ttc = max(0.4, approxM / max(0.50, speedMps))
+            let dirSv = dm.poleRayIndex < 6 ? "till vänster" : (dm.poleRayIndex > 9 ? "till höger" : "framför")
+            lastWarningLabelSv = "Stolpe"
+            lastWarningDirectionEn = dirSv == "till vänster" ? "left" : (dirSv == "till höger" ? "right" : "center")
+            lastWarningAt = now
+            let dec = ControlDecision(
+                level: .acuteStop,
+                spokenMessage: "Stanna! Stolpe!",
+                obstacleLabelSv: "Stolpe",
+                sourceTag: "d",
+                directionSv: dirSv,
+                distanceM: approxM,
+                timeToCollisionSec: (ttc * 10).rounded() / 10,
+                confidence: 0.87,
+                shouldSpeakNow: true
+            )
+            return (dec, nil, false)
+        }
+
+        let centerDoorLeafCondition = !steepDownPitch
+            && !looksLikeSideHandReach
+            && !looksLikeForwardReachArm
+            && dm.hasProtrudingDoorLeaf
+            && dm.protrudingDoorLeafInCenter
+        if isActivelyWalking && centerDoorLeafCondition {
+            depthDoorLeafStreak += 1
+            depthDoorLeafClearStreak = 0
+        } else {
+            depthDoorLeafStreak = 0
+            if !dm.hasProtrudingDoorLeaf {
+                depthDoorLeafClearStreak += 1
+                if depthDoorLeafClearStreak >= 2 {
+                    depthDoorLeafLocked = false
+                }
+            }
+        }
+        let requiredDoorLeafStreak = dm.protrudingDoorLeafRatio >= 1.18 ? 1 : 2
+        if canFireStop
+            && !depthDoorLeafLocked
+            && (now - depthDoorLeafWarnedAt) >= 5.5
+            && depthDoorLeafStreak >= requiredDoorLeafStreak {
+            depthDoorLeafLocked = true
+            depthDoorLeafWarnedAt = now
+            depthDoorLeafStreak = 0
+            depthDoorLeafClearStreak = 0
+            lastGlobalStopTime = now
+            lastGlobalCautionTime = now
+            let approxM = dm.protrudingDoorLeafRatio >= 1.18 ? 0.8 : 1.0
+            let ttc = max(0.4, approxM / max(0.50, speedMps))
+            let dirSv = dm.protrudingDoorLeafOpenSide == "right" ? "till vänster" : (dm.protrudingDoorLeafOpenSide == "left" ? "till höger" : "framför")
+            lastWarningLabelSv = "Dörrblad"
+            lastWarningDirectionEn = dirSv == "till vänster" ? "left" : (dirSv == "till höger" ? "right" : "center")
+            lastWarningAt = now
+            let dec = ControlDecision(
+                level: .acuteStop,
+                spokenMessage: "Stanna! Dörrblad!",
+                obstacleLabelSv: "Dörrblad",
+                sourceTag: "d",
+                directionSv: dirSv,
+                distanceM: approxM,
+                timeToCollisionSec: (ttc * 10).rounded() / 10,
+                confidence: 0.89,
+                shouldSpeakNow: true
+            )
+            return (dec, nil, false)
+        }
+
         // Detect walking through a doorway frame (both side jambs close while center opens into next room)
         let isDoorwayJambFrame = looksLikeOpenDoorway
+            && !dm.hasProtrudingDoorLeaf
             && dm.left50 >= 0.36
             && dm.right50 >= 0.36
             && dm.left50 > dm.torso25 * 1.42
@@ -1442,11 +1630,8 @@ final class ObstacleControlLayer {
         let s1 = dm.strips.count > 1 ? dm.strips[1] : s0
         let s2 = dm.strips.count > 2 ? dm.strips[2] : s0
         let s5 = dm.strips.last ?? 0
-        let steepDownPitch = latestPitchDeg <= -28.0
 
-        // Half-open doorway detection (verified on walk snap-239, snap-252, snap-260):
-        // CRITICAL v0.5.7 fix (snap-088 winder stairwell @ -50°): ONLY apply when looking forward (`!steepDownPitch`),
-        // NEVER when looking steeply downward into an enclosed stairwell void!
+        // Half-open doorway detection (verified on walk snap-239, snap-252, snap-260 + 16-ray off-center protruding door leaf):
         let rightOpensPastDoorLeaf = !steepDownPitch
             && dm.torsoToFloorRatio >= 0.74
             && dm.torsoToFloorRatio < 1.38
@@ -1463,7 +1648,9 @@ final class ObstacleControlLayer {
             && dm.left50 <= 0.44
             && dm.left50 <= dm.torso50 * 0.72
             && dm.left50 <= dm.right50 * 0.58
-        let looksLikeHalfOpenDoorway = rightOpensPastDoorLeaf || leftOpensPastDoorLeaf
+        let looksLikeHalfOpenDoorway = rightOpensPastDoorLeaf
+            || leftOpensPastDoorLeaf
+            || (!steepDownPitch && dm.hasProtrudingDoorLeaf && !dm.protrudingDoorLeafInCenter)
 
         let minFlatWallT2f = steepDownPitch ? 1.05 : 0.82
         let minFlatWallLm2f = steepDownPitch ? 1.02 : 0.88
@@ -1507,7 +1694,6 @@ final class ObstacleControlLayer {
         }
 
         let cloudStairwellConfirmed = now < recentCloudDownwardStairHintUntil && dm.torsoToFloorRatio >= 1.10
-        // Unambiguous <0.9m close impact or confirmed winder stairwell fires in 1 depth frame (~0.25s) instead of waiting 2 frames!
         let unambiguousCloseBarrier = (dm.torsoToFloorRatio >= 1.22 && dm.lowMidToFloorRatio >= 1.16)
             || (dm.lowMidToFloorRatio >= 1.34 && dm.lowMid80 >= 0.62 && elevatedLowObstacle)
             || cloudStairwellConfirmed
@@ -1528,7 +1714,15 @@ final class ObstacleControlLayer {
             let approxM = dm.torsoToFloorRatio >= 1.22 ? 0.8 : 1.0
             let ttc = max(0.4, approxM / max(0.50, speedMps))
             let label = cloudStairwellConfirmed ? "Trappa nedåt" : (flatSolidWallOrDoor ? "Vägg eller dörr" : "Hinder")
-            let spoken = cloudStairwellConfirmed ? "Stanna! Trappa nedåt!" : (flatSolidWallOrDoor ? "Stanna! Vägg eller dörr!" : "Stanna! Hinder framför!")
+            let spoken: String
+            if cloudStairwellConfirmed {
+                spoken = "Stanna! Trappa nedåt!"
+            } else if isCloudLiveReady {
+                // Crisp 0.35s stop so Gemini Live steps in ~0.6s later and describes the exact wall/door/appliance/hamper!
+                spoken = "Stanna!"
+            } else {
+                spoken = flatSolidWallOrDoor ? "Stanna! Vägg eller dörr!" : "Stanna! Hinder framför!"
+            }
             lastWarningLabelSv = label
             lastWarningDirectionEn = "center"
             lastWarningAt = now
@@ -1567,7 +1761,7 @@ final class ObstacleControlLayer {
             depthCautionClearStreak = 0
         } else {
             depthCautionStreak = 0
-            if dm.torsoToFloorRatio < 0.68 {
+            if dm.torsoToFloorRatio < 0.68 && !dm.hasProtrudingDoorLeaf {
                 depthCautionClearStreak += 1
                 if depthCautionClearStreak >= 2 {
                     depthCautionLocked = false
@@ -1592,8 +1786,9 @@ final class ObstacleControlLayer {
             let cautDirSv: String
             let cautSpoken: String
             if looksLikeHalfOpenDoorway {
-                cautLabel = "Öppen dörr"
-                if rightOpensPastDoorLeaf {
+                cautLabel = "Dörrblad"
+                let openRight = rightOpensPastDoorLeaf || dm.protrudingDoorLeafOpenSide == "right"
+                if openRight {
                     cautDirSv = "till vänster"
                     cautSpoken = "Dörrblad till vänster, öppning snett till höger."
                     lastWarningDirectionEn = "left"
@@ -1653,6 +1848,14 @@ final class ObstacleControlLayer {
         depthUpStairStreak = 0
         depthUpStairClearStreak = 0
         depthUpStairWarnedAt = 0
+        depthPoleLocked = false
+        depthPoleStreak = 0
+        depthPoleClearStreak = 0
+        depthPoleWarnedAt = 0
+        depthDoorLeafLocked = false
+        depthDoorLeafStreak = 0
+        depthDoorLeafClearStreak = 0
+        depthDoorLeafWarnedAt = 0
         visualBarrierLocked = false
         visualBarrierStreak = 0
         visualBarrierClearStreak = 0
@@ -1669,6 +1872,17 @@ final class ObstacleControlLayer {
         // Allow immediate stop/caution in the brand-new heading direction once turn settles
         lastGlobalStopTime = min(lastGlobalStopTime, now - globalStopCooldownSec)
         lastGlobalCautionTime = min(lastGlobalCautionTime, now - globalCautionCooldownSec)
+    }
+
+    private static func formatAcuteStopUtterance(
+        labelSv: String,
+        isNamedSafetyHazard: Bool,
+        isCloudLiveReady: Bool
+    ) -> String {
+        if !isNamedSafetyHazard && isCloudLiveReady {
+            return "Stanna!"
+        }
+        return "Stanna! \(labelSv)!"
     }
 
     private func makeEstimateLocked() -> MotionEstimate {

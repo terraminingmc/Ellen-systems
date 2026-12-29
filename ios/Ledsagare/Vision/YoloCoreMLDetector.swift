@@ -5,16 +5,21 @@ import CoreVideo
 import Foundation
 import QuartzCore
 
-/// Single tracked obstacle produced by Layer 2 (YOLO11s COCO-80, 384px, FP16, raw nms=False on ANE).
+/// Single tracked obstacle produced by Layer 2 (YOLOE-11s Universal-46 / COCO-80, 384px, FP16, raw nms=False on ANE).
 struct YoloObstacle: Sendable {
     let trackId: Int
-    /// Model tag: "c" = YOLO11s COCO-80
+    /// Model tag: "c" = CoreML YOLO-384 on ANE
     let sourceTag: String
     let className: String
     let labelSv: String
     let isMovingClass: Bool
     let isVehicle: Bool
     let isStaticFurniture: Bool
+    /// True for the 5 universal safety/navigation hazard families (doors/door-leaves, stairs/escalators, poles/pillars, moving traffic/people/animals)
+    /// that MUST always be spoken by name immediately both online and offline.
+    let isNamedSafetyHazard: Bool
+    let isDoorClass: Bool
+    let isStairClass: Bool
     /// True raw YOLO detection confidence [0.0 ... 1.0] decoded directly from nms=False CoreML tensor.
     let confidence: Float
     /// Normalized upright portrait bounding box in Vision bottom-left coordinates (x=0 left..1 right, y=0 floor..1 ceiling).
@@ -36,7 +41,7 @@ struct YoloObstacle: Sendable {
 }
 
 /// Real-time 3D monocular depth metrics computed asynchronously on Metal GPU via DepthAnythingV2SmallF16 (~3–4 Hz),
-/// completely decoupled from YOLO11s on Apple Neural Engine so YOLO keeps 25–29 FPS with zero stalls!
+/// completely decoupled from YOLOE-11s on Apple Neural Engine so YOLO keeps 25–29 FPS with zero stalls!
 struct DepthFrameMetrics: Sendable {
     let p05: Double
     let p50: Double
@@ -62,6 +67,13 @@ struct DepthFrameMetrics: Sendable {
     let effectiveDownHv: Double
     let hasDropOffTrough: Bool
     let hasRisingStepWall: Bool
+    /// 16-Ray 3D "Virtual White Cane" metrics for narrow poles ("Stolpe") & protruding half-open door leaves ("Dörrblad")
+    let hasNarrowVerticalPole: Bool
+    let poleRayIndex: Int
+    let hasProtrudingDoorLeaf: Bool
+    let protrudingDoorLeafInCenter: Bool
+    let protrudingDoorLeafOpenSide: String // "left" | "right" | "unknown"
+    let protrudingDoorLeafRatio: Double
     let depthInferMs: Double
     let timestamp: Double
 
@@ -182,6 +194,9 @@ final class YoloCoreMLDetector {
         let isMovingActor: Bool
         let isVehicle: Bool
         let isStaticFurniture: Bool
+        let isNamedSafetyHazard: Bool
+        let isDoorClass: Bool
+        let isStairClass: Bool
         let specificity: Int
     }
 
@@ -304,6 +319,7 @@ final class YoloCoreMLDetector {
         "book": FinderSpec(key: "book", cocoNames: ["book"], labelSv: "boken", nominalHeightM: 0.22, minConfidence: 0.30),
         "chair": FinderSpec(key: "chair", cocoNames: ["chair"], labelSv: "stolen", nominalHeightM: 0.82, minConfidence: 0.32),
         "couch": FinderSpec(key: "couch", cocoNames: ["couch"], labelSv: "soffan", nominalHeightM: 0.85, minConfidence: 0.34),
+        "bed": FinderSpec(key: "bed", cocoNames: ["bed"], labelSv: "sängen", nominalHeightM: 0.62, minConfidence: 0.34),
         "dining table": FinderSpec(key: "dining table", cocoNames: ["dining table"], labelSv: "bordet", nominalHeightM: 0.74, minConfidence: 0.34),
         "backpack": FinderSpec(key: "backpack", cocoNames: ["backpack", "handbag", "suitcase"], labelSv: "väskan", nominalHeightM: 0.42, minConfidence: 0.28),
         "umbrella": FinderSpec(key: "umbrella", cocoNames: ["umbrella"], labelSv: "paraplyet", nominalHeightM: 0.80, minConfidence: 0.30),
@@ -311,6 +327,10 @@ final class YoloCoreMLDetector {
         "laptop": FinderSpec(key: "laptop", cocoNames: ["laptop"], labelSv: "datorn", nominalHeightM: 0.24, minConfidence: 0.30),
         "refrigerator": FinderSpec(key: "refrigerator", cocoNames: ["refrigerator"], labelSv: "kylskåpet", nominalHeightM: 1.75, minConfidence: 0.36),
         "sink": FinderSpec(key: "sink", cocoNames: ["sink"], labelSv: "handfatet", nominalHeightM: 0.35, minConfidence: 0.32),
+        "trash can": FinderSpec(key: "trash can", cocoNames: ["trash can"], labelSv: "papperskorgen", nominalHeightM: 0.82, minConfidence: 0.32),
+        "door": FinderSpec(key: "door", cocoNames: ["door", "open door", "glass door", "elevator door"], labelSv: "dörren", nominalHeightM: 2.02, minConfidence: 0.30),
+        "door handle": FinderSpec(key: "door handle", cocoNames: ["door handle"], labelSv: "handtaget", nominalHeightM: 0.12, minConfidence: 0.24),
+        "stairs": FinderSpec(key: "stairs", cocoNames: ["stairs", "escalator"], labelSv: "trappan", nominalHeightM: 1.35, minConfidence: 0.32),
         "person": FinderSpec(key: "person", cocoNames: ["person"], labelSv: "personen", nominalHeightM: 1.68, minConfidence: 0.42),
         "open_path": FinderSpec(key: "open_path", cocoNames: [], labelSv: "öppningen", nominalHeightM: 2.0, minConfidence: 0.0)
     ]
@@ -662,7 +682,20 @@ final class YoloCoreMLDetector {
             let mlModel = try MLModel(contentsOf: modelUrl, configuration: config)
 
             let inputName = mlModel.modelDescription.inputDescriptionsByName.keys.first ?? "image"
-            let outputName = mlModel.modelDescription.outputDescriptionsByName.keys.first ?? "var_0"
+            // Select the 2D/3D raw anchor detection tensor (e.g. [1, 4+C(+32), 3024]), strictly ignoring any 4D [1, 32, 96, 96] mask prototype tensor from YOLOE-11s-seg!
+            var selectedOutputName: String?
+            var bestAnchorDim = -1
+            for (name, desc) in mlModel.modelDescription.outputDescriptionsByName {
+                let dims = desc.multiArrayConstraint?.shape.map { $0.intValue } ?? []
+                if dims.count == 2 || dims.count == 3 {
+                    let maxDim = dims.max() ?? 0
+                    if maxDim > bestAnchorDim {
+                        bestAnchorDim = maxDim
+                        selectedOutputName = name
+                    }
+                }
+            }
+            let outputName = selectedOutputName ?? mlModel.modelDescription.outputDescriptionsByName.keys.first ?? "var_0"
 
             var classNames = Self.defaultCoco80Classes
             if let jsonUrl = Bundle.main.url(forResource: "yolo11s_classes", withExtension: "json"),
@@ -886,17 +919,14 @@ final class YoloCoreMLDetector {
             || hasSteepBrinkDrop
             || hasOpenDescendingSteps
 
-        // v0.5.7 Tightened Upward Stair Wall (passes real upward stairs snap-242; 0% false positives on patio glass door snap-016,
-        // kitchen floor snap-034, and striped rug snap-080): close upward stairs rise physically into mid/torso height (`t2f >= 0.72..0.98`).
+        // v0.5.8 Medium & Close-Range Upward Stair Wall (passes snap-242 medium stairs AND walk ios-20261229-153315 #831 <0.9m close wooden stairs t2f=1.76,
+        // while keeping 0% false positives on patio glass door snap-016, kitchen floor snap-034, striped rug snap-080, and wall cabinets seq-801!):
         let upHvMin = meanRowLuma < 80.0 ? 1.15 : 1.22
-        let stepsRiseAsWall = s0 >= 0.42
+        let stepsRiseAsWallMedium = s0 >= 0.42
             && s0 > s3 * 1.08
             && s3 >= s0 * 0.68
             && s5 >= s0 * 0.52
             && s0 >= s5 * 1.06
-        let hasRisingStepWall = !hasDropOffTrough
-            && meanRowLuma >= 34.0
-            && stepsRiseAsWall
             && torsoNorm >= 0.28
             && torsoNorm <= 0.74
             && torsoToFloorRatio >= 0.72
@@ -905,6 +935,42 @@ final class YoloCoreMLDetector {
             && lowMidToFloorRatio <= 1.18
             && hvEdgeRatio >= upHvMin
             && stepRowPeaks >= 4
+        let stepsRiseAsWallClose = s1 >= 0.52
+            && s1 >= s3 * 1.08
+            && s2 >= s4 * 1.08
+            && s3 >= s5 * 1.06
+            && s5 >= s1 * 0.48
+            && s0 >= s4 * 0.82
+            && torsoToFloorRatio > 0.98
+            && torsoToFloorRatio <= 1.95
+            && lowMidToFloorRatio >= 1.02
+            && lowMidToFloorRatio <= 1.95
+            && stepRowPeaks >= 5
+            && subColTop2Peaks >= 6
+            && hvEdgeRatio >= 1.38
+            && subColTop2Hv >= 1.35
+        let hasRisingStepWall = !hasDropOffTrough
+            && meanRowLuma >= 34.0
+            && (stepsRiseAsWallMedium || stepsRiseAsWallClose)
+
+        // v0.5.8 16-Ray 3D "Virtual White Cane" Vertical Edge Scanner ([x: 0.08..0.92], colW = 0.0525):
+        var rayMid16 = [Double](repeating: 0.0, count: 16)
+        var rayUpper16 = [Double](repeating: 0.0, count: 16)
+        let rayColW = (0.92 - 0.08) / 16.0
+        for i in 0..<16 {
+            let rx1 = 0.08 + Double(i) * rayColW
+            let rx2 = rx1 + rayColW
+            rayMid16[i] = DepthFrameMetrics.regionQuantile(grid: normGrid, w: gw, h: gh, x1: rx1, y1: 0.24, x2: rx2, y2: 0.64, q: 0.50)
+            rayUpper16[i] = DepthFrameMetrics.regionQuantile(grid: normGrid, w: gw, h: gh, x1: rx1, y1: 0.20, x2: rx2, y2: 0.44, q: 0.50)
+        }
+        let whiteCane = Self.analyzeVirtualWhiteCaneRays(
+            rayMid16: rayMid16,
+            rayUpper16: rayUpper16,
+            floorNear50: floorNear50,
+            torso25: torso25,
+            hasDropOffTrough: hasDropOffTrough,
+            hasRisingStepWall: hasRisingStepWall
+        )
 
         let inferMs = (CACurrentMediaTime() - t0) * 1000.0
 
@@ -941,11 +1007,156 @@ final class YoloCoreMLDetector {
             effectiveDownHv: effectiveDownHv,
             hasDropOffTrough: hasDropOffTrough,
             hasRisingStepWall: hasRisingStepWall,
+            hasNarrowVerticalPole: whiteCane.hasNarrowVerticalPole,
+            poleRayIndex: whiteCane.poleRayIndex,
+            hasProtrudingDoorLeaf: whiteCane.hasProtrudingDoorLeaf,
+            protrudingDoorLeafInCenter: whiteCane.protrudingDoorLeafInCenter,
+            protrudingDoorLeafOpenSide: whiteCane.protrudingDoorLeafOpenSide,
+            protrudingDoorLeafRatio: whiteCane.protrudingDoorLeafRatio,
             depthInferMs: inferMs,
             timestamp: timestamp,
             gridW: gw,
             gridH: gh,
             normalizedGrid: normGrid
+        )
+    }
+
+    /// Pure scale-invariant 16-Ray 3D "Virtual White Cane" analyzer (1-to-1 with tools/vision_simulator.mjs).
+    private static func analyzeVirtualWhiteCaneRays(
+        rayMid16: [Double],
+        rayUpper16: [Double],
+        floorNear50: Double,
+        torso25: Double,
+        hasDropOffTrough: Bool,
+        hasRisingStepWall: Bool
+    ) -> (
+        hasNarrowVerticalPole: Bool,
+        poleRayIndex: Int,
+        hasProtrudingDoorLeaf: Bool,
+        protrudingDoorLeafInCenter: Bool,
+        protrudingDoorLeafOpenSide: String,
+        protrudingDoorLeafRatio: Double
+    ) {
+        guard rayMid16.count == 16, rayUpper16.count == 16, !hasDropOffTrough, !hasRisingStepWall else {
+            return (false, -1, false, false, "unknown", 0.0)
+        }
+        let fl = max(0.05, floorNear50)
+
+        var highInnerCount = 0
+        for i in 2...13 {
+            if rayMid16[i] >= fl * 0.84 && rayMid16[i] >= 0.44 {
+                highInnerCount += 1
+            }
+        }
+
+        // 1. Narrow Vertical Pole ("Stolpe", 1–3 rays wide inside walking corridor rays 4..11):
+        var hasNarrowVerticalPole = false
+        var poleRayIndex = -1
+        if highInnerCount >= 1 && highInnerCount <= 4 && torso25 <= fl * 0.78 {
+            for i in 4...11 {
+                let mid = rayMid16[i]
+                let up = rayUpper16[i]
+                let ratio = mid / fl
+                if mid < 0.50 || ratio < 0.96 || up < mid * 0.82 { continue }
+                let leftBg = min(rayMid16[max(0, i - 2)], rayMid16[max(0, i - 3)])
+                let rightBg = min(rayMid16[min(15, i + 2)], rayMid16[min(15, i + 3)])
+                let leftUpBg = min(rayUpper16[max(0, i - 2)], rayUpper16[max(0, i - 3)])
+                let rightUpBg = min(rayUpper16[min(15, i + 2)], rayUpper16[min(15, i + 3)])
+                if leftBg <= mid * 0.56
+                    && rightBg <= mid * 0.56
+                    && leftBg <= fl * 0.76
+                    && rightBg <= fl * 0.76
+                    && leftUpBg <= up * 0.58
+                    && rightUpBg <= up * 0.58 {
+                    hasNarrowVerticalPole = true
+                    poleRayIndex = i
+                    break
+                }
+            }
+        }
+
+        // 2. Protruding Half-Open Door Leaf ("Dörrblad"):
+        var hasProtrudingDoorLeaf = false
+        var protrudingDoorLeafInCenter = false
+        var protrudingDoorLeafOpenSide = "unknown"
+        var protrudingDoorLeafRatio = 0.0
+
+        if !hasNarrowVerticalPole && highInnerCount >= 2 && highInnerCount <= 10 {
+            for k in 3...11 {
+                let leftMid = max(rayMid16[k], rayMid16[max(0, k - 1)])
+                let leftUp = max(rayUpper16[k], rayUpper16[max(0, k - 1)])
+                let rightMid = max(rayMid16[min(15, k + 2)], rayMid16[min(15, k + 3)])
+                let rightUp = max(rayUpper16[min(15, k + 2)], rayUpper16[min(15, k + 3)])
+
+                // Case A: Door leaf on left/center whose inner vertical cliff is right after ray k (ray[k] high -> ray[k+2] open)
+                if k >= 4
+                    && k <= 10
+                    && rayMid16[k] >= 0.50
+                    && rayMid16[k + 2] <= leftMid * 0.58
+                    && leftMid >= 0.50
+                    && (leftMid / fl) >= 0.94
+                    && leftUp >= leftMid * 0.80 {
+                    var openRightRays = 0
+                    let rEnd = min(15, k + 6)
+                    if k + 2 <= rEnd {
+                        for r in (k + 2)...rEnd {
+                            if rayMid16[r] <= leftMid * 0.54 && rayMid16[r] <= fl * 0.74 && rayUpper16[r] <= leftUp * 0.56 {
+                                openRightRays += 1
+                            }
+                        }
+                    }
+                    let slabPlumbCount = [k, k - 1, k - 2].filter { idx in
+                        idx >= 0 && rayMid16[idx] >= leftMid * 0.82 && rayUpper16[idx] >= rayMid16[idx] * 0.78
+                    }.count
+                    if openRightRays >= 3 && slabPlumbCount >= 2 {
+                        hasProtrudingDoorLeaf = true
+                        protrudingDoorLeafOpenSide = "right"
+                        protrudingDoorLeafRatio = ((leftMid / fl) * 100.0).rounded() / 100.0
+                        if k >= 5 && leftMid >= 0.54 && (leftMid / fl) >= 1.04 {
+                            protrudingDoorLeafInCenter = true
+                        }
+                        break
+                    }
+                }
+
+                // Case B: Open passage on left (k-3..k), door leaf protruding from right whose cliff starts at k+2 (ray[k] open -> ray[k+2] high)
+                if k >= 3
+                    && k <= 9
+                    && rayMid16[k + 2] >= 0.50
+                    && rayMid16[k] <= rightMid * 0.58
+                    && rightMid >= 0.50
+                    && (rightMid / fl) >= 0.94
+                    && rightUp >= rightMid * 0.80 {
+                    var openLeftRays = 0
+                    let lStart = max(0, k - 3)
+                    for r in lStart...k {
+                        if rayMid16[r] <= rightMid * 0.54 && rayMid16[r] <= fl * 0.74 && rayUpper16[r] <= rightUp * 0.56 {
+                            openLeftRays += 1
+                        }
+                    }
+                    let slabPlumbCount = [k + 2, k + 3, k + 4].filter { idx in
+                        idx <= 15 && rayMid16[idx] >= rightMid * 0.82 && rayUpper16[idx] >= rayMid16[idx] * 0.78
+                    }.count
+                    if openLeftRays >= 3 && slabPlumbCount >= 2 {
+                        hasProtrudingDoorLeaf = true
+                        protrudingDoorLeafOpenSide = "left"
+                        protrudingDoorLeafRatio = ((rightMid / fl) * 100.0).rounded() / 100.0
+                        if (k + 2) <= 10 && rightMid >= 0.54 && (rightMid / fl) >= 1.04 {
+                            protrudingDoorLeafInCenter = true
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        return (
+            hasNarrowVerticalPole,
+            poleRayIndex,
+            hasProtrudingDoorLeaf,
+            protrudingDoorLeafInCenter,
+            protrudingDoorLeafOpenSide,
+            protrudingDoorLeafRatio
         )
     }
 
@@ -1191,7 +1402,8 @@ final class YoloCoreMLDetector {
         let numChannels: Int
 
         if shape.count == 3 {
-            if shape[1] == expectedChannels || (shape[1] < shape[2] && shape[1] >= 84) {
+            // Supports both 46-class open-vocabulary YOLOE-11s ([1, 50, 3024] or [1, 82, 3024] w/ 32 mask coeffs) and 80-class COCO ([1, 84, 3024])!
+            if shape[1] == expectedChannels || shape[1] == expectedChannels + 32 || shape[1] < shape[2] {
                 numChannels = shape[1]
                 numAnchors = shape[2]
                 channelStride = strides[1]
@@ -1203,7 +1415,7 @@ final class YoloCoreMLDetector {
                 channelStride = strides[2]
             }
         } else if shape.count == 2 {
-            if shape[0] == expectedChannels || shape[0] < shape[1] {
+            if shape[0] == expectedChannels || shape[0] == expectedChannels + 32 || shape[0] < shape[1] {
                 numChannels = shape[0]
                 numAnchors = shape[1]
                 channelStride = strides[0]
@@ -1603,6 +1815,9 @@ final class YoloCoreMLDetector {
                     isMovingClass: tr.profile.isMovingActor,
                     isVehicle: tr.profile.isVehicle,
                     isStaticFurniture: tr.profile.isStaticFurniture,
+                    isNamedSafetyHazard: tr.profile.isNamedSafetyHazard && spokenLabel != "Hinder",
+                    isDoorClass: tr.profile.isDoorClass,
+                    isStairClass: tr.profile.isStairClass,
                     confidence: tr.confidence,
                     boundingBox: tr.lastBox,
                     consecutiveFrames: tr.consecutiveFrames,
@@ -1618,58 +1833,106 @@ final class YoloCoreMLDetector {
         return output.sorted { $0.estimatedDistanceM < $1.estimatedDistanceM }
     }
 
-    // MARK: - Strict High-Reliability Swedish Safety Catalog (v0.5.7 Multi-Walk Calibrated)
-    // - "refrigerator" removed from collision catalog (kept ONLY in Ljudfyr finderCatalog) so closed white doors NEVER say "Kylskåp"!
-    // - "bed" ("Säng") enabled at 0.48/0.52 backed by Layer 3 3D-depth floor-plane rug verification.
-    // - "dining table" (0.48) and vehicles (0.50) tightened so kitchen sinks & snowy porch steps never hallucinate tables/cars.
+    // MARK: - Universal 46-Class World-Scale Safety Catalog (v0.5.8 YOLOE-11s + COCO Backward-Compatible)
+    // - `isNamedSafetyHazard = true`: Doors, half-open door leaves, glass doors, elevator doors, stairs, escalators,
+    //   poles/pillars/bollards/railings, and moving people/animals/vehicles -> ALWAYS spoken by name locally!
+    // - `isNamedSafetyHazard = false`: Generic static volume obstacles (chairs, tables, beds, counters, cabinets,
+    //   shopping carts, trash cans, suitcases/hampers) -> crisp 0.35s "Stanna!" when Gemini Live is online so the cloud
+    //   names the exact object 0.5s later without guessing "Resväska", and full Swedish label when offline!
+    // - "refrigerator", "sink", "tv", "laptop", "cup", "bottle", "door handle", etc. return `nil` here (isolated to Ljudfyr).
 
     private static func profileFor(className rawName: String) -> ClassProfile? {
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         switch name {
-        case "person":
-            return ClassProfile(canonicalKey: "person", labelSv: "Person", nominalHeightM: 1.68, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
-        case "bicycle":
-            return ClassProfile(canonicalKey: "bicycle", labelSv: "Cykel", nominalHeightM: 1.05, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
-        case "car":
-            return ClassProfile(canonicalKey: "car", labelSv: "Bil", nominalHeightM: 1.48, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
-        case "motorcycle":
-            return ClassProfile(canonicalKey: "motorcycle", labelSv: "Motorcykel", nominalHeightM: 1.15, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
-        case "bus":
-            return ClassProfile(canonicalKey: "bus", labelSv: "Buss", nominalHeightM: 2.85, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
-        case "truck":
-            return ClassProfile(canonicalKey: "truck", labelSv: "Lastbil", nominalHeightM: 2.55, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
-        case "skateboard":
-            return ClassProfile(canonicalKey: "skateboard", labelSv: "Sparkcykel", nominalHeightM: 0.95, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
-        case "dog":
-            // Require high confidence (0.72) so indoor radiators/pillows (seq 796 @ 0.61) NEVER trigger false "Stanna! Hund!"
-            return ClassProfile(canonicalKey: "dog", labelSv: "Hund", nominalHeightM: 0.55, minConfidence: 0.72, minNamedConfidence: 0.76, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
-        case "cat":
-            return ClassProfile(canonicalKey: "cat", labelSv: "Katt", nominalHeightM: 0.30, minConfidence: 0.70, minNamedConfidence: 0.74, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
-        case "horse":
-            return ClassProfile(canonicalKey: "horse", labelSv: "Häst", nominalHeightM: 1.65, minConfidence: 0.58, minNamedConfidence: 0.62, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
-        case "fire hydrant", "parking meter":
-            return ClassProfile(canonicalKey: "pole", labelSv: "Stolpe", nominalHeightM: 1.15, minConfidence: 0.42, minNamedConfidence: 0.46, isMovingActor: false, isVehicle: false, isStaticFurniture: false, specificity: 3)
-        case "stop sign":
-            return ClassProfile(canonicalKey: "sign", labelSv: "Skylt", nominalHeightM: 0.75, minConfidence: 0.42, minNamedConfidence: 0.46, isMovingActor: false, isVehicle: false, isStaticFurniture: false, specificity: 3)
-        case "traffic light":
-            return ClassProfile(canonicalKey: "traffic_light", labelSv: "Trafikljus", nominalHeightM: 1.20, minConfidence: 0.45, minNamedConfidence: 0.50, isMovingActor: false, isVehicle: false, isStaticFurniture: false, specificity: 3)
+        // 1. Universal Doors & Vertical Portals (isNamedSafetyHazard: true, isDoorClass: true)
+        case "door":
+            return ClassProfile(canonicalKey: "door", labelSv: "Dörr", nominalHeightM: 2.02, minConfidence: 0.38, minNamedConfidence: 0.44, isMovingActor: false, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: true, isStairClass: false, specificity: 4)
+        case "open door":
+            return ClassProfile(canonicalKey: "open_door", labelSv: "Dörrblad", nominalHeightM: 2.02, minConfidence: 0.36, minNamedConfidence: 0.42, isMovingActor: false, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: true, isStairClass: false, specificity: 4)
+        case "glass door":
+            return ClassProfile(canonicalKey: "glass_door", labelSv: "Glasdörr", nominalHeightM: 2.05, minConfidence: 0.36, minNamedConfidence: 0.42, isMovingActor: false, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: true, isStairClass: false, specificity: 4)
+        case "elevator door":
+            return ClassProfile(canonicalKey: "elevator_door", labelSv: "Hissdörr", nominalHeightM: 2.05, minConfidence: 0.38, minNamedConfidence: 0.44, isMovingActor: false, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: true, isStairClass: false, specificity: 4)
 
-        // Proven reliable indoor furniture/appliances + floor obstacles (backed by 3D-depth floor-flatness verification in Layer 3)
+        // 2. Universal Stairs & Escalators (isNamedSafetyHazard: true, isStairClass: true; direction fused with 3D-depth in Layer 3)
+        case "stairs":
+            return ClassProfile(canonicalKey: "stairs", labelSv: "Trappa", nominalHeightM: 1.35, minConfidence: 0.38, minNamedConfidence: 0.44, isMovingActor: false, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: true, specificity: 4)
+        case "escalator":
+            return ClassProfile(canonicalKey: "escalator", labelSv: "Rulltrappa", nominalHeightM: 1.55, minConfidence: 0.40, minNamedConfidence: 0.46, isMovingActor: false, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: true, specificity: 4)
+
+        // 3. Narrow Vertical Poles, Pillars, Bollards, Signs & Railings (isNamedSafetyHazard: true)
+        case "pole":
+            return ClassProfile(canonicalKey: "pole", labelSv: "Stolpe", nominalHeightM: 1.85, minConfidence: 0.36, minNamedConfidence: 0.42, isMovingActor: false, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "pillar":
+            return ClassProfile(canonicalKey: "pillar", labelSv: "Pelare", nominalHeightM: 2.20, minConfidence: 0.38, minNamedConfidence: 0.44, isMovingActor: false, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "bollard":
+            return ClassProfile(canonicalKey: "pole", labelSv: "Stolpe", nominalHeightM: 0.92, minConfidence: 0.38, minNamedConfidence: 0.44, isMovingActor: false, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "street sign", "stop sign":
+            return ClassProfile(canonicalKey: "pole", labelSv: "Stolpe", nominalHeightM: 1.50, minConfidence: 0.40, minNamedConfidence: 0.46, isMovingActor: false, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "fire hydrant", "parking meter":
+            return ClassProfile(canonicalKey: "pole", labelSv: "Stolpe", nominalHeightM: 1.15, minConfidence: 0.42, minNamedConfidence: 0.46, isMovingActor: false, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "railing":
+            return ClassProfile(canonicalKey: "railing", labelSv: "Räcke", nominalHeightM: 0.98, minConfidence: 0.42, minNamedConfidence: 0.48, isMovingActor: false, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "traffic light":
+            return ClassProfile(canonicalKey: "traffic_light", labelSv: "Trafikljus", nominalHeightM: 1.20, minConfidence: 0.45, minNamedConfidence: 0.50, isMovingActor: false, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+
+        // 4. Moving People, Animals, Mobility Aids & Vehicles (isNamedSafetyHazard: true)
+        case "person":
+            return ClassProfile(canonicalKey: "person", labelSv: "Person", nominalHeightM: 1.68, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: true, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "dog":
+            return ClassProfile(canonicalKey: "dog", labelSv: "Hund", nominalHeightM: 0.55, minConfidence: 0.72, minNamedConfidence: 0.76, isMovingActor: true, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "cat":
+            return ClassProfile(canonicalKey: "cat", labelSv: "Katt", nominalHeightM: 0.30, minConfidence: 0.70, minNamedConfidence: 0.74, isMovingActor: true, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "horse":
+            return ClassProfile(canonicalKey: "horse", labelSv: "Häst", nominalHeightM: 1.65, minConfidence: 0.58, minNamedConfidence: 0.62, isMovingActor: true, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "stroller":
+            return ClassProfile(canonicalKey: "stroller", labelSv: "Barnvagn", nominalHeightM: 1.02, minConfidence: 0.44, minNamedConfidence: 0.50, isMovingActor: true, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "wheelchair":
+            return ClassProfile(canonicalKey: "wheelchair", labelSv: "Rullstol", nominalHeightM: 1.08, minConfidence: 0.44, minNamedConfidence: 0.50, isMovingActor: true, isVehicle: false, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "bicycle":
+            return ClassProfile(canonicalKey: "bicycle", labelSv: "Cykel", nominalHeightM: 1.05, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "electric scooter":
+            return ClassProfile(canonicalKey: "electric_scooter", labelSv: "Elsparkcykel", nominalHeightM: 1.12, minConfidence: 0.46, minNamedConfidence: 0.52, isMovingActor: true, isVehicle: true, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "skateboard":
+            return ClassProfile(canonicalKey: "skateboard", labelSv: "Sparkcykel", nominalHeightM: 0.95, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: true, isVehicle: true, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "motorcycle":
+            return ClassProfile(canonicalKey: "motorcycle", labelSv: "Motorcykel", nominalHeightM: 1.15, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "car":
+            return ClassProfile(canonicalKey: "car", labelSv: "Bil", nominalHeightM: 1.48, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "bus":
+            return ClassProfile(canonicalKey: "bus", labelSv: "Buss", nominalHeightM: 2.85, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "truck":
+            return ClassProfile(canonicalKey: "truck", labelSv: "Lastbil", nominalHeightM: 2.55, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+        case "train":
+            return ClassProfile(canonicalKey: "train", labelSv: "Tåg", nominalHeightM: 3.05, minConfidence: 0.52, minNamedConfidence: 0.56, isMovingActor: true, isVehicle: true, isStaticFurniture: false, isNamedSafetyHazard: true, isDoorClass: false, isStairClass: false, specificity: 3)
+
+        // 5. Universal Static Volume Obstacles (isNamedSafetyHazard: false -> crisp "Stanna!" online, named offline)
         case "chair":
-            return ClassProfile(canonicalKey: "chair", labelSv: "Stol", nominalHeightM: 0.82, minConfidence: 0.34, minNamedConfidence: 0.40, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
-        case "dining table":
-            return ClassProfile(canonicalKey: "table", labelSv: "Bord", nominalHeightM: 0.74, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "chair", labelSv: "Stol", nominalHeightM: 0.82, minConfidence: 0.34, minNamedConfidence: 0.40, isMovingActor: false, isVehicle: false, isStaticFurniture: true, isNamedSafetyHazard: false, isDoorClass: false, isStairClass: false, specificity: 2)
         case "couch":
-            return ClassProfile(canonicalKey: "couch", labelSv: "Soffa", nominalHeightM: 0.85, minConfidence: 0.36, minNamedConfidence: 0.42, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "couch", labelSv: "Soffa", nominalHeightM: 0.85, minConfidence: 0.36, minNamedConfidence: 0.42, isMovingActor: false, isVehicle: false, isStaticFurniture: true, isNamedSafetyHazard: false, isDoorClass: false, isStairClass: false, specificity: 2)
+        case "bench":
+            return ClassProfile(canonicalKey: "bench", labelSv: "Bänk", nominalHeightM: 0.78, minConfidence: 0.52, minNamedConfidence: 0.56, isMovingActor: false, isVehicle: false, isStaticFurniture: true, isNamedSafetyHazard: false, isDoorClass: false, isStairClass: false, specificity: 2)
+        case "dining table":
+            return ClassProfile(canonicalKey: "table", labelSv: "Bord", nominalHeightM: 0.74, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: false, isVehicle: false, isStaticFurniture: true, isNamedSafetyHazard: false, isDoorClass: false, isStairClass: false, specificity: 2)
+        case "counter":
+            return ClassProfile(canonicalKey: "counter", labelSv: "Disk", nominalHeightM: 0.90, minConfidence: 0.46, minNamedConfidence: 0.52, isMovingActor: false, isVehicle: false, isStaticFurniture: true, isNamedSafetyHazard: false, isDoorClass: false, isStairClass: false, specificity: 2)
         case "bed":
-            return ClassProfile(canonicalKey: "bed", labelSv: "Säng", nominalHeightM: 0.62, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "bed", labelSv: "Säng", nominalHeightM: 0.62, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: false, isVehicle: false, isStaticFurniture: true, isNamedSafetyHazard: false, isDoorClass: false, isStairClass: false, specificity: 2)
+        case "cabinet":
+            return ClassProfile(canonicalKey: "cabinet", labelSv: "Skåp", nominalHeightM: 1.40, minConfidence: 0.48, minNamedConfidence: 0.54, isMovingActor: false, isVehicle: false, isStaticFurniture: true, isNamedSafetyHazard: false, isDoorClass: false, isStairClass: false, specificity: 2)
+        case "shopping cart":
+            return ClassProfile(canonicalKey: "shopping_cart", labelSv: "Kundvagn", nominalHeightM: 0.98, minConfidence: 0.44, minNamedConfidence: 0.50, isMovingActor: false, isVehicle: false, isStaticFurniture: true, isNamedSafetyHazard: false, isDoorClass: false, isStairClass: false, specificity: 2)
+        case "trash can":
+            return ClassProfile(canonicalKey: "trash_can", labelSv: "Soptunna", nominalHeightM: 0.82, minConfidence: 0.46, minNamedConfidence: 0.52, isMovingActor: false, isVehicle: false, isStaticFurniture: true, isNamedSafetyHazard: false, isDoorClass: false, isStairClass: false, specificity: 2)
+        case "suitcase":
+            // Mapped to neutral "Hinder" even offline (and crisp "Stanna!" online) so bathroom laundry hampers NEVER say "Resväska"!
+            return ClassProfile(canonicalKey: "suitcase", labelSv: "Hinder", nominalHeightM: 0.65, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: false, isVehicle: false, isStaticFurniture: true, isNamedSafetyHazard: false, isDoorClass: false, isStairClass: false, specificity: 1)
         case "oven":
-            return ClassProfile(canonicalKey: "oven", labelSv: "Spis", nominalHeightM: 0.88, minConfidence: 0.42, minNamedConfidence: 0.48, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "oven", labelSv: "Spis", nominalHeightM: 0.88, minConfidence: 0.42, minNamedConfidence: 0.48, isMovingActor: false, isVehicle: false, isStaticFurniture: true, isNamedSafetyHazard: false, isDoorClass: false, isStairClass: false, specificity: 2)
         case "potted plant":
-            return ClassProfile(canonicalKey: "plant", labelSv: "Krukväxt", nominalHeightM: 0.58, minConfidence: 0.54, minNamedConfidence: 0.58, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
-        case "backpack":
-            return ClassProfile(canonicalKey: "bag", labelSv: "Väska", nominalHeightM: 0.48, minConfidence: 0.44, minNamedConfidence: 0.50, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "plant", labelSv: "Krukväxt", nominalHeightM: 0.58, minConfidence: 0.54, minNamedConfidence: 0.58, isMovingActor: false, isVehicle: false, isStaticFurniture: true, isNamedSafetyHazard: false, isDoorClass: false, isStairClass: false, specificity: 2)
         default:
             return nil
         }

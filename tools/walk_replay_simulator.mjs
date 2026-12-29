@@ -253,6 +253,37 @@ async function main() {
       keyActions["snap-073"]?.startsWith("ACUTE_STOP: Stanna! Trappa nedåt!");
     const stair3WinderFixed = keyActions["snap-088"]?.includes("Stanna! Trappa nedåt!");
 
+    // v0.5.8 check: verify online speech mode on snap-075 (generic 3D barrier -> crisp "Stanna!") vs snap-072 (downward stairs -> named "Stanna! Trappa nedåt!")
+    const p075 = findSnap(WALK_056_DIR, "snap-075");
+    const p072 = findSnap(WALK_056_DIR, "snap-072");
+    let onlineSpeechDivisionOk = true;
+    if (p075 && p072) {
+      const y075 = await runYolo(yoloSession, p075);
+      const d075 = await runDepth(depthSession, p075);
+      const r075Online = evaluateSceneControl({
+        detections: y075.detections,
+        depth: d075,
+        walkingSpeedMps: 0.62,
+        pitchDeg: pitchBySnap[path.basename(p075)] ?? -28,
+        isCloudOnline: true,
+      });
+      const y072 = await runYolo(yoloSession, p072);
+      const d072 = await runDepth(depthSession, p072);
+      const r072Online = evaluateSceneControl({
+        detections: y072.detections,
+        depth: d072,
+        walkingSpeedMps: 0.62,
+        pitchDeg: pitchBySnap[path.basename(p072)] ?? -28,
+        isCloudOnline: true,
+      });
+      onlineSpeechDivisionOk =
+        r075Online.spoken === "Stanna!" &&
+        r075Online.isShortStop === true &&
+        r072Online.spoken === "Stanna! Trappa nedåt!" &&
+        r072Online.isShortStop === false;
+      console.log(`  v0.5.8 Online speech division -> snap-075 barrier: "${r075Online.spoken}" (short=${r075Online.isShortStop}) | snap-072 stairs: "${r072Online.spoken}"`);
+    }
+
     const ok056 =
       falseFridge056.length === 0 &&
       falseUp056.length === 0 &&
@@ -263,7 +294,8 @@ async function main() {
       Boolean(sink023Fixed) &&
       Boolean(stair1DiagonalFixed) &&
       Boolean(stair2OutdoorFixed) &&
-      Boolean(stair3WinderFixed);
+      Boolean(stair3WinderFixed) &&
+      onlineSpeechDivisionOk;
 
     if (!ok056) allPassed = false;
 

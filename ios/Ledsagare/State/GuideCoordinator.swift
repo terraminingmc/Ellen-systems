@@ -293,7 +293,7 @@ private final class CrossLayerSyncState {
         micBargeInStreak = 0
 
         // Priority C: Post-playback room-reverb protection using REAL speaker ring-buffer drain time
-        let postDrainGuardSec: Double = externalHeadsetOrGlasses ? 0.0 : (voiceProcActive ? 0.85 : 1.25)
+        let postDrainGuardSec: Double = externalHeadsetOrGlasses ? 0.0 : (voiceProcActive ? 1.05 : 1.35)
         let inPostSpeakerReverbWindow = postDrainGuardSec > 0 && sinceCloudPlaybackDrained < postDrainGuardSec
         if inPostSpeakerReverbWindow && !micGateOpen {
             micAwaitingReplyStreak = 0
@@ -1264,7 +1264,7 @@ final class GuideCoordinator: ObservableObject {
                     return
                 }
 
-                let reachThresholdM: Double = ["cup", "bottle", "bowl", "remote", "cell phone", "book"].contains(m.targetKey) ? 0.52 : 0.85
+                let reachThresholdM: Double = ["cup", "bottle", "bowl", "remote", "cell phone", "book", "door handle"].contains(m.targetKey) ? 0.52 : 0.85
                 if m.targetKey != "open_path" && m.centeredness >= 0.72 && m.distanceM <= reachThresholdM {
                     self.finderReachedStreak += 1
                     if self.finderReachedStreak >= 3 {
@@ -1398,10 +1398,12 @@ final class GuideCoordinator: ObservableObject {
             let tDecisionStart = CACurrentMediaTime()
             shared.storeObstacles(obstacles)
 
+            let cloudLiveReady = live.isLiveReady
             let decision = control.evaluate(
                 obstacles: obstacles,
                 visualMetrics: visualMetrics,
                 depthMetrics: depthMetrics,
+                isCloudLiveReady: cloudLiveReady,
                 now: tDecisionStart
             )
             let depthSummary = control.latestDepthSummary()
@@ -1418,15 +1420,18 @@ final class GuideCoordinator: ObservableObject {
                 let currentWalkSpeed = control.currentMotionEstimate().walkingSpeedMps
                 let stereoPan = DuplexAudioEngine.panForDirectionSv(decision.directionSv)
                 if decision.level == .acuteStop {
+                    let isShortStop = (msg == "Stanna!")
+                    let preemptLockSec: Double = isShortStop ? 1.35 : 2.35
+                    let uiLockSec: Double = isShortStop ? 1.25 : 2.15
                     // HARD <0.01 MS PREEMPTION VIA RING BUFFER BEFORE HOPPING TO MAIN THREAD!
-                    shared.markLocalPreempt(lockSeconds: 2.4, now: tDecisionStart)
+                    shared.markLocalPreempt(lockSeconds: preemptLockSec, now: tDecisionStart)
                     audio.preemptCloudAudioImmediately()
                     live.sendLocalPreempt()
                     let preemptMs = (CACurrentMediaTime() - tDecisionStart) * 1000.0
 
                     DispatchQueue.main.async {
                         guard let self, self.isActive else { return }
-                        self.stateMachine.transition(to: .acuteStop, message: msg, lockSeconds: 2.2)
+                        self.stateMachine.transition(to: .acuteStop, message: msg, lockSeconds: uiLockSec)
                         let isStairHazard = decision.obstacleLabelSv?.contains("Trappa") == true
                         if isStairHazard {
                             self.audioEngine.triggerStairsStopHaptic()
@@ -1441,9 +1446,10 @@ final class GuideCoordinator: ObservableObject {
                         let dirSv = decision.directionSv ?? "framför"
                         let distM = decision.distanceM ?? 1.0
                         let detail = String(
-                            format: "%@:%@ d=%.1fm ttc=%.1fs v=%.2f conf=%.2f pre=%.2fms",
+                            format: "%@:%@ spoken=\"%@\" d=%.1fm ttc=%.1fs v=%.2f conf=%.2f pre=%.2fms",
                             tag,
                             labelSv,
+                            msg,
                             distM,
                             decision.timeToCollisionSec ?? 0,
                             currentWalkSpeed,
@@ -1454,7 +1460,12 @@ final class GuideCoordinator: ObservableObject {
                         self.metrics.recordAutoAlert(level: .acuteStop, detail: detail, preemptMs: preemptMs)
                         self.flushTelemetry(eventTag: "ios_stop", eventDetail: detail, includeSnapshot: true)
 
-                        self.scheduleYoloAfterStopPrompt(labelSv: labelSv, directionSv: dirSv, approxMeters: distM)
+                        self.scheduleYoloAfterStopPrompt(
+                            labelSv: labelSv,
+                            directionSv: dirSv,
+                            approxMeters: distM,
+                            isShortStop: isShortStop
+                        )
                     }
                 } else if decision.level == .caution {
                     shared.markLocalPreempt(lockSeconds: 1.6, now: tDecisionStart)
@@ -1669,33 +1680,51 @@ final class GuideCoordinator: ObservableObject {
         }
     }
 
-    private func scheduleYoloAfterStopPrompt(labelSv: String, directionSv: String, approxMeters: Double) {
+    private func scheduleYoloAfterStopPrompt(
+        labelSv: String,
+        directionSv: String,
+        approxMeters: Double,
+        isShortStop: Bool = false
+    ) {
         let gen = shared.currentStopGeneration()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.9) { [weak self] in
+        // Short "Stanna!" finishes speaking in ~0.4s, so Gemini Live can step in at 0.90s with a crisp stationary frame!
+        // Named safety stops ("Stanna! Trappa nedåt!", "Stanna! Dörrblad!") take ~1.3s to speak, so hand over at 1.75s.
+        let handoverDelaySec: Double = isShortStop ? 0.90 : 1.75
+        DispatchQueue.main.asyncAfter(deadline: .now() + handoverDelaySec) { [weak self] in
             guard let self, self.isActive, self.liveClient.isLiveReady else { return }
             let now = CACurrentMediaTime()
             let snap = self.shared.snapshotForPrompt(now: now)
             guard snap.stopGen == gen else { return }
 
-            if let jpeg = snap.jpeg {
-                self.liveClient.sendVideoFrame(jpeg, force: true)
+            self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.66, runLocalVision: false) { [weak self] hiJpeg, _ in
+                DispatchQueue.main.async {
+                    guard let self, self.isActive, self.liveClient.isLiveReady else { return }
+                    let sendNow = CACurrentMediaTime()
+                    let freshSnap = self.shared.snapshotForPrompt(now: sendNow)
+                    guard freshSnap.stopGen == gen else { return }
+
+                    if let jpeg = hiJpeg ?? freshSnap.jpeg {
+                        self.liveClient.sendVideoFrame(jpeg, force: true)
+                    }
+                    let dirEn = directionSv == "till vänster" ? "left" : (directionSv == "till höger" ? "right" : "center")
+                    let motion = self.controlLayer.currentMotionEstimate()
+                    let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: sendNow)
+                    self.shared.markPromptSent(clearLocalLock: true, now: sendNow)
+                    self.liveClient.sendTurnPrompt(
+                        type: "yolo_after_stop",
+                        pitchDeg: motion.pitchDeg,
+                        speedMps: motion.walkingSpeedMps,
+                        motionState: motion.state.rawValue,
+                        syncContext: syncCtx,
+                        extra: [
+                            "labelSv": labelSv,
+                            "direction": dirEn,
+                            "approxMeters": approxMeters,
+                            "shortStop": isShortStop
+                        ]
+                    )
+                }
             }
-            let dirEn = directionSv == "till vänster" ? "left" : (directionSv == "till höger" ? "right" : "center")
-            let motion = self.controlLayer.currentMotionEstimate()
-            let syncCtx = self.controlLayer.buildSyncContext(obstacles: snap.obstacles, now: now)
-            self.shared.markPromptSent(clearLocalLock: true, now: now)
-            self.liveClient.sendTurnPrompt(
-                type: "yolo_after_stop",
-                pitchDeg: motion.pitchDeg,
-                speedMps: motion.walkingSpeedMps,
-                motionState: motion.state.rawValue,
-                syncContext: syncCtx,
-                extra: [
-                    "labelSv": labelSv,
-                    "direction": dirEn,
-                    "approxMeters": approxMeters
-                ]
-            )
         }
     }
 
