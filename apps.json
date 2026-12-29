@@ -1,0 +1,45 @@
+{
+  "name": "Ledsagare Native",
+  "identifier": "se.ledsagare.source",
+  "subtitle": "Lokal realtidsnavigering för synskadade",
+  "description": "Automatiskt uppdaterad källa för Ledsagare Native (iOS).",
+  "iconURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/main/public/pwa-512x512.png",
+  "tintColor": "#22C55E",
+  "featuredApps": [
+    "se.ledsagare.app"
+  ],
+  "apps": [
+    {
+      "name": "Ledsagare",
+      "bundleIdentifier": "se.ledsagare.app",
+      "developerName": "Ledsagare",
+      "subtitle": "Lokal 25-30 FPS YOLOE-11s (46 klasser) + 16-strålars 3D-käpp + Gemini Live.",
+      "localizedDescription": "Inbyggd iOS-version av Ledsagare med 3-lagers arkitektur: YOLOE-11s med 46 universella hinderklasser (ANE), 16-strålars 3D-djupkäpp för utstickande dörrblad/stolpar/trappor (GPU) och direkt Gemini Live röstöverlämning.",
+      "iconURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/main/public/pwa-512x512.png",
+      "tintColor": "#22C55E",
+      "versions": [
+        {
+          "version": "0.5.8",
+          "buildVersion": "21",
+          "date": "2026-12-29T16:24:27Z",
+          "localizedDescription": "Bygge 0.5.8 (21) — YOLOE-11s med 46 universella världsklasser (dörrar, glasdörrar, hissdörrar, trappor, rulltrappor, stolpar, räcken, elsparkcyklar m.m.), 16-strålars 3D-käpp för halvöppna dörrblad och smala stolpar samt blixtsnabb molnöverlämning efter kort Stanna!",
+          "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.8.ipa",
+          "size": 81022042,
+          "minOSVersion": "16.0"
+        },
+        {
+          "version": "0.5.7",
+          "buildVersion": "20",
+          "date": "2026-12-29T15:30:00Z",
+          "localizedDescription": "Låst återställningsversion Ledsagare 0.5.7 (Bygge 20).",
+          "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.7.ipa",
+          "size": 78864314,
+          "minOSVersion": "16.0"
+        }
+      ],
+      "permissions": [],
+      "userPermissions": {}
+    }
+  ],
+  "news": []
+}
