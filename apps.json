@@ -13,18 +13,18 @@
       "name": "Ledsagare",
       "bundleIdentifier": "se.ledsagare.app",
       "developerName": "Ledsagare",
-      "subtitle": "Lokal 25-30 FPS YOLOE-11s (46 klasser) + 16-strålars 3D-käpp + Gemini Live.",
-      "localizedDescription": "Inbyggd iOS-version av Ledsagare med 3-lagers arkitektur: YOLOE-11s med 46 universella hinderklasser (ANE), 16-strålars 3D-djupkäpp för utstickande dörrblad/stolpar/trappor (GPU) och direkt Gemini Live röstöverlämning.",
+      "subtitle": "28-30 FPS Neural Engine reflexvakt + 16-strålars 3D-käpp + Gemini Live.",
+      "localizedDescription": "Inbyggd iOS-version av Ledsagare med ren reflexuppdelning: blixtsnabb 28-30 FPS YOLO11s på Neural Engine + 3D-djup och 16-strålars 3D-käpp säger endast kort Stanna! och låter Gemini Live direkt beskriva exakt vad som finns framför dig.",
       "iconURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/main/public/pwa-512x512.png",
       "tintColor": "#22C55E",
       "versions": [
         {
-          "version": "0.5.8",
-          "buildVersion": "21",
-          "date": "2026-12-29T16:24:27Z",
-          "localizedDescription": "Bygge 0.5.8 (21) — YOLOE-11s med 46 universella världsklasser (dörrar, glasdörrar, hissdörrar, trappor, rulltrappor, stolpar, räcken, elsparkcyklar m.m.), 16-strålars 3D-käpp för halvöppna dörrblad och smala stolpar samt blixtsnabb molnöverlämning efter kort Stanna!",
-          "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.8.ipa",
-          "size": 81022042,
+          "version": "0.5.9",
+          "buildVersion": "22",
+          "date": "2026-12-29T18:43:51Z",
+          "localizedDescription": "Bygge 0.5.9 (22) — Ren reflexvakt på 28-30 FPS Neural Engine: lokala lagret säger endast kort Stanna! utan dubbelprat eller felgissningar och låter Gemini Live direkt beskriva vad som står framför dig.",
+          "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.9.ipa",
+          "size": 78875473,
           "minOSVersion": "16.0"
         },
         {
