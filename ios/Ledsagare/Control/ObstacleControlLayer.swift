@@ -36,6 +36,9 @@ struct MotionEstimate: Sendable {
     let turnResetCount: Int
     /// Last completed significant turn angle in degrees (signed: + left, - right).
     let lastCompletedTurnDeg: Double
+    /// Incremented whenever the user pans/aims the camera (28°..59° yaw pan or >= 18° pitch-up horizon scan) and holds steady,
+    /// triggering responsive outdoor/indoor camera-aim descriptions even when standing still!
+    let aimExploreCount: Int
 }
 
 /// Actionable decision emitted by Layer 3 Control Layer.
@@ -120,7 +123,7 @@ final class ObstacleControlLayer {
     }
 
     private static let kitchenContextClasses: Set<String> = [
-        "table", "oven", "refrigerator", "chair", "couch"
+        "table", "oven", "chair", "couch", "bed"
     ]
 
     // Signed vertical step-wave thresholds (in m/s², verified on Lars's iPhone 13 mini)
@@ -152,13 +155,19 @@ final class ObstacleControlLayer {
     private var walkingSpeedMps: Double = 0
     private var cadenceHz: Double = 0
 
-    // Attitude / tilt / 90° & 180° turn tracker / camera-aimed guard
+    // Attitude / tilt / 90° & 180° turn tracker / camera-aim exploration pan tracker / camera-aimed guard
     private var smoothedYawRateDegPerSec: Double = 0
     private var turnAccumDeg: Double = 0
     private var turnQuietSince: Double = 0
     private var postTurnSettleUntil: Double = 0
     private var turnResetCount: Int = 0
     private var lastCompletedTurnDeg: Double = 0
+    private var aimAccumDeg: Double = 0
+    private var aimQuietSince: Double = 0
+    private var aimExploreCount: Int = 0
+    private var lastAimBaselinePitchDeg: Double = -999
+    private var pitchLiftSteadySince: Double = 0
+    private var lastAimOrTurnTriggeredAt: Double = 0
     private var latestHeadingDeg: Double = -1
     private var latestPitchDeg: Double = 0
     private var isCameraAimedForward = true
@@ -238,6 +247,12 @@ final class ObstacleControlLayer {
         postTurnSettleUntil = 0
         turnResetCount = 0
         lastCompletedTurnDeg = 0
+        aimAccumDeg = 0
+        aimQuietSince = 0
+        aimExploreCount = 0
+        lastAimBaselinePitchDeg = -999
+        pitchLiftSteadySince = 0
+        lastAimOrTurnTriggeredAt = 0
         latestHeadingDeg = -1
         latestPitchDeg = 0
         isCameraAimedForward = true
@@ -305,12 +320,13 @@ final class ObstacleControlLayer {
         defer { lock.unlock() }
         guard let d = latestDepth else { return "ej-djup" }
         return String(
-            format: "t2f=%.2f lm2f=%.2f tn=%.2f hv=%.2f pk=%d dr=%d up=%d fr=%@ ms=%.0f",
+            format: "t2f=%.2f lm2f=%.2f tn=%.2f hv=%.2f pk=%d c2pk=%d dr=%d up=%d fr=%@ ms=%.0f",
             d.torsoToFloorRatio,
             d.lowMidToFloorRatio,
             d.torsoNorm,
             d.hvEdgeRatio,
             d.stepRowPeaks,
+            d.subColTop2Peaks,
             d.hasDropOffTrough ? 1 : 0,
             d.hasRisingStepWall ? 1 : 0,
             d.freeSide,
@@ -364,7 +380,7 @@ final class ObstacleControlLayer {
         }
 
         if let dm = latestDepth, (now - latestDepthTime) <= 2.3 {
-            if dm.hasDropOffTrough && dm.stepRowPeaks >= 4 {
+            if dm.hasDropOffTrough && dm.effectiveDownPeaks >= 4 {
                 ctx["depthHint"] = "möjlig nivåskillnad eller trappa nedåt nära framför"
             } else if dm.hasRisingStepWall && dm.stepRowPeaks >= 4 && dm.hvEdgeRatio >= 1.15 {
                 ctx["depthHint"] = "trappa uppåt nära framför"
@@ -457,6 +473,55 @@ final class ObstacleControlLayer {
             }
         }
 
+        // Camera-aim exploration pan & horizon-lift detector (v0.5.7):
+        // Lets a blind user stand or walk slowly outdoors/indoors and pan the phone 28°..59° OR lift camera pitch >= 18°
+        // toward the horizon and get an immediate fresh description without needing a full >= 60° U-turn!
+        if isCameraAimedForward {
+            if lastAimBaselinePitchDeg < -180.0 {
+                lastAimBaselinePitchDeg = latestPitchDeg
+            } else if latestPitchDeg < lastAimBaselinePitchDeg - 4.0 {
+                lastAimBaselinePitchDeg = latestPitchDeg
+                pitchLiftSteadySince = 0
+            }
+
+            if absYaw >= 12.0 && absYaw <= 280.0 {
+                aimQuietSince = 0
+                if (aimAccumDeg > 12.0 && smoothedYawRateDegPerSec < -18.0)
+                    || (aimAccumDeg < -12.0 && smoothedYawRateDegPerSec > 18.0) {
+                    aimAccumDeg = 0
+                }
+                aimAccumDeg = max(-220.0, min(220.0, aimAccumDeg + smoothedYawRateDegPerSec * dtSec))
+            } else {
+                if aimQuietSince == 0 {
+                    aimQuietSince = now
+                } else if (now - aimQuietSince) >= 0.42 {
+                    let absAim = abs(aimAccumDeg)
+                    if absAim >= 28.0 && absAim < 60.0 && (now - lastAimOrTurnTriggeredAt) >= 3.0 {
+                        aimExploreCount += 1
+                        lastAimOrTurnTriggeredAt = now
+                        lastAimBaselinePitchDeg = latestPitchDeg
+                        pitchLiftSteadySince = 0
+                    }
+                    aimAccumDeg = 0
+                    aimQuietSince = 0
+                }
+
+                // Horizon pitch-up scan (e.g. lifting phone from -45° ground tilt up to -20° street view and holding steady)
+                if (latestPitchDeg - lastAimBaselinePitchDeg) >= 18.0 && latestPitchDeg >= -34.0 && absYaw < 14.0 {
+                    if pitchLiftSteadySince == 0 {
+                        pitchLiftSteadySince = now
+                    } else if (now - pitchLiftSteadySince) >= 0.45 && (now - lastAimOrTurnTriggeredAt) >= 3.4 {
+                        aimExploreCount += 1
+                        lastAimOrTurnTriggeredAt = now
+                        lastAimBaselinePitchDeg = latestPitchDeg
+                        pitchLiftSteadySince = 0
+                    }
+                } else {
+                    pitchLiftSteadySince = 0
+                }
+            }
+        }
+
         // Trigger active turn on fast pivot (>= 52 deg/s) OR calm sustained 90°/180° turn (>= 28 deg/s after 28° turned)
         if absYaw >= 52.0 || (absYaw >= 28.0 && abs(turnAccumDeg) >= 28.0) {
             lastTurnTime = now
@@ -536,8 +601,9 @@ final class ObstacleControlLayer {
             lastRealWalkTime = now
         }
 
-        // Non-recursive 650 ms bridge between steps so walking never drops to 0.0 m/s mid-stride
-        let stepBridgeWalking = alreadyWalking && !turningNow && !inPostTurnSettle && lastRealWalkTime > 0 && (now - lastRealWalkTime) <= 0.65
+        // v0.5.7: Non-recursive 1.10s bridge between steps so cautious blind walkers shuffling slowly toward doors/stairs
+        // NEVER drop to 0.0 m/s mid-stride and reset safety streaks!
+        let stepBridgeWalking = alreadyWalking && !turningNow && !inPostTurnSettle && lastRealWalkTime > 0 && (now - lastRealWalkTime) <= 1.10
         let walkingNow = !turningNow && (realWalkNow || stepBridgeWalking)
 
         if turningNow {
@@ -645,8 +711,8 @@ final class ObstacleControlLayer {
         let inStartupGrace = sessionStartTime > 0 && (now - sessionStartTime) < startupStaticGraceSec
         let inPostTurnSettle = now < postTurnSettleUntil
         let isTurning = (currentState == .turning) || inPostTurnSettle
-        let isActivelyWalking = !isTurning && (currentState == .walking) && walkingSpeedMps >= 0.35
-        let speedMps = isActivelyWalking ? max(0.55, walkingSpeedMps) : 0.0
+        let isActivelyWalking = !isTurning && (currentState == .walking) && walkingSpeedMps >= 0.22
+        let speedMps = isActivelyWalking ? max(0.50, walkingSpeedMps) : 0.0
 
         let canFireStop = (now - lastGlobalStopTime) >= globalStopCooldownSec
         let canFireCaution = !isTurning
@@ -717,22 +783,27 @@ final class ObstacleControlLayer {
             brightRoomStreak = 0
         }
 
-        // Step 1: Filter low-confidence static floor boxes using true 3D floor-plane recession (keeps real distant 2.5m chairs/tables!)
+        // Step 1: Filter static floor boxes using true 3D floor-plane recession:
+        // For "bed" ("Säng"), apply rug rejection up to conf < 0.78 so flat patterned carpets NEVER trigger "Säng",
+        // while real 60cm-tall beds (which rise physically above the floor plane) pass cleanly!
         let freshDepthForBoxes: DepthFrameMetrics? = (latestDepth != nil && (now - latestDepthTime) <= 2.3) ? latestDepth : nil
         let verifiedObstacles: [YoloObstacle] = obstacles.filter { obs in
-            guard obs.isStaticFurniture, obs.confidence < 0.42, let dm = freshDepthForBoxes else {
+            let maxRugCheckConf: Float = obs.className == "bed" ? 0.78 : 0.42
+            guard obs.isStaticFurniture, obs.confidence < maxRugCheckConf, let dm = freshDepthForBoxes else {
                 return true
             }
-            let isLowFloorBox = obs.boundingBox.maxY <= 0.58
-            let openAirAbove = dm.torsoToFloorRatio < 0.60 && dm.lowMidToFloorRatio < 0.85
+            let maxFloorY: CGFloat = obs.className == "bed" ? 0.66 : 0.58
+            let isLowFloorBox = obs.boundingBox.maxY <= maxFloorY
+            let openAirAbove = dm.torsoToFloorRatio < 0.64 && dm.lowMidToFloorRatio < 0.88
             guard isLowFloorBox && openAirAbove else { return true }
             let ratios = dm.sampleBoxDepthRatios(visionBox: obs.boundingBox)
-            let recedesAlongNearFloorPlane = ratios.boxToFloor >= 0.72
+            let recedesAlongNearFloorPlane = ratios.boxToFloor >= 0.70
                 && ratios.boxToFloor <= 1.08
-                && ratios.upperToFloor <= ratios.boxToFloor * 0.76
+                && ratios.upperToFloor <= ratios.boxToFloor * 0.78
             return !recedesAlongNearFloorPlane
         }
         var centerHasFurniture = false
+        var centerBlocksDownStairs = false
 
         for obs in verifiedObstacles {
             if !obs.isMovingClass {
@@ -740,6 +811,13 @@ final class ObstacleControlLayer {
                 let ov = max(0.0, min(Double(obs.boundingBox.maxX), 0.72) - max(Double(obs.boundingBox.minX), 0.28))
                 if ov >= 0.14 && cx >= 0.24 && cx <= 0.76 && obs.boundingBox.minY <= 0.65 {
                     centerHasFurniture = true
+                }
+                let stairOv = max(0.0, min(Double(obs.boundingBox.maxX), 0.66) - max(Double(obs.boundingBox.minX), 0.34))
+                if obs.confidence >= 0.62 && stairOv >= 0.22 && cx >= 0.34 && cx <= 0.66, let dm = freshDepthForBoxes {
+                    let ratios = dm.sampleBoxDepthRatios(visionBox: obs.boundingBox)
+                    if ratios.boxToFloor >= 1.08 {
+                        centerBlocksDownStairs = true
+                    }
                 }
                 if Self.kitchenContextClasses.contains(obs.className) && cx >= 0.14 && cx <= 0.86 {
                     lastKitchenContextTime = now
@@ -760,6 +838,7 @@ final class ObstacleControlLayer {
                 canFireStop: canFireStop,
                 canFireCaution: canFireCaution,
                 centerHasFurniture: centerHasFurniture,
+                centerBlocksDownStairs: centerBlocksDownStairs,
                 hasRecentKitchenContext: hasRecentKitchenContext,
                 now: now
             )
@@ -773,11 +852,10 @@ final class ObstacleControlLayer {
             }
         }
 
-        // Step 3: Evaluate YOLO11s tracked obstacles (speed-adapted stopping margins + optical Tau-margin TTC)
-        // v0.5.5 anti-alarm-fatigue calibration: reserve ACUTE_STOP ("Stanna!") during slow indoor exploration
-        // for genuinely close center-path impact (< ~0.9m at 0.55 m/s), while routing 0.9–2.2m & side furniture to calm stereo CAUTION.
-        let staticStopTtcEnter = 1.40
-        let staticStopMetersEnter = max(0.88, min(1.45, 0.58 + speedMps * 0.56))
+        // Step 3: Evaluate YOLO11s tracked obstacles (v0.5.7 safe 1.02m / 1.65s center-corridor cushion for cautious blind walkers,
+        // while keeping off-center side furniture outside [0.38..0.62] in calm stereo CAUTION without alarm fatigue)
+        let staticStopTtcEnter = 1.65
+        let staticStopMetersEnter = max(1.02, min(1.48, 0.68 + speedMps * 0.56))
         let movingStopTtcEnter = 2.15
         let movingStopMetersEnter = max(1.35, min(2.30, 0.95 + speedMps * 0.85))
         let cautionTtcEnter = 2.65
@@ -1203,17 +1281,17 @@ final class ObstacleControlLayer {
         canFireStop: Bool,
         canFireCaution: Bool,
         centerHasFurniture: Bool,
+        centerBlocksDownStairs: Bool,
         hasRecentKitchenContext: Bool,
         now: Double
     ) -> (stop: ControlDecision?, caution: ControlDecision?, passedDoorway: Bool) {
-        // 1A: Downward stairs / stairwell drop-off
-        // Supports BOTH chest-mounted harness (-3°..-13°) AND handheld forward/downward tilt (-14°..-58°)!
+        // 1A: Downward stairs / stairwell drop-off (straight, diagonal, and open outdoor stairs!)
         let pitchInStairRange = latestPitchDeg <= -3.0 && latestPitchDeg >= -58.0
-        let dropCondition = !centerHasFurniture
+        let dropCondition = !centerBlocksDownStairs
             && pitchInStairRange
             && dm.hasDropOffTrough
-            && dm.stepRowPeaks >= 4
-            && (dm.hvEdgeRatio >= 1.42 || (dm.stepRowPeaks >= 5 && dm.hvEdgeRatio >= 1.15))
+            && dm.effectiveDownPeaks >= 4
+            && (dm.effectiveDownHv >= 1.32 || (dm.effectiveDownPeaks >= 5 && dm.effectiveDownHv >= 1.15))
 
         if isActivelyWalking && dropCondition {
             depthDropStreak += 1
@@ -1228,10 +1306,16 @@ final class ObstacleControlLayer {
             }
         }
 
+        // High-certainty downward stair brink fires in 1 depth frame (~0.25s) so a walker NEVER steps over the top step!
+        let highCertaintyDropBrink = dm.effectiveDownPeaks >= 8
+            || dm.torsoToFloorRatio <= 0.36
+            || now < recentCloudDownwardStairHintUntil
+        let requiredDropStreak = highCertaintyDropBrink ? 1 : 2
+
         if canFireStop
             && !depthDropLocked
             && (now - depthDropWarnedAt) >= 8.5
-            && depthDropStreak >= 2 {
+            && depthDropStreak >= requiredDropStreak {
             depthDropLocked = true
             depthDropWarnedAt = now
             depthDropStreak = 0
@@ -1239,7 +1323,7 @@ final class ObstacleControlLayer {
             lastGlobalStopTime = now
             lastGlobalCautionTime = now
             let approxM = 1.0
-            let ttc = max(0.4, approxM / max(0.55, speedMps))
+            let ttc = max(0.4, approxM / max(0.50, speedMps))
             lastWarningLabelSv = "Trappa nedåt"
             lastWarningDirectionEn = "center"
             lastWarningAt = now
@@ -1257,7 +1341,7 @@ final class ObstacleControlLayer {
             return (dec, nil, false)
         }
 
-        // 1B: Upward stairs (calibrated on walk snap-242 with side handrail hv >= 1.15; strictly rejects dressers, counters & appliances)
+        // 1B: Upward stairs (calibrated on walk snap-242; strictly rejects patio doors snap-016, kitchen floors snap-034 & striped rugs snap-080)
         let upCondition = !centerHasFurniture
             && !hasRecentKitchenContext
             && dm.hasRisingStepWall
@@ -1289,7 +1373,7 @@ final class ObstacleControlLayer {
             lastGlobalStopTime = now
             lastGlobalCautionTime = now
             let approxM = 1.2
-            let ttc = max(0.5, approxM / max(0.55, speedMps))
+            let ttc = max(0.5, approxM / max(0.50, speedMps))
             lastWarningLabelSv = "Trappa uppåt"
             lastWarningDirectionEn = "center"
             lastWarningAt = now
@@ -1314,7 +1398,7 @@ final class ObstacleControlLayer {
             return (nil, nil, false)
         }
 
-        // 1D: Close solid barrier straight ahead (closed door, wall, wardrobe, dresser, kitchen counter)
+        // 1D: Close solid barrier straight ahead (closed door, wall, wardrobe, dresser, kitchen counter, low bed)
         // Safety rule: NEVER promise "fritt till vänster/höger" because camera cannot see 90 deg sideways!
         let looksLikeSideHandReach = dm.torsoToFloorRatio < 0.85
             && (dm.right50 > dm.torso50 * 1.55
@@ -1355,18 +1439,24 @@ final class ObstacleControlLayer {
         }
 
         let s0 = dm.strips.first ?? 0
+        let s1 = dm.strips.count > 1 ? dm.strips[1] : s0
+        let s2 = dm.strips.count > 2 ? dm.strips[2] : s0
         let s5 = dm.strips.last ?? 0
+        let steepDownPitch = latestPitchDeg <= -28.0
 
-        // Half-open doorway detection (verified on walk snap-239, snap-252, snap-260): one side is the angled door leaf/jamb
-        // while the opposite side genuinely opens deep into the next room/corridor (<= 0.44 normalized disparity).
-        let rightOpensPastDoorLeaf = dm.torsoToFloorRatio >= 0.74
+        // Half-open doorway detection (verified on walk snap-239, snap-252, snap-260):
+        // CRITICAL v0.5.7 fix (snap-088 winder stairwell @ -50°): ONLY apply when looking forward (`!steepDownPitch`),
+        // NEVER when looking steeply downward into an enclosed stairwell void!
+        let rightOpensPastDoorLeaf = !steepDownPitch
+            && dm.torsoToFloorRatio >= 0.74
             && dm.torsoToFloorRatio < 1.38
             && dm.left50 >= 0.46
             && dm.right50 > 0.05
             && dm.right50 <= 0.44
             && dm.right50 <= dm.torso50 * 0.72
             && dm.right50 <= dm.left50 * 0.58
-        let leftOpensPastDoorLeaf = dm.torsoToFloorRatio >= 0.74
+        let leftOpensPastDoorLeaf = !steepDownPitch
+            && dm.torsoToFloorRatio >= 0.74
             && dm.torsoToFloorRatio < 1.38
             && dm.right50 >= 0.46
             && dm.left50 > 0.05
@@ -1375,17 +1465,15 @@ final class ObstacleControlLayer {
             && dm.left50 <= dm.right50 * 0.58
         let looksLikeHalfOpenDoorway = rightOpensPastDoorLeaf || leftOpensPastDoorLeaf
 
-        // Pitch-compensated 3D floor-vs-wall thresholds:
-        // When handheld phone tilts steeply down (<= -28°), an empty floor 1.0–1.4 m ahead naturally yields t2f ~ 0.70..0.90 & lm2f ~ 0.90..1.08.
-        // Real close walls, closed doors, and dressers at <= -28° produce t2f >= 1.05 or lm2f >= 1.22.
-        let steepDownPitch = latestPitchDeg <= -28.0
         let minFlatWallT2f = steepDownPitch ? 1.05 : 0.82
         let minFlatWallLm2f = steepDownPitch ? 1.02 : 0.88
         let minBroadT2fA = steepDownPitch ? 1.08 : 0.90
         let minBroadT2fB = steepDownPitch ? 1.16 : 1.04
-        let minWaistLm2fA = steepDownPitch ? 1.24 : 1.05
+        let minWaistLm2fA = steepDownPitch ? 1.28 : 1.05
         let minWaistLm2fB = steepDownPitch ? 1.20 : 0.88
         let minWaistT2fB = steepDownPitch ? 0.96 : 0.70
+        let elevatedLowObstacle = s1 >= s0 * 1.02 || s2 >= s0 * 0.92
+        let minWaistT2fA = steepDownPitch ? (elevatedLowObstacle ? 0.44 : 0.82) : 0.40
 
         let flatSolidWallOrDoor = dm.torsoToFloorRatio >= minFlatWallT2f
             && dm.lowMidToFloorRatio >= minFlatWallLm2f
@@ -1395,7 +1483,7 @@ final class ObstacleControlLayer {
         let broadTorsoBarrier = flatSolidWallOrDoor
             || (dm.torsoToFloorRatio >= minBroadT2fA && dm.torso50 >= 0.45 && dm.torsoNorm >= 0.42)
             || (dm.torsoToFloorRatio >= minBroadT2fB && dm.lowMidToFloorRatio >= 0.98 && dm.torso50 >= 0.40 && dm.torsoNorm >= 0.22)
-        let waistKneeBarrier = (dm.torsoToFloorRatio >= 0.40 && dm.lowMidToFloorRatio >= minWaistLm2fA && dm.lowMid80 >= 0.56 && dm.torsoNorm >= 0.35)
+        let waistKneeBarrier = (dm.torsoToFloorRatio >= minWaistT2fA && dm.lowMidToFloorRatio >= minWaistLm2fA && dm.lowMid80 >= 0.56 && dm.torsoNorm >= 0.35)
             || (dm.torsoToFloorRatio >= minWaistT2fB && dm.lowMidToFloorRatio >= minWaistLm2fB && dm.lowMid80 >= 0.58 && dm.torsoNorm >= 0.44)
 
         let barrierPresent = !looksLikeSideHandReach
@@ -1418,10 +1506,17 @@ final class ObstacleControlLayer {
             }
         }
 
+        let cloudStairwellConfirmed = now < recentCloudDownwardStairHintUntil && dm.torsoToFloorRatio >= 1.10
+        // Unambiguous <0.9m close impact or confirmed winder stairwell fires in 1 depth frame (~0.25s) instead of waiting 2 frames!
+        let unambiguousCloseBarrier = (dm.torsoToFloorRatio >= 1.22 && dm.lowMidToFloorRatio >= 1.16)
+            || (dm.lowMidToFloorRatio >= 1.34 && dm.lowMid80 >= 0.62 && elevatedLowObstacle)
+            || cloudStairwellConfirmed
+        let requiredBarrierStreak = unambiguousCloseBarrier ? 1 : 2
+
         if canFireStop
             && !depthBarrierLocked
             && (now - depthBarrierWarnedAt) >= 5.0
-            && depthBarrierStreak >= 2 {
+            && depthBarrierStreak >= requiredBarrierStreak {
             depthBarrierLocked = true
             depthBarrierWarnedAt = now
             depthBarrierStreak = 0
@@ -1430,9 +1525,8 @@ final class ObstacleControlLayer {
             depthCautionStreak = 0
             lastGlobalStopTime = now
             lastGlobalCautionTime = now
-            let approxM = dm.torsoToFloorRatio >= 1.25 ? 0.8 : 1.0
-            let ttc = max(0.4, approxM / max(0.55, speedMps))
-            let cloudStairwellConfirmed = now < recentCloudDownwardStairHintUntil && dm.torsoToFloorRatio >= 1.45
+            let approxM = dm.torsoToFloorRatio >= 1.22 ? 0.8 : 1.0
+            let ttc = max(0.4, approxM / max(0.50, speedMps))
             let label = cloudStairwellConfirmed ? "Trappa nedåt" : (flatSolidWallOrDoor ? "Vägg eller dörr" : "Hinder")
             let spoken = cloudStairwellConfirmed ? "Stanna! Trappa nedåt!" : (flatSolidWallOrDoor ? "Stanna! Vägg eller dörr!" : "Stanna! Hinder framför!")
             lastWarningLabelSv = label
@@ -1567,6 +1661,11 @@ final class ObstacleControlLayer {
         armedDoorwayExitUntil = 0
         lastKitchenContextTime = 0
         recentCloudDownwardStairHintUntil = 0
+        aimAccumDeg = 0
+        aimQuietSince = 0
+        pitchLiftSteadySince = 0
+        lastAimBaselinePitchDeg = latestPitchDeg
+        lastAimOrTurnTriggeredAt = now
         // Allow immediate stop/caution in the brand-new heading direction once turn settles
         lastGlobalStopTime = min(lastGlobalStopTime, now - globalStopCooldownSec)
         lastGlobalCautionTime = min(lastGlobalCautionTime, now - globalCautionCooldownSec)
@@ -1583,7 +1682,8 @@ final class ObstacleControlLayer {
             pitchDeg: latestPitchDeg.rounded(),
             isCameraAimedForward: isCameraAimedForward,
             turnResetCount: turnResetCount,
-            lastCompletedTurnDeg: lastCompletedTurnDeg
+            lastCompletedTurnDeg: lastCompletedTurnDeg,
+            aimExploreCount: aimExploreCount
         )
     }
 

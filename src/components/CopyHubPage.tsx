@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 const LATEST_IPA_URL =
-  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.6.ipa";
+  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.7.ipa";
 
 const ROLLBACK_IPA_URL =
   "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.5.ipa";
@@ -51,15 +51,15 @@ function speakStatus(message: string) {
 }
 
 export function CopyHubPage() {
-  const [copiedVersion, setCopiedVersion] = useState<"0.5.6" | "0.5.5" | null>(null);
+  const [copiedVersion, setCopiedVersion] = useState<"0.5.7" | "0.5.5" | null>(null);
   const [confirmingRollback, setConfirmingRollback] = useState(false);
 
   const handleCopyLatestIpa = async () => {
     setConfirmingRollback(false);
     const ok = await copyTextReliably(LATEST_IPA_URL);
     if (ok) {
-      setCopiedVersion("0.5.6");
-      speakStatus("Klart! Länken till nya Ledsagare version 0.5.6 är kopierad till urklipp.");
+      setCopiedVersion("0.5.7");
+      speakStatus("Klart! Länken till nya Ledsagare version 0.5.7 är kopierad till urklipp.");
     }
   };
 
@@ -88,11 +88,11 @@ export function CopyHubPage() {
 
   const statusText = confirmingRollback
     ? "Säkerhetskontroll: Du tryckte på återställning. Ingen länk har kopierats än. Bekräfta nedan om du verkligen vill kopiera äldre version 0.5.5, eller välj Avbryt."
-    : copiedVersion === "0.5.6"
-      ? "Länken till nya Ledsagare 0.5.6 ligger nu i ditt urklipp. Klistra in den i AltLoad när GitHub-bygget är klart."
+    : copiedVersion === "0.5.7"
+      ? "Länken till nya Ledsagare 0.5.7 ligger nu i ditt urklipp. Klistra in den i AltLoad när GitHub-bygget är klart."
       : copiedVersion === "0.5.5"
         ? "Återställningslänken till äldre Ledsagare 0.5.5 ligger nu i ditt urklipp."
-        : "Tryck på huvudknappen för att kopiera senaste Ledsagare 0.5.6. Återställningsknappen är spärrad med bekräftelse så att du aldrig kan råka trycka fel.";
+        : "Tryck på huvudknappen för att kopiera senaste Ledsagare 0.5.7. Återställningsknappen är spärrad med bekräftelse så att du aldrig kan råka trycka fel.";
 
   return (
     <main className="min-h-dvh bg-black text-white px-5 py-8 flex flex-col gap-6 max-w-xl mx-auto justify-center">
@@ -107,9 +107,9 @@ export function CopyHubPage() {
         onClick={() => void handleCopyLatestIpa()}
         className="w-full min-h-32 px-6 py-5 rounded-2xl bg-amber-300 text-black text-2xl font-extrabold text-left active:scale-[0.98]"
       >
-        {copiedVersion === "0.5.6" && !confirmingRollback
-          ? "Kopierad! (Ledsagare 0.5.6)"
-          : "Kopiera länk till Ledsagare 0.5.6"}
+        {copiedVersion === "0.5.7" && !confirmingRollback
+          ? "Kopierad! (Ledsagare 0.5.7)"
+          : "Kopiera länk till Ledsagare 0.5.7"}
       </button>
 
       {!confirmingRollback ? (
@@ -137,7 +137,7 @@ export function CopyHubPage() {
             onClick={handleCancelRollback}
             className="w-full min-h-24 px-6 py-4 rounded-2xl bg-white text-black text-xl font-extrabold text-left active:scale-[0.98]"
           >
-            Avbryt återställning (behåll senaste 0.5.6)
+            Avbryt återställning (behåll senaste 0.5.7)
           </button>
 
           <button

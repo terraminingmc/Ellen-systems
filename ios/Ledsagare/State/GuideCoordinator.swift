@@ -29,6 +29,7 @@ private final class CrossLayerSyncState {
     private var micLastVoiceAt: Double = 0
     private var micBargeInStreak = 0
     private var micPostCloudOpenStreak = 0
+    private var micAwaitingReplyStreak = 0
     private var forcedDictationUntil: Double = 0
     private var forcedDictationHeardVoice = false
     private var micPreRollChunks: [Data] = []
@@ -54,6 +55,7 @@ private final class CrossLayerSyncState {
         micLastVoiceAt = 0
         micBargeInStreak = 0
         micPostCloudOpenStreak = 0
+        micAwaitingReplyStreak = 0
         forcedDictationUntil = 0
         forcedDictationHeardVoice = false
         micPreRollChunks.removeAll(keepingCapacity: true)
@@ -70,6 +72,7 @@ private final class CrossLayerSyncState {
         micGateOpen = false
         micBargeInStreak = 0
         micPostCloudOpenStreak = 0
+        micAwaitingReplyStreak = 0
         forcedDictationUntil = 0
         forcedDictationHeardVoice = false
         micPreRollChunks.removeAll(keepingCapacity: true)
@@ -86,6 +89,7 @@ private final class CrossLayerSyncState {
         micGateOpen = false
         micBargeInStreak = 0
         micPostCloudOpenStreak = 0
+        micAwaitingReplyStreak = 0
         forcedDictationUntil = 0
         forcedDictationHeardVoice = false
         micPreRollChunks.removeAll(keepingCapacity: true)
@@ -100,6 +104,7 @@ private final class CrossLayerSyncState {
         cloudTurnTranscript = ""
         micBargeInStreak = 0
         micPostCloudOpenStreak = 0
+        micAwaitingReplyStreak = 0
         micGateOpen = false
         forcedDictationHeardVoice = false
         micPreRollChunks.removeAll(keepingCapacity: true)
@@ -230,6 +235,7 @@ private final class CrossLayerSyncState {
             micGateOpen = false
             micBargeInStreak = 0
             micPostCloudOpenStreak = 0
+            micAwaitingReplyStreak = 0
             micPreRollChunks.removeAll(keepingCapacity: true)
             return wasOpen ? .sendStreamEnd : .ignore
         }
@@ -244,7 +250,7 @@ private final class CrossLayerSyncState {
                 forcedDictationHeardVoice = true
                 micLastVoiceAt = now
             }
-            if forcedDictationHeardVoice && (now - micLastVoiceAt) >= 1.05 {
+            if forcedDictationHeardVoice && (now - micLastVoiceAt) >= 0.58 {
                 micGateOpen = false
                 forcedDictationUntil = 0
                 forcedDictationHeardVoice = false
@@ -260,6 +266,7 @@ private final class CrossLayerSyncState {
         // so Gemini's own 100%-volume loudspeaker voice can NEVER barge-in on itself!
         if cloudPlaying {
             micPostCloudOpenStreak = 0
+            micAwaitingReplyStreak = 0
             let bargeThreshold: Float = externalHeadsetOrGlasses ? 0.024 : (speakerVolume >= 0.80 ? 0.22 : 0.165)
             let requiredChunks: Int = externalHeadsetOrGlasses ? 2 : 5
             if rms >= bargeThreshold {
@@ -272,7 +279,7 @@ private final class CrossLayerSyncState {
                     awaitingCloudReplyUntil = 0
                     let burst = micPreRollChunks
                     micPreRollChunks.removeAll(keepingCapacity: true)
-                    let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 2.2
+                    let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 1.0
                     if shouldSnap { lastAutoVoiceSnapshotAt = now }
                     return .bargeInAndSendAudio(burst, shouldCaptureHiRes: shouldSnap)
                 }
@@ -286,20 +293,21 @@ private final class CrossLayerSyncState {
         micBargeInStreak = 0
 
         // Priority C: Post-playback room-reverb protection using REAL speaker ring-buffer drain time
-        // (fixes walk seq 705-723 where WebSocket arrival time had expired 2s before the speaker finished playing!).
-        let postDrainGuardSec: Double = externalHeadsetOrGlasses ? 0.0 : (voiceProcActive ? 1.55 : 1.90)
+        let postDrainGuardSec: Double = externalHeadsetOrGlasses ? 0.0 : (voiceProcActive ? 0.85 : 1.25)
         let inPostSpeakerReverbWindow = postDrainGuardSec > 0 && sinceCloudPlaybackDrained < postDrainGuardSec
         if inPostSpeakerReverbWindow && !micGateOpen {
-            let elevatedThreshold: Float = speakerVolume >= 0.80 ? 0.062 : 0.048
+            micAwaitingReplyStreak = 0
+            let elevatedThreshold: Float = speakerVolume >= 0.80 ? 0.038 : 0.030
             if rms >= elevatedThreshold {
                 micPostCloudOpenStreak += 1
                 pushPreRollLocked(pcmChunk)
                 if micPostCloudOpenStreak >= 2 {
                     micPostCloudOpenStreak = 0
+                    awaitingCloudReplyUntil = 0
                     micGateOpen = true
                     micLastVoiceAt = now
                     let chunks = drainPreRollPlusCurrentLocked(pcmChunk)
-                    let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 2.2
+                    let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 1.0
                     if shouldSnap { lastAutoVoiceSnapshotAt = now }
                     return .openAndSendAudio(chunks, shouldCaptureHiRes: shouldSnap)
                 }
@@ -311,6 +319,33 @@ private final class CrossLayerSyncState {
         }
         micPostCloudOpenStreak = 0
 
+        // Priority D: Outgoing-prompt outdoor footstep / wind shield!
+        // While waiting for Gemini's first audio packet after a proactive walk_ahead / turn_view / new_room prompt,
+        // block low-energy crunching snow footsteps & wind (rms ~0.020-0.045) from opening the mic and stalling Gemini VAD for 4+ seconds,
+        // while allowing deliberate user speech (rms >= 0.068 on speaker, >= 0.026 on headset) across 2 chunks!
+        if !micGateOpen && now < awaitingCloudReplyUntil {
+            let awaitingVoiceThreshold: Float = externalHeadsetOrGlasses ? 0.026 : 0.068
+            if rms >= awaitingVoiceThreshold {
+                micAwaitingReplyStreak += 1
+                pushPreRollLocked(pcmChunk)
+                if micAwaitingReplyStreak >= 2 {
+                    micAwaitingReplyStreak = 0
+                    awaitingCloudReplyUntil = 0
+                    micGateOpen = true
+                    micLastVoiceAt = now
+                    let chunks = drainPreRollPlusCurrentLocked(pcmChunk)
+                    let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 1.0
+                    if shouldSnap { lastAutoVoiceSnapshotAt = now }
+                    return .openAndSendAudio(chunks, shouldCaptureHiRes: shouldSnap)
+                }
+            } else {
+                micAwaitingReplyStreak = 0
+                micPreRollChunks.removeAll(keepingCapacity: true)
+            }
+            return .ignore
+        }
+        micAwaitingReplyStreak = 0
+
         let openThreshold: Float = externalHeadsetOrGlasses ? 0.014 : 0.019
         if rms >= openThreshold {
             let openingNow = !micGateOpen
@@ -318,7 +353,7 @@ private final class CrossLayerSyncState {
             micLastVoiceAt = now
             if openingNow {
                 let chunks = drainPreRollPlusCurrentLocked(pcmChunk)
-                let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 2.2
+                let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 1.0
                 if shouldSnap { lastAutoVoiceSnapshotAt = now }
                 return .openAndSendAudio(chunks, shouldCaptureHiRes: shouldSnap)
             }
@@ -326,7 +361,7 @@ private final class CrossLayerSyncState {
         }
 
         if micGateOpen {
-            if (now - micLastVoiceAt) <= 0.95 {
+            if (now - micLastVoiceAt) <= 0.50 {
                 return .sendAudio([pcmChunk])
             } else {
                 micGateOpen = false
@@ -410,6 +445,7 @@ final class GuideCoordinator: ObservableObject {
     private var latestMicRms: Float = 0
     private var latestPitchDeg: Double = 0
     private var lastHandledTurnResetCount: Int = 0
+    private var lastHandledAimExploreCount: Int = 0
     private var isCameraPausedBySystem = false
     private var lastCameraPauseWarnedAt: Double = 0
     private var pendingGoAwayRotation = false
@@ -670,6 +706,7 @@ final class GuideCoordinator: ObservableObject {
         yoloDetector.setFinderTarget(nil)
         yoloDetector.setUserMoving(false)
         lastHandledTurnResetCount = 0
+        lastHandledAimExploreCount = 0
         isCameraPausedBySystem = false
         lastCameraPauseWarnedAt = 0
         pendingGoAwayRotation = false
@@ -729,6 +766,7 @@ final class GuideCoordinator: ObservableObject {
                     case .success:
                         self.controlLayer.reset()
                         self.lastHandledTurnResetCount = 0
+                        self.lastHandledAimExploreCount = 0
                         self.shared.resetForSessionStart()
                         UIApplication.shared.isIdleTimerDisabled = true
                         self.startLockTimer()
@@ -792,6 +830,7 @@ final class GuideCoordinator: ObservableObject {
         yoloDetector.resetTracking()
         controlLayer.reset()
         lastHandledTurnResetCount = 0
+        lastHandledAimExploreCount = 0
         activeFinderLabelSv = nil
         finderExpiresAt = 0
         finderReachedStreak = 0
@@ -880,8 +919,20 @@ final class GuideCoordinator: ObservableObject {
 
         let cam = self.cameraSession
 
-        let captureHiResVoiceContext: () -> Void = {
-            cam.captureSnapshot(maxDim: 960.0, quality: 0.72, runLocalVision: true) { hiJpeg, vision in
+        final class StreamEndOnceFlag {
+            private let lock = NSLock()
+            private var fired = false
+            func tryFire() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if fired { return false }
+                fired = true
+                return true
+            }
+        }
+
+        let captureHiResVoiceContext: ((() -> Void)?) -> Void = { completion in
+            cam.captureSnapshot(maxDim: 896.0, quality: 0.70, runLocalVision: true) { hiJpeg, vision in
                 if let hiJpeg {
                     live.sendVideoFrame(hiJpeg, force: true)
                 }
@@ -893,6 +944,7 @@ final class GuideCoordinator: ObservableObject {
                         handSummary: handStr
                     )
                 }
+                completion?()
             }
         }
 
@@ -921,7 +973,7 @@ final class GuideCoordinator: ObservableObject {
                     live.sendAudioPcm16k(ch)
                 }
                 if shouldCaptureHiRes {
-                    captureHiResVoiceContext()
+                    captureHiResVoiceContext(nil)
                 }
             case .bargeInAndSendAudio(let chunks, let shouldCaptureHiRes):
                 audio.preemptCloudAudioImmediately()
@@ -930,10 +982,22 @@ final class GuideCoordinator: ObservableObject {
                     live.sendAudioPcm16k(ch)
                 }
                 if shouldCaptureHiRes {
-                    captureHiResVoiceContext()
+                    captureHiResVoiceContext(nil)
                 }
             case .sendStreamEnd:
-                live.sendAudioStreamEnd()
+                // Capture a fresh post-utterance 896px frame + 21-point 3D hand pose / OCR right as the user finishes speaking
+                // so changing fingers ("och hur många fingrar nu?") or holding up a label ALWAYS uses the final visual frame!
+                let once = StreamEndOnceFlag()
+                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.13) {
+                    if once.tryFire() {
+                        live.sendAudioStreamEnd()
+                    }
+                }
+                captureHiResVoiceContext {
+                    if once.tryFire() {
+                        live.sendAudioStreamEnd()
+                    }
+                }
             }
         }
 
@@ -1059,9 +1123,36 @@ final class GuideCoordinator: ObservableObject {
             }
         }
 
-        liveClient.onStairsDownAlert = { _ in
+        liveClient.onStairsDownAlert = { [weak self] _ in
             control.noteCloudDownwardStairHint()
-            audio.triggerStairsStopHaptic()
+            DispatchQueue.main.async {
+                guard let self, self.isActive else { return }
+                let now = CACurrentMediaTime()
+                let snap = self.shared.snapshotForPrompt(now: now)
+                let motion = self.controlLayer.currentMotionEstimate()
+                // Safety net: if user is actively walking toward downward stairs and local Layer 3 has not just stopped them,
+                // immediately escalate to a local acute stop rather than waiting for casual cloud narration to finish!
+                if motion.state == .walking &&
+                    motion.walkingSpeedMps >= 0.22 &&
+                    !self.stateMachine.isLocalWarningLocked &&
+                    snap.sinceStop >= 5.5
+                {
+                    let msg = "Stanna! Trappa nedåt!"
+                    self.shared.markLocalPreempt(lockSeconds: 2.4, now: now)
+                    self.audioEngine.preemptCloudAudioImmediately()
+                    self.liveClient.sendLocalPreempt()
+                    self.stateMachine.transition(to: .acuteStop, message: msg, lockSeconds: 2.2)
+                    self.audioEngine.triggerStairsStopHaptic()
+                    self.audioEngine.playStopAlertTone(pan: 0)
+                    self.audioEngine.speakLocal(msg, urgent: true, pan: 0)
+                    let detail = String(format: "cloud_stair_hint:Trappa nedåt v=%.2f", motion.walkingSpeedMps)
+                    self.metrics.recordAutoAlert(level: .acuteStop, detail: detail, preemptMs: 0.1)
+                    self.flushTelemetry(eventTag: "ios_stop", eventDetail: detail, includeSnapshot: true)
+                    self.scheduleYoloAfterStopPrompt(labelSv: "Trappa nedåt", directionSv: "rakt fram", approxMeters: 1.2)
+                } else {
+                    self.audioEngine.triggerStairsStopHaptic()
+                }
+            }
         }
 
         liveClient.onBookmarkCaptured = { [weak self] note in
@@ -1224,16 +1315,17 @@ final class GuideCoordinator: ObservableObject {
             }
         }
 
-        // Layer 3: 50 Hz CoreMotion step detection + gyro/compass heading + 90°/180° turn reset
+        // Layer 3: 50 Hz CoreMotion step detection + gyro/compass heading + 90°/180° turn reset + 28°+ aim-pan detection
         cameraSession.onMotionReading = { [weak self] reading in
             let estimate = control.ingestMotion(reading)
-            yolo.setUserMoving(estimate.state == .walking && estimate.walkingSpeedMps >= 0.30)
+            yolo.setUserMoving(estimate.state == .walking && estimate.walkingSpeedMps >= 0.20)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.latestPitchDeg = estimate.pitchDeg
                 self.metrics.updateMotion(estimate)
                 if estimate.turnResetCount > self.lastHandledTurnResetCount {
                     self.lastHandledTurnResetCount = estimate.turnResetCount
+                    self.lastHandledAimExploreCount = estimate.aimExploreCount
                     self.yoloDetector.clearTracksOnTurn()
                     let dirWord = estimate.lastCompletedTurnDeg >= 0 ? "vänster" : "höger"
                     self.metrics.recordEvent(
@@ -1241,6 +1333,13 @@ final class GuideCoordinator: ObservableObject {
                         detail: String(format: "%.0f° (%@)", abs(estimate.lastCompletedTurnDeg), dirWord)
                     )
                     self.scheduleTurnViewPrompt()
+                } else if estimate.aimExploreCount > self.lastHandledAimExploreCount {
+                    self.lastHandledAimExploreCount = estimate.aimExploreCount
+                    self.metrics.recordEvent(
+                        "aim_explore",
+                        detail: String(format: "pitch=%.0f° v=%.2f", estimate.pitchDeg, estimate.walkingSpeedMps)
+                    )
+                    self.scheduleAimExplorePrompt()
                 }
                 // Stream sharp 768px frames when stationary/slow (watching TV, counting fingers, reading), 576px when briskly walking
                 self.cameraSession.highDetailLiveStream = (estimate.state != .walking || estimate.walkingSpeedMps < 1.05)
@@ -1449,57 +1548,124 @@ final class GuideCoordinator: ObservableObject {
     }
 
     private func scheduleNewRoomPrompt() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { [weak self] in
             guard let self, self.isActive, self.liveClient.isLiveReady else { return }
             let now = CACurrentMediaTime()
             let snap = self.shared.snapshotForPrompt(now: now)
             guard snap.sessionAgeSec >= 5.0,
                   !snap.localLocked,
                   !snap.awaitingReply,
-                  snap.sinceLastPrompt >= 4.5,
+                  snap.sinceLastPrompt >= 3.8,
                   !self.audioEngine.isCloudAudioPlaying else { return }
 
-            if let jpeg = snap.jpeg {
-                self.liveClient.sendVideoFrame(jpeg, force: true)
+            // Capture a fresh post-doorway 768px JPEG so mid-turn stale frames never misplace left/center/right furniture!
+            self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.64, runLocalVision: false) { [weak self] hiJpeg, _ in
+                DispatchQueue.main.async {
+                    guard let self, self.isActive, self.liveClient.isLiveReady else { return }
+                    let sendTime = CACurrentMediaTime()
+                    let freshSnap = self.shared.snapshotForPrompt(now: sendTime)
+                    guard !freshSnap.localLocked,
+                          !freshSnap.awaitingReply,
+                          freshSnap.sinceLastPrompt >= 3.5,
+                          !self.audioEngine.isCloudAudioPlaying else { return }
+
+                    if let jpeg = hiJpeg ?? freshSnap.jpeg {
+                        self.liveClient.sendVideoFrame(jpeg, force: true)
+                    }
+                    let motion = self.controlLayer.currentMotionEstimate()
+                    let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: sendTime)
+                    self.shared.markPromptSent(now: sendTime)
+                    self.liveClient.sendTurnPrompt(
+                        type: "new_room",
+                        pitchDeg: motion.pitchDeg,
+                        speedMps: motion.walkingSpeedMps,
+                        motionState: motion.state.rawValue,
+                        syncContext: syncCtx
+                    )
+                    self.metrics.recordEvent("doorway_new_room", detail: "auto_room_overview_fresh768")
+                }
             }
-            let motion = self.controlLayer.currentMotionEstimate()
-            let syncCtx = self.controlLayer.buildSyncContext(obstacles: snap.obstacles, now: now)
-            self.shared.markPromptSent(now: now)
-            self.liveClient.sendTurnPrompt(
-                type: "new_room",
-                pitchDeg: motion.pitchDeg,
-                speedMps: motion.walkingSpeedMps,
-                motionState: motion.state.rawValue,
-                syncContext: syncCtx
-            )
-            self.metrics.recordEvent("doorway_new_room", detail: "auto_room_overview")
         }
     }
 
     private func scheduleTurnViewPrompt() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.50) { [weak self] in
             guard let self, self.isActive, self.liveClient.isLiveReady else { return }
             let now = CACurrentMediaTime()
             let snap = self.shared.snapshotForPrompt(now: now)
             guard snap.sessionAgeSec >= 4.5,
                   !snap.localLocked,
                   !snap.awaitingReply,
-                  snap.sinceLastPrompt >= 3.0,
+                  snap.sinceLastPrompt >= 2.6,
                   !self.audioEngine.isCloudAudioPlaying else { return }
 
-            if let jpeg = snap.jpeg {
-                self.liveClient.sendVideoFrame(jpeg, force: true)
+            self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.64, runLocalVision: false) { [weak self] hiJpeg, _ in
+                DispatchQueue.main.async {
+                    guard let self, self.isActive, self.liveClient.isLiveReady else { return }
+                    let sendTime = CACurrentMediaTime()
+                    let freshSnap = self.shared.snapshotForPrompt(now: sendTime)
+                    guard !freshSnap.localLocked,
+                          !freshSnap.awaitingReply,
+                          freshSnap.sinceLastPrompt >= 2.4,
+                          !self.audioEngine.isCloudAudioPlaying else { return }
+
+                    if let jpeg = hiJpeg ?? freshSnap.jpeg {
+                        self.liveClient.sendVideoFrame(jpeg, force: true)
+                    }
+                    let motion = self.controlLayer.currentMotionEstimate()
+                    let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: sendTime)
+                    self.shared.markPromptSent(now: sendTime)
+                    self.liveClient.sendTurnPrompt(
+                        type: "turn_view",
+                        pitchDeg: motion.pitchDeg,
+                        speedMps: motion.walkingSpeedMps,
+                        motionState: motion.state.rawValue,
+                        syncContext: syncCtx
+                    )
+                }
             }
-            let motion = self.controlLayer.currentMotionEstimate()
-            let syncCtx = self.controlLayer.buildSyncContext(obstacles: snap.obstacles, now: now)
-            self.shared.markPromptSent(now: now)
-            self.liveClient.sendTurnPrompt(
-                type: "turn_view",
-                pitchDeg: motion.pitchDeg,
-                speedMps: motion.walkingSpeedMps,
-                motionState: motion.state.rawValue,
-                syncContext: syncCtx
-            )
+        }
+    }
+
+    private func scheduleAimExplorePrompt() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+            guard let self, self.isActive, self.liveClient.isLiveReady else { return }
+            let now = CACurrentMediaTime()
+            let snap = self.shared.snapshotForPrompt(now: now)
+            guard snap.sessionAgeSec >= 4.5,
+                  !snap.localLocked,
+                  !snap.awaitingReply,
+                  snap.sinceLastPrompt >= 2.5,
+                  !self.audioEngine.isCloudAudioPlaying,
+                  !self.audioEngine.isLocalAudioPlaying,
+                  self.audioEngine.secondsSinceCloudPlaybackDrained >= 1.3 else { return }
+
+            self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.64, runLocalVision: false) { [weak self] hiJpeg, _ in
+                DispatchQueue.main.async {
+                    guard let self, self.isActive, self.liveClient.isLiveReady else { return }
+                    let sendTime = CACurrentMediaTime()
+                    let freshSnap = self.shared.snapshotForPrompt(now: sendTime)
+                    guard !freshSnap.localLocked,
+                          !freshSnap.awaitingReply,
+                          freshSnap.sinceLastPrompt >= 2.3,
+                          !self.audioEngine.isCloudAudioPlaying,
+                          !self.audioEngine.isLocalAudioPlaying else { return }
+
+                    if let jpeg = hiJpeg ?? freshSnap.jpeg {
+                        self.liveClient.sendVideoFrame(jpeg, force: true)
+                    }
+                    let motion = self.controlLayer.currentMotionEstimate()
+                    let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: sendTime)
+                    self.shared.markPromptSent(now: sendTime)
+                    self.liveClient.sendTurnPrompt(
+                        type: "turn_view",
+                        pitchDeg: motion.pitchDeg,
+                        speedMps: motion.walkingSpeedMps,
+                        motionState: motion.state.rawValue,
+                        syncContext: syncCtx
+                    )
+                }
+            }
         }
     }
 
@@ -1535,7 +1701,7 @@ final class GuideCoordinator: ObservableObject {
 
     private func startNarrationTimer() {
         narrationTimer?.invalidate()
-        narrationTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        narrationTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.maybeSendWalkAheadPrompt()
             }
@@ -1545,34 +1711,51 @@ final class GuideCoordinator: ObservableObject {
     private func maybeSendWalkAheadPrompt() {
         guard isActive, liveClient.isLiveReady, !audioEngine.isCloudAudioPlaying, !audioEngine.isLocalAudioPlaying else { return }
         let motion = controlLayer.currentMotionEstimate()
-        guard motion.state == .walking, motion.walkingSpeedMps >= 0.35, motion.isCameraAimedForward else { return }
+        guard motion.state == .walking, motion.walkingSpeedMps >= 0.24, motion.isCameraAimedForward else { return }
 
         let now = CACurrentMediaTime()
         let snap = shared.snapshotForPrompt(now: now)
 
-        // Never collide with startup narration, active replies, speaker drain tail, or recent local stops
-        guard snap.sessionAgeSec >= 8.0,
+        // Responsive ~4.8s outdoor/indoor walking cadence without colliding with active speech or recent local stops
+        guard snap.sessionAgeSec >= 6.5,
               !snap.localLocked,
               !snap.awaitingReply,
-              snap.sinceStop >= 4.0,
-              snap.sinceCloudAudio >= 5.0,
-              audioEngine.secondsSinceCloudPlaybackDrained >= 4.2,
-              snap.sinceLastPrompt >= 6.5,
-              snap.sinceWalkAhead >= 8.0 else { return }
+              snap.sinceStop >= 3.6,
+              snap.sinceCloudAudio >= 2.6,
+              audioEngine.secondsSinceCloudPlaybackDrained >= 2.0,
+              snap.sinceLastPrompt >= 4.2,
+              snap.sinceWalkAhead >= 4.8 else { return }
 
-        if let jpeg = snap.jpeg {
-            liveClient.sendVideoFrame(jpeg, force: true)
+        cameraSession.captureSnapshot(maxDim: 640.0, quality: 0.62, runLocalVision: false) { [weak self] freshJpeg, _ in
+            DispatchQueue.main.async {
+                guard let self,
+                      self.isActive,
+                      self.liveClient.isLiveReady,
+                      !self.audioEngine.isCloudAudioPlaying,
+                      !self.audioEngine.isLocalAudioPlaying else { return }
+                let sendTime = CACurrentMediaTime()
+                let freshSnap = self.shared.snapshotForPrompt(now: sendTime)
+                guard !freshSnap.localLocked,
+                      !freshSnap.awaitingReply,
+                      freshSnap.sinceLastPrompt >= 4.0,
+                      freshSnap.sinceWalkAhead >= 4.6 else { return }
+
+                if let jpeg = freshJpeg ?? freshSnap.jpeg {
+                    self.liveClient.sendVideoFrame(jpeg, force: true)
+                }
+                let latestMotion = self.controlLayer.currentMotionEstimate()
+                let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: sendTime)
+                self.shared.markPromptSent(isWalkAhead: true, now: sendTime)
+                self.liveClient.sendTurnPrompt(
+                    type: "walk_ahead",
+                    pitchDeg: latestMotion.pitchDeg,
+                    speedMps: latestMotion.walkingSpeedMps,
+                    motionState: latestMotion.state.rawValue,
+                    syncContext: syncCtx,
+                    extra: ["interrupt": false]
+                )
+            }
         }
-        let syncCtx = controlLayer.buildSyncContext(obstacles: snap.obstacles, now: now)
-        shared.markPromptSent(isWalkAhead: true, now: now)
-        liveClient.sendTurnPrompt(
-            type: "walk_ahead",
-            pitchDeg: motion.pitchDeg,
-            speedMps: motion.walkingSpeedMps,
-            motionState: motion.state.rawValue,
-            syncContext: syncCtx,
-            extra: ["interrupt": false]
-        )
     }
 
     private func abortStart(reason: String, message: String, speak: String?) {

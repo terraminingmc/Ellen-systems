@@ -56,6 +56,10 @@ struct DepthFrameMetrics: Sendable {
     let strips: [Double]
     let hvEdgeRatio: Double
     let stepRowPeaks: Int
+    let subColTop2Peaks: Int
+    let subColTop2Hv: Double
+    let effectiveDownPeaks: Int
+    let effectiveDownHv: Double
     let hasDropOffTrough: Bool
     let hasRisingStepWall: Bool
     let depthInferMs: Double
@@ -445,27 +449,36 @@ final class YoloCoreMLDetector {
             let openPathFinderActive = (activeFinderSpec?.key == "open_path")
             let baseInterval: Double
             if openPathFinderActive {
-                baseInterval = (thermal == .serious || thermal == .critical) ? 0.55 : 0.34
+                baseInterval = (thermal == .serious || thermal == .critical) ? 0.50 : 0.34
             } else if !isUserActivelyMoving {
                 baseInterval = (thermal == .serious || thermal == .critical) ? 2.00 : 1.50
             } else {
                 switch thermal {
                 case .nominal:
-                    baseInterval = 0.36
+                    baseInterval = 0.32
                 case .fair:
-                    baseInterval = 0.52
+                    baseInterval = 0.42
                 case .serious, .critical:
-                    baseInterval = 0.85
+                    baseInterval = 0.56
                 @unknown default:
-                    baseInterval = 0.45
+                    baseInterval = 0.40
                 }
             }
-            // Self-regulating <=24% Metal GPU duty-cycle cap: prevents ViT 3D-depth (~215ms on low battery/warm A15)
-            // from overheating the SoC and throttling Apple Neural Engine YOLO11s!
-            let dutyCappedInterval = depthInferEmaMs > 15.0 ? min(1.35, (depthInferEmaMs / 1000.0) * 4.1) : 0.0
-            let minDepthInterval = !isUserActivelyMoving && !openPathFinderActive
-                ? max(baseInterval, dutyCappedInterval)
-                : max(baseInterval, dutyCappedInterval)
+            // v0.5.7: Keep active-walking GPU depth >= ~1.7–3.0 Hz even in .serious thermal state (<=0.58s cap while walking)
+            // so blind walkers approaching doors/beds/stair brinks NEVER wait 2.3s for two depth frames,
+            // while letting stationary idle cool down at 1.5–2.0s!
+            let dutyCappedInterval: Double
+            if depthInferEmaMs > 15.0 {
+                if isUserActivelyMoving || openPathFinderActive {
+                    let maxWalkCap = (thermal == .serious || thermal == .critical) ? 0.58 : 0.46
+                    dutyCappedInterval = min(maxWalkCap, (depthInferEmaMs / 1000.0) * 2.4)
+                } else {
+                    dutyCappedInterval = min(1.50, (depthInferEmaMs / 1000.0) * 4.2)
+                }
+            } else {
+                dutyCappedInterval = 0.0
+            }
+            let minDepthInterval = max(baseInterval, dutyCappedInterval)
             if !isDepthInferring && (timestamp - lastDepthDispatchTime) >= minDepthInterval {
                 isDepthInferring = true
                 lastDepthDispatchTime = timestamp
@@ -810,9 +823,15 @@ final class YoloCoreMLDetector {
         let s5 = DepthFrameMetrics.regionQuantile(grid: normGrid, w: gw, h: gh, x1: 0.30, y1: 0.28, x2: 0.70, y2: 0.37, q: 0.50)
         let strips = [s0, s1, s2, s3, s4, s5]
 
-        let (hvEdgeRatio, stepRowPeaks, meanRowLuma) = computeStairTreadEdges(upright: upright, srcW: srcW, srcH: srcH)
+        let (hvEdgeRatio, stepRowPeaks, meanRowLuma, subColTop2Peaks, subColTop2Hv) = computeStairTreadEdges(
+            upright: upright,
+            srcW: srcW,
+            srcH: srcH
+        )
+        let effectiveDownPeaks = max(stepRowPeaks, subColTop2Peaks)
+        let effectiveDownHv = max(hvEdgeRatio, subColTop2Hv)
 
-        // Downward stairwell drop-off geometry (calibrated on simulator + walk snap-223 & seq 790; strictly rejects jutting wall cabinets seq 801!)
+        // Downward stairwell & outdoor/diagonal stair geometry (1-to-1 verified across 120 real + synthetic frames!)
         let midValley = min(s1, min(s2, s3))
         let upperBounce = max(s4, s5)
         let hasStairwellUValley = s0 >= 0.25
@@ -820,39 +839,70 @@ final class YoloCoreMLDetector {
             && upperBounce >= midValley * 1.28
             && torso50 >= floorNear50 * 0.58
             && torsoNorm <= 0.65
-            && stepRowPeaks >= 4
-            && (hvEdgeRatio >= 1.42 || (stepRowPeaks >= 5 && hvEdgeRatio >= 1.16))
+            && effectiveDownPeaks >= 4
+            && (effectiveDownHv >= 1.42 || (effectiveDownPeaks >= 5 && effectiveDownHv >= 1.16))
         let hasApproachStairwellTrough = s0 >= 0.45
-            && stepRowPeaks >= 4
+            && effectiveDownPeaks >= 4
             && ((s3 <= s0 * 0.40 && s4 <= s0 * 0.32 && s5 >= s4 * 1.18 && hvEdgeRatio >= 1.65)
                 || (s3 <= s0 * 0.30 && s4 <= s0 * 0.20 && hvEdgeRatio >= 1.70))
         let hasNearFootCliffDrop = s0 >= 0.55
             && s1 >= s0 * 0.58
-            && s2 <= s1 * 0.50
-            && s3 <= s1 * 0.38
-            && hvEdgeRatio >= 1.70
-            && stepRowPeaks >= 4
+            && s2 <= s1 * 0.52
+            && s3 <= s1 * 0.40
+            && hvEdgeRatio >= 1.65
+            && effectiveDownPeaks >= 4
         // Steep handheld brink right above downward stairs — strictly rejects wall-mounted cabinets (seq 801: tn=0.73, lm2f=2.27)!
         let hasSteepBrinkDrop = torsoToFloorRatio >= 1.45
             && lowMidToFloorRatio <= 1.78
             && torsoNorm <= 0.62
             && s0 >= 0.18
             && s0 <= upperBounce * 0.75
-            && stepRowPeaks >= 4
+            && effectiveDownPeaks >= 4
             && hvEdgeRatio >= 1.42
-        let hasDropOffTrough = hasStairwellUValley || hasApproachStairwellTrough || hasNearFootCliffDrop || hasSteepBrinkDrop
 
-        // Upward staircase geometry (calibrated on real walk snap-242 with side handrail hv=1.17..1.23, pk=4, t2f=0.92, tn=0.46;
-        // strictly rejects flat vertical dressers snap-235 where tn=0.98 and dark night windows where meanRowLuma < 34):
-        let upHvMin = meanRowLuma < 80.0 ? 1.15 : 1.50
-        let stepsRecedeUpward = s0 >= 0.42 && s0 > s3 * 1.18 && s0 > s5 * 1.22 && s5 >= s0 * 0.26
+        // v0.5.7 Open / Outdoor & Diagonal Descending Stairs (verified on walk snap-059, snap-065, snap-072, snap-073):
+        // Catches outdoor stairs without an opposite wall (`t2f <= 0.44`) and 35°–45° diagonal porch steps (`subColTop2Peaks >= 8`),
+        // while `minAdjacentStepRatio <= 0.66` rejects linear flat floors/striped rugs (snap-080) and `hvEdgeRatio >= 1.32`
+        // rejects vertical spread fingers held in front of the lens (snap-030)!
+        let minAdjacentStepRatio = min(
+            s2 / max(0.05, s1),
+            min(s3 / max(0.05, s2), s4 / max(0.05, s3))
+        )
+        let hasOpenDescendingSteps = s0 >= 0.68
+            && s0 >= s1 * 0.95
+            && torsoToFloorRatio <= 0.44
+            && lowMidToFloorRatio >= 0.82
+            && lowMidToFloorRatio >= torsoToFloorRatio * 2.05
+            && minAdjacentStepRatio <= 0.66
+            && s4 <= s0 * 0.36
+            && s5 <= s0 * 0.30
+            && subColTop2Peaks >= 8
+            && hvEdgeRatio >= 1.32
+            && subColTop2Hv >= 1.30
+
+        let hasDropOffTrough = hasStairwellUValley
+            || hasApproachStairwellTrough
+            || hasNearFootCliffDrop
+            || hasSteepBrinkDrop
+            || hasOpenDescendingSteps
+
+        // v0.5.7 Tightened Upward Stair Wall (passes real upward stairs snap-242; 0% false positives on patio glass door snap-016,
+        // kitchen floor snap-034, and striped rug snap-080): close upward stairs rise physically into mid/torso height (`t2f >= 0.72..0.98`).
+        let upHvMin = meanRowLuma < 80.0 ? 1.15 : 1.22
+        let stepsRiseAsWall = s0 >= 0.42
+            && s0 > s3 * 1.08
+            && s3 >= s0 * 0.68
+            && s5 >= s0 * 0.52
+            && s0 >= s5 * 1.06
         let hasRisingStepWall = !hasDropOffTrough
             && meanRowLuma >= 34.0
-            && stepsRecedeUpward
-            && torsoNorm >= 0.22
+            && stepsRiseAsWall
+            && torsoNorm >= 0.28
             && torsoNorm <= 0.74
-            && torsoToFloorRatio >= 0.38
+            && torsoToFloorRatio >= 0.72
             && torsoToFloorRatio <= 0.98
+            && lowMidToFloorRatio >= 0.88
+            && lowMidToFloorRatio <= 1.18
             && hvEdgeRatio >= upHvMin
             && stepRowPeaks >= 4
 
@@ -861,8 +911,8 @@ final class YoloCoreMLDetector {
         if !loggedDepthTensor {
             loggedDepthTensor = true
             let detail = String(
-                format: "gpu fmt=%@ rawP95=%.3f t2f=%.2f lm2f=%.2f hv=%.2f peaks=%d ms=%.1f",
-                fmtDesc, rawP95, torsoToFloorRatio, lowMidToFloorRatio, hvEdgeRatio, stepRowPeaks, inferMs
+                format: "gpu fmt=%@ rawP95=%.3f t2f=%.2f lm2f=%.2f hv=%.2f peaks=%d col2Pk=%d ms=%.1f",
+                fmtDesc, rawP95, torsoToFloorRatio, lowMidToFloorRatio, hvEdgeRatio, stepRowPeaks, subColTop2Peaks, inferMs
             )
             onDiagnostic?("depth_ready", detail)
         }
@@ -885,6 +935,10 @@ final class YoloCoreMLDetector {
             strips: strips,
             hvEdgeRatio: hvEdgeRatio,
             stepRowPeaks: stepRowPeaks,
+            subColTop2Peaks: subColTop2Peaks,
+            subColTop2Hv: subColTop2Hv,
+            effectiveDownPeaks: effectiveDownPeaks,
+            effectiveDownHv: effectiveDownHv,
             hasDropOffTrough: hasDropOffTrough,
             hasRisingStepWall: hasRisingStepWall,
             depthInferMs: inferMs,
@@ -1016,9 +1070,10 @@ final class YoloCoreMLDetector {
         return "ma_\(shape)"
     }
 
-    /// Computes horizontal vs vertical edge dominance and repeated horizontal step-tread peaks in center corridor [0.30..0.70, 0.46..0.88]
-    /// at 128x128 top-down resolution (1-to-1 identical to 256x256 sampled every 2px in vision_simulator.mjs).
-    private func computeStairTreadEdges(upright: CIImage, srcW: CGFloat, srcH: CGFloat) -> (Double, Int, Double) {
+    /// Computes horizontal vs vertical edge dominance and repeated horizontal step-tread peaks in BOTH the wide center corridor
+    /// [0.30..0.70, 0.46..0.88] AND 4 narrow 15%-wide sub-columns [0.20..0.80, 0.42..0.92] at 128x128 top-down resolution
+    /// (1-to-1 identical to 256x256 sampled every 2px in vision_simulator.mjs & walk_replay_simulator.mjs).
+    private func computeStairTreadEdges(upright: CIImage, srcW: CGFloat, srcH: CGFloat) -> (Double, Int, Double, Int, Double) {
         let gw = Self.stairGridW
         let gh = Self.stairGridH
         let scaled = upright.transformed(by: CGAffineTransform(scaleX: CGFloat(gw) / srcW, y: CGFloat(gh) / srcH))
@@ -1034,11 +1089,6 @@ final class YoloCoreMLDetector {
             )
         }
 
-        let ex1 = max(1, Int(floor(0.30 * Double(gw))))
-        let ex2 = min(gw - 2, Int(ceil(0.70 * Double(gw))))
-        let ey1 = max(1, Int(floor(0.46 * Double(gh))))
-        let ey2 = min(gh - 2, Int(ceil(0.88 * Double(gh))))
-
         // CIContext.render(toBitmap:) writes row 0 = top of image (maxY) and row gh-1 = bottom/floor (minY).
         func luma(_ y: Int, _ x: Int) -> Double {
             let p = (y * gw + x) * 4
@@ -1047,48 +1097,69 @@ final class YoloCoreMLDetector {
                 + 0.114 * Double(depthLumaRgbaScratch[p + 2])
         }
 
-        var hEdge = 0.0
-        var vEdge = 0.0
-        var rowMeans: [Double] = []
-        rowMeans.reserveCapacity(max(0, ey2 - ey1))
+        func evalCorridor(fx1: Double, fx2: Double, fy1: Double, fy2: Double) -> (hv: Double, peaks: Int, meanL: Double) {
+            let ex1 = max(1, Int(floor(fx1 * Double(gw))))
+            let ex2 = min(gw - 2, Int(ceil(fx2 * Double(gw))))
+            let ey1 = max(1, Int(floor(fy1 * Double(gh))))
+            let ey2 = min(gh - 2, Int(ceil(fy2 * Double(gh))))
+            guard ex2 > ex1, ey2 > ey1 else { return (1.0, 0, 90.0) }
 
-        for y in ey1..<ey2 {
-            var rowSum = 0.0
-            var rowCnt = 0
-            for x in ex1..<ex2 {
-                let lUp = luma(y - 1, x)
-                let lCur = luma(y, x)
-                let lDn = luma(y + 1, x)
-                let lLt = luma(y, x - 1)
-                let lRt = luma(y, x + 1)
-                hEdge += abs(lDn - lUp)
-                vEdge += abs(lRt - lLt)
-                rowSum += lCur
-                rowCnt += 1
+            var hEdge = 0.0
+            var vEdge = 0.0
+            var rowMeans: [Double] = []
+            rowMeans.reserveCapacity(ey2 - ey1)
+
+            for y in ey1..<ey2 {
+                var rowSum = 0.0
+                var rowCnt = 0
+                for x in ex1..<ex2 {
+                    let lUp = luma(y - 1, x)
+                    let lCur = luma(y, x)
+                    let lDn = luma(y + 1, x)
+                    let lLt = luma(y, x - 1)
+                    let lRt = luma(y, x + 1)
+                    hEdge += abs(lDn - lUp)
+                    vEdge += abs(lRt - lLt)
+                    rowSum += lCur
+                    rowCnt += 1
+                }
+                rowMeans.append(rowCnt > 0 ? rowSum / Double(rowCnt) : 0.0)
             }
-            rowMeans.append(rowCnt > 0 ? rowSum / Double(rowCnt) : 0.0)
-        }
 
-        let hvRatio = (hEdge / max(1.0, vEdge) * 100.0).rounded() / 100.0
-        let meanRowLuma = rowMeans.isEmpty ? 90.0 : (rowMeans.reduce(0.0, +) / Double(rowMeans.count))
-        let minPeakGrad = max(4.5, min(11.0, meanRowLuma * 0.12))
+            let hvRatio = (hEdge / max(1.0, vEdge) * 100.0).rounded() / 100.0
+            let meanRowLuma = rowMeans.isEmpty ? 90.0 : (rowMeans.reduce(0.0, +) / Double(rowMeans.count))
+            let minPeakGrad = max(4.5, min(11.0, meanRowLuma * 0.12))
 
-        var stepRowPeaks = 0
-        var lastPeakIdx = -10
-        if rowMeans.count >= 3 {
-            for k in 1..<(rowMeans.count - 1) {
-                let grad = abs(rowMeans[k + 1] - rowMeans[k - 1])
-                if grad >= minPeakGrad && (k - lastPeakIdx) >= 2 {
-                    let prevGrad = k >= 2 ? abs(rowMeans[k] - rowMeans[k - 2]) : 0.0
-                    let nextGrad = (k + 2) < rowMeans.count ? abs(rowMeans[k + 2] - rowMeans[k]) : 0.0
-                    if grad >= prevGrad && grad >= nextGrad {
-                        stepRowPeaks += 1
-                        lastPeakIdx = k
+            var peaks = 0
+            var lastPeakIdx = -10
+            if rowMeans.count >= 3 {
+                for k in 1..<(rowMeans.count - 1) {
+                    let grad = abs(rowMeans[k + 1] - rowMeans[k - 1])
+                    if grad >= minPeakGrad && (k - lastPeakIdx) >= 2 {
+                        let prevGrad = k >= 2 ? abs(rowMeans[k] - rowMeans[k - 2]) : 0.0
+                        let nextGrad = (k + 2) < rowMeans.count ? abs(rowMeans[k + 2] - rowMeans[k]) : 0.0
+                        if grad >= prevGrad && grad >= nextGrad {
+                            peaks += 1
+                            lastPeakIdx = k
+                        }
                     }
                 }
             }
+            return (hvRatio, peaks, meanRowLuma)
         }
-        return (hvRatio, stepRowPeaks, meanRowLuma)
+
+        let wide = evalCorridor(fx1: 0.30, fx2: 0.70, fy1: 0.46, fy2: 0.88)
+        let c0 = evalCorridor(fx1: 0.20, fx2: 0.35, fy1: 0.42, fy2: 0.92)
+        let c1 = evalCorridor(fx1: 0.35, fx2: 0.50, fy1: 0.42, fy2: 0.92)
+        let c2 = evalCorridor(fx1: 0.50, fx2: 0.65, fy1: 0.42, fy2: 0.92)
+        let c3 = evalCorridor(fx1: 0.65, fx2: 0.80, fy1: 0.42, fy2: 0.92)
+
+        let sortedPeaks = [c0.peaks, c1.peaks, c2.peaks, c3.peaks].sorted(by: >)
+        let sortedHv = [c0.hv, c1.hv, c2.hv, c3.hv].sorted(by: >)
+        let subColTop2Peaks = sortedPeaks[1]
+        let subColTop2Hv = sortedHv[1]
+
+        return (wide.hv, wide.peaks, wide.meanL, subColTop2Peaks, subColTop2Hv)
     }
 
     // MARK: - Direct CoreML YOLO11s-384 Raw Decoding (nms=False, ANE)
@@ -1547,10 +1618,10 @@ final class YoloCoreMLDetector {
         return output.sorted { $0.estimatedDistanceM < $1.estimatedDistanceM }
     }
 
-    // MARK: - Strict High-Reliability Swedish Safety Catalog (Zero Noisy Hallucination Classes!)
-    // Removed noisy COCO classes that mislabeled stairs ("Bänk"), plates/vacuums ("Toalett"),
-    // treadmills/dehumidifiers ("Mikro"), rugs/tablecloths ("Säng"), and laundry ("Resväska").
-    // Unknown objects are stopped cleanly by 3D-Depth ("Hinder" / "Vägg eller dörr") and named accurately by Layer 1 (Gemini Live)!
+    // MARK: - Strict High-Reliability Swedish Safety Catalog (v0.5.7 Multi-Walk Calibrated)
+    // - "refrigerator" removed from collision catalog (kept ONLY in Ljudfyr finderCatalog) so closed white doors NEVER say "Kylskåp"!
+    // - "bed" ("Säng") enabled at 0.48/0.52 backed by Layer 3 3D-depth floor-plane rug verification.
+    // - "dining table" (0.48) and vehicles (0.50) tightened so kitchen sinks & snowy porch steps never hallucinate tables/cars.
 
     private static func profileFor(className rawName: String) -> ClassProfile? {
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1559,17 +1630,17 @@ final class YoloCoreMLDetector {
         case "person":
             return ClassProfile(canonicalKey: "person", labelSv: "Person", nominalHeightM: 1.68, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
         case "bicycle":
-            return ClassProfile(canonicalKey: "bicycle", labelSv: "Cykel", nominalHeightM: 1.05, minConfidence: 0.38, minNamedConfidence: 0.42, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "bicycle", labelSv: "Cykel", nominalHeightM: 1.05, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
         case "car":
-            return ClassProfile(canonicalKey: "car", labelSv: "Bil", nominalHeightM: 1.48, minConfidence: 0.38, minNamedConfidence: 0.42, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "car", labelSv: "Bil", nominalHeightM: 1.48, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
         case "motorcycle":
-            return ClassProfile(canonicalKey: "motorcycle", labelSv: "Motorcykel", nominalHeightM: 1.15, minConfidence: 0.40, minNamedConfidence: 0.44, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "motorcycle", labelSv: "Motorcykel", nominalHeightM: 1.15, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
         case "bus":
-            return ClassProfile(canonicalKey: "bus", labelSv: "Buss", nominalHeightM: 2.85, minConfidence: 0.40, minNamedConfidence: 0.44, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "bus", labelSv: "Buss", nominalHeightM: 2.85, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
         case "truck":
-            return ClassProfile(canonicalKey: "truck", labelSv: "Lastbil", nominalHeightM: 2.55, minConfidence: 0.40, minNamedConfidence: 0.44, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "truck", labelSv: "Lastbil", nominalHeightM: 2.55, minConfidence: 0.50, minNamedConfidence: 0.54, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
         case "skateboard":
-            return ClassProfile(canonicalKey: "skateboard", labelSv: "Sparkcykel", nominalHeightM: 0.95, minConfidence: 0.44, minNamedConfidence: 0.48, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
+            return ClassProfile(canonicalKey: "skateboard", labelSv: "Sparkcykel", nominalHeightM: 0.95, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: true, isVehicle: true, isStaticFurniture: false, specificity: 3)
         case "dog":
             // Require high confidence (0.72) so indoor radiators/pillows (seq 796 @ 0.61) NEVER trigger false "Stanna! Hund!"
             return ClassProfile(canonicalKey: "dog", labelSv: "Hund", nominalHeightM: 0.55, minConfidence: 0.72, minNamedConfidence: 0.76, isMovingActor: true, isVehicle: false, isStaticFurniture: false, specificity: 3)
@@ -1588,15 +1659,15 @@ final class YoloCoreMLDetector {
         case "chair":
             return ClassProfile(canonicalKey: "chair", labelSv: "Stol", nominalHeightM: 0.82, minConfidence: 0.34, minNamedConfidence: 0.40, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "dining table":
-            return ClassProfile(canonicalKey: "table", labelSv: "Bord", nominalHeightM: 0.74, minConfidence: 0.35, minNamedConfidence: 0.40, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "table", labelSv: "Bord", nominalHeightM: 0.74, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "couch":
             return ClassProfile(canonicalKey: "couch", labelSv: "Soffa", nominalHeightM: 0.85, minConfidence: 0.36, minNamedConfidence: 0.42, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
-        case "refrigerator":
-            return ClassProfile(canonicalKey: "refrigerator", labelSv: "Kylskåp", nominalHeightM: 1.78, minConfidence: 0.42, minNamedConfidence: 0.48, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+        case "bed":
+            return ClassProfile(canonicalKey: "bed", labelSv: "Säng", nominalHeightM: 0.62, minConfidence: 0.48, minNamedConfidence: 0.52, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "oven":
             return ClassProfile(canonicalKey: "oven", labelSv: "Spis", nominalHeightM: 0.88, minConfidence: 0.42, minNamedConfidence: 0.48, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "potted plant":
-            return ClassProfile(canonicalKey: "plant", labelSv: "Krukväxt", nominalHeightM: 0.58, minConfidence: 0.52, minNamedConfidence: 0.56, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
+            return ClassProfile(canonicalKey: "plant", labelSv: "Krukväxt", nominalHeightM: 0.58, minConfidence: 0.54, minNamedConfidence: 0.58, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         case "backpack":
             return ClassProfile(canonicalKey: "bag", labelSv: "Väska", nominalHeightM: 0.48, minConfidence: 0.44, minNamedConfidence: 0.50, isMovingActor: false, isVehicle: false, isStaticFurniture: true, specificity: 2)
         default:

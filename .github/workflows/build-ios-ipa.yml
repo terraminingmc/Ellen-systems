@@ -225,7 +225,7 @@ jobs:
                     "version": "${VERSION}",
                     "buildVersion": "${BUILD_VER}",
                     "date": "${RELEASE_DATE}",
-                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — Värmestyrning för iPhone 13 mini, kalibrerad Stopp/Försiktighet utan larmtrötthet, dörröppnings- och trappgeometri, ekosäkrad full-duplex samt 960px + 3D-hand/OCR vid spontana röstfrågor.",
+                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — Säker detektion av trappor nedåt (även sneda utetrappor och branta trapphus), eliminerat falskt Kylskåp/Trappa uppåt, sängdetektion, snabb utomhusuppdatering och direkt fingerräkning vid talslut.",
                     "downloadURL": "${IPA_URL}",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"
