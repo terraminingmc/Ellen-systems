@@ -30,6 +30,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private let stateLock = NSLock()
     private var _isReady = false
     private var _socketReadyAt: Double = 0
+    private var _lastPromptSentAt: Double = 0
 
     private var desiredConnected = false
     private var activeSessionId = ""
@@ -44,6 +45,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             _isReady = newValue
             if !newValue {
                 _socketReadyAt = 0
+                _lastPromptSentAt = 0
             }
             stateLock.unlock()
         }
@@ -91,6 +93,14 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         defer { stateLock.unlock() }
         guard _isReady, _socketReadyAt > 0 else { return 0 }
         return max(0, CACurrentMediaTime() - _socketReadyAt)
+    }
+
+    /// Seconds elapsed since the last structured turn prompt (`start`, `walk_ahead`, `turn_view`, `yolo_after_stop`, etc.) was sent.
+    var secondsSinceLastPromptSent: Double {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard _lastPromptSentAt > 0 else { return 999.0 }
+        return max(0, CACurrentMediaTime() - _lastPromptSentAt)
     }
 
     func connect(sessionId: String) {
@@ -213,6 +223,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             for (k, v) in extra {
                 payload[k] = v
             }
+            self.stateLock.lock()
+            self._lastPromptSentAt = CACurrentMediaTime()
+            self.stateLock.unlock()
             self.sendJsonLocked(payload)
             self.onDiagnostic?("live_prompt", type)
         }

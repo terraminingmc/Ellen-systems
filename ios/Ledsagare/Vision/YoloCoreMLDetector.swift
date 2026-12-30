@@ -278,7 +278,9 @@ final class YoloCoreMLDetector {
     private var isDepthInferring = false
     private var lastYoloDispatchTime: Double = 0
     private var lastDepthDispatchTime: Double = 0
+    private var lastDepthCompleteTime: Double = 0
     private var isUserActivelyMoving = false
+    private var isLowBatteryPowerSaver = false
     private var pendingDepthResult: DepthFrameMetrics?
     private var droppedFramesCount = 0
     private var depthInferEmaMs = 0.0
@@ -416,6 +418,7 @@ final class YoloCoreMLDetector {
         pendingDepthResult = nil
         lastYoloDispatchTime = 0
         lastDepthDispatchTime = 0
+        lastDepthCompleteTime = 0
         isUserActivelyMoving = false
         depthInferEmaMs = 0
         busyLock.unlock()
@@ -450,6 +453,14 @@ final class YoloCoreMLDetector {
         busyLock.unlock()
     }
 
+    /// Enables extra GPU breathing margin when iPhone battery is <= 12% unplugged or iOS Low Power Mode is active,
+    /// preventing iOS low-voltage GPU clock throttling from chaining 600–1100 ms ViT depth passes back-to-back.
+    func setLowBatteryPowerSaver(_ active: Bool) {
+        busyLock.lock()
+        isLowBatteryPowerSaver = active
+        busyLock.unlock()
+    }
+
     /// Clears transient optical-expansion YOLO tracks immediately after a 90°/180° turn
     /// so smeared pan boxes from the old direction cannot carry into the new direction.
     func clearTracksOnTurn() {
@@ -469,39 +480,49 @@ final class YoloCoreMLDetector {
             var shouldDispatchDepth = false
             busyLock.lock()
             let openPathFinderActive = (activeFinderSpec?.key == "open_path")
+            let lowPower = isLowBatteryPowerSaver || ProcessInfo.processInfo.isLowPowerModeEnabled
+            let thermalStressed = (thermal == .serious || thermal == .critical)
             let baseInterval: Double
             if openPathFinderActive {
-                baseInterval = (thermal == .serious || thermal == .critical) ? 0.50 : 0.34
+                baseInterval = (thermalStressed || lowPower) ? 0.56 : 0.34
             } else if !isUserActivelyMoving {
-                baseInterval = (thermal == .serious || thermal == .critical) ? 2.00 : 1.50
+                baseInterval = lowPower ? 2.40 : (thermalStressed ? 2.00 : 1.50)
             } else {
                 switch thermal {
                 case .nominal:
-                    baseInterval = 0.32
+                    baseInterval = lowPower ? 0.52 : 0.32
                 case .fair:
-                    baseInterval = 0.42
+                    baseInterval = lowPower ? 0.58 : 0.42
                 case .serious, .critical:
-                    baseInterval = 0.56
+                    baseInterval = lowPower ? 0.72 : 0.56
                 @unknown default:
-                    baseInterval = 0.40
+                    baseInterval = lowPower ? 0.58 : 0.40
                 }
             }
-            // v0.5.7: Keep active-walking GPU depth >= ~1.7–3.0 Hz even in .serious thermal state (<=0.58s cap while walking)
-            // so blind walkers approaching doors/beds/stair brinks NEVER wait 2.3s for two depth frames,
-            // while letting stationary idle cool down at 1.5–2.0s!
             let dutyCappedInterval: Double
             if depthInferEmaMs > 15.0 {
                 if isUserActivelyMoving || openPathFinderActive {
-                    let maxWalkCap = (thermal == .serious || thermal == .critical) ? 0.58 : 0.46
+                    let maxWalkCap: Double = (lowPower && thermalStressed) ? 0.95 : ((thermalStressed || lowPower) ? 0.78 : 0.46)
                     dutyCappedInterval = min(maxWalkCap, (depthInferEmaMs / 1000.0) * 2.4)
                 } else {
-                    dutyCappedInterval = min(1.50, (depthInferEmaMs / 1000.0) * 4.2)
+                    dutyCappedInterval = min(lowPower ? 2.20 : 1.50, (depthInferEmaMs / 1000.0) * 4.2)
                 }
             } else {
                 dutyCappedInterval = 0.0
             }
+            // Guarantee a real post-completion Metal GPU cooldown gap under low battery or thermal stress
+            // so 500–900 ms throttled GPU passes NEVER chain with 0 ms rest and starve unified memory!
+            let minGpuRestAfterComplete: Double
+            if lowPower && thermalStressed {
+                minGpuRestAfterComplete = 0.42
+            } else if lowPower || thermalStressed || depthInferEmaMs >= 340.0 {
+                minGpuRestAfterComplete = 0.30
+            } else {
+                minGpuRestAfterComplete = 0.06
+            }
             let minDepthInterval = max(baseInterval, dutyCappedInterval)
-            if !isDepthInferring && (timestamp - lastDepthDispatchTime) >= minDepthInterval {
+            let gpuRestSatisfied = (lastDepthCompleteTime == 0) || ((timestamp - lastDepthCompleteTime) >= minGpuRestAfterComplete)
+            if !isDepthInferring && (timestamp - lastDepthDispatchTime) >= minDepthInterval && gpuRestSatisfied {
                 isDepthInferring = true
                 lastDepthDispatchTime = timestamp
                 shouldDispatchDepth = true
@@ -515,6 +536,7 @@ final class YoloCoreMLDetector {
                         defer {
                             self.busyLock.lock()
                             self.isDepthInferring = false
+                            self.lastDepthCompleteTime = CACurrentMediaTime()
                             self.busyLock.unlock()
                         }
                         let rawOriented = CIImage(cvPixelBuffer: copiedBuf).oriented(.right)

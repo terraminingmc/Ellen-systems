@@ -41,6 +41,7 @@ Utifrån 18-minuterspromenaden i mörk betongkällare och upplysta rum är följ
 - **20-sekunders OLED-ficklås ("Ficklås") + Sval-vila:** Sänker skärmens strömförbrukning med ~90 % på OLED under promenad och spärrar oavsiktliga enkeltryck i handen eller fickan (vaknar med haptiskt klick vid dubbeltryck, medan tvåfingers-dubbeltryck för röststyrning alltid fungerar direkt).
 - **Sömlös kameraväckning & ärligt fickläge vid låst iPhone-skärm:** Om iOS fysiskt pausar kameran när skärmen låses informeras Ellen i realtid så att hon fungerar som ärlig röstassistent i fickan (adress, väder, nyheter, frågor) utan att gissa på gamla bilder, och väcker kamera + ljudmotor automatiskt samma ögonblick skärmen låses upp.
 - **Noll GPU-kö för lokal säkerhetsvakt (28–30 FPS) & förvärmd varningsröst:** CPU-SIMD (`Accelerate`/`vImage`) skalar och roterar kamerabilden på ~0,3 ms utan att köa bakom 3D-djupmodellen på GPU:n, och den lokala svenska varningsrösten förvärms tyst vid appstart så att första varningen alltid uttalas direkt utan kallstartsfördröjning.
+- **Smart lågbatteri- & värmevakt + röstnotis vid 10 % och 5 % batteri (0.6.4):** Garanterar kylpaus mellan tunga 3D-djupkörningar när iOS går in i lågbatteri-/värmestrypning så kameravakten aldrig tappar fart vid 1–10 % batteri, ger en lugn röstvarning vid 10 % och 5 % batteri, förnyar molnlänken endast i lugna pauser utan klippta ord och rensar fördröjda rums-ekosvansar direkt.
 
 ---
 

@@ -283,6 +283,7 @@ SPRÅK, RIKTNINGAR & AVSTÅND (ORUBBLIGA REGLER):
 - HORISONTELL PLACERING I TRE ZONER (KRITISKT): Dela alltid in kamerabilden i tre vertikala zoner: vänster tredjedel = "till vänster" eller "snett till vänster"; mellersta tredjedelen = "rakt fram"; höger tredjedel = "till höger" eller "snett till höger". Kalla ALDRIG en byrå, dörr, stol eller möbel i vänster eller höger tredjedel för "rakt fram"!
 - FÖRBUD MOT "FRI VÄG ÅT SIDAN" (LIVSVIKTIG SÄKERHETSREGEL): Säg ALDRIG "fri väg till höger" eller "fri väg till vänster"! Kameran ser bara framåt och ser inte skåp, spisar, väggar eller dörrar 90 grader åt sidan. Säg BARA att det är öppet eller fritt RAKT FRAM när hela golvet rakt fram i bilden verkligen är helt fritt utan hinder eller trappor.
 - Ange verkligt uppskattat avstånd i hela eller halva meter (eller decimeter/centimeter på nära håll).
+- TYDLIG DIKTION & ORDFOGAR: Uttala varje ord med tydlig ordfog och håll alltid ett rent mellanrum framför riktningsord som "rakt fram" (säg t.ex. tydligt "stängd trädörr, rakt fram", "köksbänk, rakt fram", "vitt bord" — dra aldrig ihop två ord till ett).
 
 SAMMA LEDSAGARE I TVÅ SÖMLÖSA LÄGEN — GÅNG-LÄGE vs. STILLASTÅENDE AI-ASSISTENT:
 1. GÅNG-LÄGE (när användaren går och du får automatiska rörelsepromptar):
@@ -1219,14 +1220,25 @@ async function startServer() {
           tintColor: "#1DD56E",
           versions: [
             {
+              version: "0.6.4",
+              buildVersion: "29",
+              date: "2026-12-30T10:50:00Z",
+              localizedDescription:
+                "Ellen 0.6.4 — Din visuella ledsagare (Bygge 29: smart lågbatteri- och värmeskydd för 28–30 FPS kameravakt + röstnotis vid 10 % och 5 % batteri, lugn bakgrundsförnyelse utan klippta ord, total tystning av fördröjda ekosvansar, tydligare diktion samt ficklås och skärmlåsväckning).",
+              downloadURL:
+                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.4.ipa",
+              size: 80930000,
+              minOSVersion: "16.0",
+            },
+            {
               version: "0.6.3",
               buildVersion: "28",
-              date: "2026-12-30T09:40:00Z",
+              date: "2026-12-30T10:02:34Z",
               localizedDescription:
-                "Ellen — Din visuella ledsagare (skottsäker kamerastart, Ficklås i 20s OLED-läge, Ellen medveten vid låst skärm, 28–30 FPS CPU-SIMD-skalning utan GPU-kö, ljudlös förvärmning av lokal varningsröst, dov Apple Pay-startklang och smaragdikon).",
+                "Låst sparad bästa guldversion: Ellen 0.6.3 — Din visuella ledsagare (Bygge 28: skottsäker kamerastart, Ficklås i 20s OLED-läge, Ellen medveten vid låst skärm, 28–30 FPS CPU-SIMD-skalning utan GPU-kö, ljudlös förvärmning av lokal varningsröst, dov Apple Pay-startklang och smaragdikon).",
               downloadURL:
                 "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.3.ipa",
-              size: 79450000,
+              size: 80922180,
               minOSVersion: "16.0",
             },
             {
@@ -2055,22 +2067,33 @@ self.addEventListener("activate", (event) => {
       }
     };
 
+    let turnAccumulatedUserInputText = "";
+
     const flushPendingUserTranscript = (): boolean => {
       const userText = pendingUserInputText.trim();
       if (!userText) return false;
       pendingUserInputText = "";
-      if (isLikelyModelSelfEcho(userText, turnOutputText, recentCloudTimedUtterances)) {
+      turnAccumulatedUserInputText = turnAccumulatedUserInputText
+        ? `${turnAccumulatedUserInputText} ${userText}`.trim()
+        : userText;
+      if (
+        isLikelyModelSelfEcho(userText, turnOutputText, recentCloudTimedUtterances) ||
+        isLikelyModelSelfEcho(turnAccumulatedUserInputText, turnOutputText, recentCloudTimedUtterances)
+      ) {
         walkSessionManager.logEvent(sid, "server", "self_echo_ignored", {
-          text: userText.slice(0, 160),
+          text: turnAccumulatedUserInputText.slice(0, 160),
           suppressedTurn: currentPromptType === null,
         });
         if (currentPromptType === null) {
-          // Hard server-side circuit breaker: if Gemini Live triggered an unsolicited audio-VAD turn
-          // from hearing its own loudspeaker voice, immediately silence & drop that self-reply turn!
+          // Hard server-side circuit breaker: silence & drop the entire unsolicited echo-reply turn
+          // all the way until turnComplete (8.5s ceiling) AND flush any already-buffered audio on iPhone!
+          closeOpenAudioStream("self_echo_abort");
+          isModelSpeaking = false;
           preemptedTurnActive = true;
-          preemptedUntil = Date.now() + 2600;
+          preemptedUntil = Date.now() + 8500;
           turnOutputText = "";
           turnAudioBytes = 0;
+          turnAccumulatedUserInputText = "";
           sendJson(clientWs, { type: "interrupted" });
           return true;
         }
@@ -2091,6 +2114,7 @@ self.addEventListener("activate", (event) => {
 
     const flushTurnLog = (interrupted: boolean) => {
       flushPendingUserTranscript();
+      turnAccumulatedUserInputText = "";
       if (!turnOutputText && turnAudioBytes === 0 && !currentPromptType) return;
       const now = Date.now();
       const totalTurnMs = currentPromptAt > 0 ? now - currentPromptAt : null;
@@ -2214,6 +2238,15 @@ self.addEventListener("activate", (event) => {
 
             if (content?.inputTranscription?.text) {
               pendingUserInputText += content.inputTranscription.text;
+              const combinedCheck = `${turnAccumulatedUserInputText} ${pendingUserInputText}`.trim();
+              if (
+                currentPromptType === null &&
+                !preemptedTurnActive &&
+                isLikelyModelSelfEcho(combinedCheck, turnOutputText, recentCloudTimedUtterances)
+              ) {
+                flushPendingUserTranscript();
+                return;
+              }
               sendJson(clientWs, {
                 type: "input_transcript",
                 text: content.inputTranscription.text,
@@ -2663,6 +2696,9 @@ self.addEventListener("activate", (event) => {
                 preemptedUntil = 0;
                 droppingInterruptedTail = false;
                 dropTailUntil = 0;
+                turnOutputText = "";
+                turnAudioBytes = 0;
+                turnAccumulatedUserInputText = "";
               } else {
                 const doneNow = Date.now();
                 if (
@@ -2734,6 +2770,12 @@ self.addEventListener("activate", (event) => {
         try {
           session = await connectGeminiLive(savedResumeHandle);
           resumedExistingSession = true;
+          if (isReconnect) {
+            // Drop any orphaned trailing sentence fragment from an unfinished turn on the previous socket
+            // until turnComplete or the first new prompt/user speech arrives on this reconnected socket.
+            preemptedTurnActive = true;
+            preemptedUntil = Date.now() + 2400;
+          }
         } catch (resumeErr) {
           console.warn(
             "[live] sessionResumption handle expired/rejected, starting fresh Live session:",

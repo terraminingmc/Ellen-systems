@@ -564,6 +564,8 @@ final class GuideCoordinator: ObservableObject {
     private var hwDarkSecondsStreak: Int = 0
     private var hwBrightSecondsStreak: Int = 0
     private var lastProactiveRotateAt: Double = 0
+    private var announcedLowBattery10 = false
+    private var announcedLowBattery5 = false
     private var activeFinderLabelSv: String? = nil
     private var finderExpiresAt: Double = 0
     private var lastFinderPingAt: Double = 0
@@ -574,6 +576,7 @@ final class GuideCoordinator: ObservableObject {
     private var willEnterForegroundObserver: NSObjectProtocol?
 
     init() {
+        UIDevice.current.isBatteryMonitoringEnabled = true
         stateCancellable = stateMachine.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
@@ -821,7 +824,10 @@ final class GuideCoordinator: ObservableObject {
         autoTorchActive = false
         hwDarkSecondsStreak = 0
         hwBrightSecondsStreak = 0
+        UIDevice.current.isBatteryMonitoringEnabled = true
         lastProactiveRotateAt = 0
+        announcedLowBattery10 = false
+        announcedLowBattery5 = false
         activeFinderLabelSv = nil
         finderExpiresAt = 0
         lastFinderPingAt = 0
@@ -2132,15 +2138,56 @@ final class GuideCoordinator: ObservableObject {
                         }
                     }
 
-                    // 4. Proactive quiet ~4m05s (245s) WebSocket rotation before Cloud Run's 300s hard timeout!
+                    // 3b. Low-battery GPU-depth power saver + calm spoken 10% / 5% battery warnings
+                    let batLevel = UIDevice.current.batteryLevel
+                    let batState = UIDevice.current.batteryState
+                    let isUnplugged = (batState != .charging && batState != .full)
+                    let lowBatSaver = (isUnplugged && batLevel > 0 && batLevel <= 0.12) || ProcessInfo.processInfo.isLowPowerModeEnabled
+                    self.yoloDetector.setLowBatteryPowerSaver(lowBatSaver)
+                    if isUnplugged &&
+                        batLevel > 0 &&
+                        !self.stateMachine.isLocalWarningLocked &&
+                        !self.audioEngine.isLocalAudioPlaying &&
+                        !self.audioEngine.isCloudAudioPlaying &&
+                        !self.shared.isUserActivelySpeakingQuestion(now: now)
+                    {
+                        if batLevel <= 0.05 && !self.announcedLowBattery5 {
+                            self.announcedLowBattery5 = true
+                            self.announcedLowBattery10 = true
+                            self.metrics.recordEvent("low_battery_notice", detail: String(format: "5pct(%.0f%%)", batLevel * 100))
+                            self.audioEngine.speakLocal("Varning, telefonens batteri är nere på fem procent.", urgent: false)
+                        } else if batLevel > 0.05 && batLevel <= 0.10 && !self.announcedLowBattery10 {
+                            self.announcedLowBattery10 = true
+                            self.metrics.recordEvent("low_battery_notice", detail: String(format: "10pct(%.0f%%)", batLevel * 100))
+                            self.audioEngine.speakLocal("Batteriet är nere på tio procent.", urgent: false)
+                        }
+                    }
+
+                    // 4. Calm-only proactive WebSocket rotation before Cloud Run's 300s hard timeout!
+                    // Never rotates while an in-flight prompt (`yolo_after_stop`, `turn_view`, `walk_ahead`) is awaiting first audio
+                    // or right after a local stop, eliminating mid-sentence clipped words on session resume.
                     let wsAge = self.liveClient.connectionAgeSec
+                    let sincePrompt = self.liveClient.secondsSinceLastPromptSent
+                    let snapNow = self.shared.snapshotForPrompt(now: now)
+                    let calmStationaryWindow = wsAge >= 245.0 &&
+                        isStationary &&
+                        motion.state != .turning &&
+                        self.stateMachine.state == .listening &&
+                        !self.stateMachine.isLocalWarningLocked &&
+                        sincePrompt >= 4.5 &&
+                        snapNow.sinceStop >= 4.5 &&
+                        self.audioEngine.secondsSinceCloudPlaybackDrained >= 2.2
+                    let lateSafetyWindow = wsAge >= 280.0 &&
+                        !self.stateMachine.isLocalWarningLocked &&
+                        sincePrompt >= 3.2 &&
+                        snapNow.sinceStop >= 3.0 &&
+                        (self.audioEngine.secondsSinceCloudPlaybackDrained >= 1.8 || wsAge >= 290.0)
                     if self.liveClient.isLiveReady &&
-                        wsAge >= 245.0 &&
                         (now - self.lastProactiveRotateAt) >= 30.0 &&
                         !self.audioEngine.isCloudAudioPlaying &&
                         !self.audioEngine.isLocalAudioPlaying &&
                         !self.shared.isUserActivelySpeakingQuestion(now: now) &&
-                        (self.audioEngine.secondsSinceCloudPlaybackDrained >= 1.6 || wsAge >= 282.0)
+                        (calmStationaryWindow || lateSafetyWindow)
                     {
                         self.lastProactiveRotateAt = now
                         self.pendingGoAwayRotation = false
