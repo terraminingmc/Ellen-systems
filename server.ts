@@ -1220,10 +1220,10 @@ async function startServer() {
           versions: [
             {
               version: "0.6.3",
-              buildVersion: "27",
-              date: "2026-12-30T08:25:00Z",
+              buildVersion: "28",
+              date: "2026-12-30T09:40:00Z",
               localizedDescription:
-                "Ellen — Din visuella ledsagare (ny exklusiv skrivbordsikon, dov Apple Pay-startklang, sval dedikerad Neural Engine 28–30 FPS, 360° 3D-gyro med sidolutning, förstärkt ekospärr för högtalare, automatisk mörkerlampa och OLED-skärmdämpning).",
+                "Ellen — Din visuella ledsagare (skottsäker kamerastart, Ficklås i 20s OLED-läge, Ellen medveten vid låst skärm, 28–30 FPS CPU-SIMD-skalning utan GPU-kö, ljudlös förvärmning av lokal varningsröst, dov Apple Pay-startklang och smaragdikon).",
               downloadURL:
                 "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.3.ipa",
               size: 79450000,
@@ -2041,6 +2041,8 @@ self.addEventListener("activate", (event) => {
         });
       }
     };
+
+    let isClientCameraPaused = { value: false };
 
     const closeOpenAudioStream = (reason: string) => {
       if (!audioStreamActive || closed || !session) return;
@@ -2882,6 +2884,8 @@ self.addEventListener("activate", (event) => {
           level?: string;
           interrupt?: boolean;
           welcomeSpoken?: boolean;
+          paused?: boolean;
+          reason?: string;
           pitchDeg?: number | null;
           rollDeg?: number | null;
           speedMps?: number | null;
@@ -2944,6 +2948,31 @@ self.addEventListener("activate", (event) => {
 
         if (msg.type === "motion_context") {
           updateMotionSnapshotFromMsg();
+          return;
+        }
+
+        if (msg.type === "camera_state") {
+          const pausedNow = Boolean(msg.paused);
+          const prevPaused = isClientCameraPaused.value;
+          isClientCameraPaused.value = pausedNow;
+          const reason = typeof msg.reason === "string" ? msg.reason.slice(0, 48) : "";
+          walkSessionManager.logEvent(sid, "server", "camera_state", {
+            paused: pausedNow,
+            reason,
+          });
+          if (pausedNow !== prevPaused && session && !closed) {
+            const statusNotice = pausedNow
+              ? "[SYSTEMSTATUS: Kameran på telefonen är PAUSAD just nu eftersom skärmen är låst. Ignorera tidigare kamerabilder och försök INTE beskriva vad som syns! Du fungerar nu som röstassistent i fickan — svara hjälpsamt på alla frågor om plats/adress, väder, nyheter och allmän kunskap, men om användaren ber dig titta på något ska du ärligt och vänligt säga att kameran är pausad medan skärmen är låst och be hen låsa upp skärmen.]"
+              : "[SYSTEMSTATUS: Skärmen är nu upplåst och kameran är AKTIV igen i realtid.]";
+            try {
+              session.sendClientContent({
+                turns: [{ role: "user", parts: [{ text: statusNotice }] }],
+                turnComplete: false,
+              });
+            } catch {
+              // ignore transient socket state
+            }
+          }
           return;
         }
 
@@ -3089,6 +3118,18 @@ self.addEventListener("activate", (event) => {
         };
 
         const recentAfterStopLock = Date.now() - lastYoloAfterStopAt < 1400;
+
+        if (
+          isClientCameraPaused.value &&
+          (msg.type === "start" ||
+            msg.type === "walk_ahead" ||
+            msg.type === "turn_view" ||
+            msg.type === "new_room" ||
+            msg.type === "stationary_auto_text" ||
+            msg.type === "realtime_watch_update")
+        ) {
+          return;
+        }
 
         if (msg.type === "start") {
           cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary);

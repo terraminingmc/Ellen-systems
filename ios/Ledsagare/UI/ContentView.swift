@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @StateObject private var coordinator = GuideCoordinator()
@@ -227,22 +228,45 @@ struct ContentView: View {
                 .padding(.horizontal, 24)
                 .padding(.bottom, 28)
             }
+            .accessibilityHidden(oledDimmed && coordinator.isActive)
 
-            // Automatic 20-second OLED battery & thermal veil during active walks (0 mW black OLED pixels, instant wake on touch)
+            // Automatic 20-second OLED Pocket Lock ("Ficklås") during active walks:
+            // Turns ~94% of OLED pixels black AND blocks accidental palm/pocket taps on "Stoppa ledsagare"
+            // so the user never needs to press the iPhone side lock button while walking!
             if oledDimmed && coordinator.isActive {
-                Color.black.opacity(0.90)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
+                ZStack {
+                    Color.black.opacity(0.94)
+                        .ignoresSafeArea()
+
+                    VStack(spacing: 8) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundColor(.white.opacity(0.22))
+                        Text("Ficklås aktivt · Dubbeltryck för att väcka")
+                            .font(.system(size: 13, weight: .medium, design: .default))
+                            .foregroundColor(.white.opacity(0.22))
+                    }
+                    .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    wakeScreen(withHaptic: true)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel("Ficklås aktivt, Ellen är igång")
+                .accessibilityHint("Skärmen är låst mot oavsiktliga tryck medan kameran är igång. Dubbeltryck för att låsa upp skärmen, eller dubbeltryck med två fingrar för att ställa en röstfråga direkt.")
+                .accessibilityAction {
+                    wakeScreen(withHaptic: true)
+                }
+                .transition(.opacity)
             }
         }
         .contentShape(Rectangle())
         .simultaneousGesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in
-                    if oledDimmed {
-                        wakeScreen()
-                    } else {
+                    if !oledDimmed {
                         lastTouchAt = Date()
                     }
                 }
@@ -289,9 +313,12 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
     }
 
-    private func wakeScreen() {
+    private func wakeScreen(withHaptic: Bool = false) {
         lastTouchAt = Date()
         if oledDimmed {
+            if withHaptic {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
             withAnimation(.easeOut(duration: 0.16)) {
                 oledDimmed = false
             }

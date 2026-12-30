@@ -56,6 +56,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var latestLocationPayload: [String: Any]?
     private var latestLocationStatusPayload: [String: Any]?
     private var latestMotionPayload: [String: Any]?
+    private var latestCameraStatePayload: [String: Any]?
 
     // Callbacks (dispatched on background `queue` unless noted; callers hop to main/audio queue as needed)
     var onStatusChange: ((String) -> Void)?
@@ -100,6 +101,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             self.isReconnectAttempt = false
             self.reconnectBackoffStep = 0
             self.turnsCompletedCount = 0
+            self.latestCameraStatePayload = nil
             self.openSocketLocked(isReconnect: false)
         }
     }
@@ -236,6 +238,23 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                 "motionState": motionState
             ]
             self.latestMotionPayload = payload
+            if self.isReady {
+                self.sendJsonLocked(payload)
+            }
+        }
+    }
+
+    /// Notifies Ellen's `/live` bridge immediately when iOS locks/pauses or unlocks/resumes the camera
+    /// so Ellen acts as an honest pocket voice assistant while locked instead of pretending to see.
+    func sendCameraState(paused: Bool, reason: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let payload: [String: Any] = [
+                "type": "camera_state",
+                "paused": paused,
+                "reason": String(reason.prefix(48))
+            ]
+            self.latestCameraStatePayload = payload
             if self.isReady {
                 self.sendJsonLocked(payload)
             }
@@ -423,6 +442,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             }
             if let mot = latestMotionPayload {
                 sendJsonLocked(mot)
+            }
+            if let camState = latestCameraStatePayload {
+                sendJsonLocked(camState)
             }
             onStatusChange?("Ansluten")
             onDiagnostic?("live_ready", isReconnectAttempt ? "reconnected" : "initial")

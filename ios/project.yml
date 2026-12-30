@@ -12,7 +12,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "1"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     MARKETING_VERSION: "0.6.3"
-    CURRENT_PROJECT_VERSION: "27"
+    CURRENT_PROJECT_VERSION: "28"
     DEVELOPMENT_TEAM: ""
 
 targets:
@@ -40,7 +40,7 @@ targets:
         CFBundleDisplayName: Ellen
         CFBundleName: Ellen
         CFBundleShortVersionString: "0.6.3"
-        CFBundleVersion: "27"
+        CFBundleVersion: "28"
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         UIRequiresFullScreen: true

@@ -556,6 +556,8 @@ final class GuideCoordinator: ObservableObject {
     private var lastHandledAimExploreCount: Int = 0
     private var isCameraPausedBySystem = false
     private var lastCameraPauseWarnedAt: Double = 0
+    private var lastAutoCameraHealAt: Double = 0
+    private var sessionGeneration: UInt64 = 0
     private var pendingGoAwayRotation = false
     private var manualTorchOverride: Bool? = nil
     private var autoTorchActive = false
@@ -569,6 +571,7 @@ final class GuideCoordinator: ObservableObject {
     private var finderReachedStreak: Int = 0
     private var lastLoggedGpsSummary: String = ""
     private var foregroundObserver: NSObjectProtocol?
+    private var willEnterForegroundObserver: NSObjectProtocol?
 
     init() {
         stateCancellable = stateMachine.objectWillChange.sink { [weak self] _ in
@@ -581,6 +584,18 @@ final class GuideCoordinator: ObservableObject {
         configureAudioCallbacks()
         configureLiveCallbacks()
         configureVisionAndControlCallbacks()
+        willEnterForegroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isActive else { return }
+                UIApplication.shared.isIdleTimerDisabled = true
+                self.audioEngine.ensureRunning(reason: "will_enter_foreground")
+                self.cameraSession.resumeIfNeeded()
+            }
+        }
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
@@ -588,7 +603,13 @@ final class GuideCoordinator: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isActive else { return }
-                self.cameraSession.resumeIfNeeded()
+                UIApplication.shared.isIdleTimerDisabled = true
+                self.audioEngine.ensureRunning(reason: "did_become_active")
+                if self.isCameraPausedBySystem {
+                    self.cameraSession.forceResumeCapture()
+                } else {
+                    self.cameraSession.resumeIfNeeded()
+                }
             }
         }
 
@@ -778,6 +799,9 @@ final class GuideCoordinator: ObservableObject {
             return
         }
 
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
+
         metrics.beginSession(hasLiDAR: stateMachine.hasLiDAR)
         stateMachine.hasMetricsData = true
         stateMachine.cloudSyncStatus = "Startar..."
@@ -791,6 +815,7 @@ final class GuideCoordinator: ObservableObject {
         lastHandledAimExploreCount = 0
         isCameraPausedBySystem = false
         lastCameraPauseWarnedAt = 0
+        lastAutoCameraHealAt = 0
         pendingGoAwayRotation = false
         manualTorchOverride = nil
         autoTorchActive = false
@@ -803,14 +828,16 @@ final class GuideCoordinator: ObservableObject {
         finderReachedStreak = 0
         shared.resetForSessionStart()
 
-        Task {
+        Task { @MainActor in
             let camOk = await requestCameraPermission()
+            guard self.sessionGeneration == gen, self.isActive else { return }
             guard camOk else {
                 abortStart(reason: "camera_denied", message: "Kameratillstånd saknas. Aktivera kamera i Inställningar.", speak: "Kameratillstånd saknas.")
                 return
             }
 
             let micOk = await requestMicrophonePermission()
+            guard self.sessionGeneration == gen, self.isActive else { return }
             guard micOk else {
                 abortStart(reason: "mic_denied", message: "Mikrofontillstånd saknas. Aktivera mikrofon i Inställningar.", speak: "Mikrofontillstånd saknas.")
                 return
@@ -826,6 +853,7 @@ final class GuideCoordinator: ObservableObject {
                     }
                 }
             }
+            guard self.sessionGeneration == gen, self.isActive else { return }
             if let yoloStats {
                 stateMachine.yoloModelName = yoloStats.modelName
                 metrics.updateYoloStats(yoloStats, topObstacle: "Fritt", depthSummary: controlLayer.latestDepthSummary())
@@ -846,7 +874,7 @@ final class GuideCoordinator: ObservableObject {
             cameraSession.liveStreamingEnabled = true
             cameraSession.start { [weak self] result in
                 DispatchQueue.main.async {
-                    guard let self else { return }
+                    guard let self, self.sessionGeneration == gen, self.isActive else { return }
                     switch result {
                     case .success:
                         self.controlLayer.reset()
@@ -861,23 +889,23 @@ final class GuideCoordinator: ObservableObject {
                         self.metrics.recordEvent("camera_started", detail: "preset=960x720_4x3_30fps yolo=\(self.stateMachine.yoloModelName)")
                         self.stateMachine.transition(
                             to: .listening,
-                            message: "Aktiv. Lokal hindervarning och Gemini Live är igång."
+                            message: "Aktiv. Lokal hindervarning och Ellen är igång."
                         )
                         self.audioEngine.triggerStartHaptic()
                         self.audioEngine.playStartChime()
                         if yoloStats == nil {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                                guard let self, self.stateMachine.state == .listening else { return }
+                                guard let self, self.sessionGeneration == gen, self.stateMachine.state == .listening else { return }
                                 self.audioEngine.speakLocal("Varning: lokal säkerhetsmodell saknas.", urgent: false)
                             }
                         }
 
-                        // Connect Layer 1 (Gemini Live) + passive GPS context asynchronously — NEVER blocks local Layer 2/3!
+                        // Connect Layer 1 (Ellen Live) + passive GPS context asynchronously — NEVER blocks local Layer 2/3!
                         self.liveClient.connect(sessionId: self.metrics.sessionId)
                         self.locationProvider.start()
 
                         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                            guard let self, self.isActive else { return }
+                            guard let self, self.sessionGeneration == gen, self.isActive else { return }
                             self.flushTelemetry(eventTag: "ios_start", includeSnapshot: true)
                         }
                     case .failure(let error):
@@ -891,6 +919,8 @@ final class GuideCoordinator: ObservableObject {
     }
 
     func stopSession() {
+        sessionGeneration &+= 1
+        let stopGen = sessionGeneration
         shared.markSessionStopped()
         isCameraPausedBySystem = false
         pendingGoAwayRotation = false
@@ -923,7 +953,7 @@ final class GuideCoordinator: ObservableObject {
         finderReachedStreak = 0
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.50) { [weak self] in
-            guard let self, !self.isActive else { return }
+            guard let self, self.sessionGeneration == stopGen, !self.isActive else { return }
             self.audioEngine.stop()
         }
 
@@ -1491,9 +1521,13 @@ final class GuideCoordinator: ObservableObject {
                 guard let self, self.isActive else { return }
                 let now = CACurrentMediaTime()
                 if isInterrupted {
+                    let becamePaused = !self.isCameraPausedBySystem
                     self.isCameraPausedBySystem = true
                     self.metrics.recordEvent("camera_paused", detail: reason)
                     self.stateMachine.cameraFps = 0
+                    if becamePaused {
+                        self.liveClient.sendCameraState(paused: true, reason: reason)
+                    }
                     if (now - self.lastCameraPauseWarnedAt) >= 12.0 {
                         self.lastCameraPauseWarnedAt = now
                         self.audioEngine.preemptCloudAudioImmediately()
@@ -1504,8 +1538,10 @@ final class GuideCoordinator: ObservableObject {
                     let wasPaused = self.isCameraPausedBySystem
                     self.isCameraPausedBySystem = false
                     self.shared.markCameraFrameArrived(now: now)
+                    self.audioEngine.ensureRunning(reason: "camera_interruption_ended")
                     self.metrics.recordEvent("camera_resumed", detail: reason)
                     if wasPaused {
+                        self.liveClient.sendCameraState(paused: false, reason: reason)
                         self.audioEngine.speakLocal("Kameran är aktiv igen.", urgent: false)
                     }
                 }
@@ -1519,6 +1555,8 @@ final class GuideCoordinator: ObservableObject {
                 DispatchQueue.main.async {
                     guard self.isActive, self.isCameraPausedBySystem else { return }
                     self.isCameraPausedBySystem = false
+                    self.audioEngine.ensureRunning(reason: "camera_frames_resumed")
+                    self.liveClient.sendCameraState(paused: false, reason: "frames_flowing")
                     self.metrics.recordEvent("camera_resumed", detail: "frames_flowing")
                     self.audioEngine.speakLocal("Kameran är aktiv igen.", urgent: false)
                 }
@@ -1700,7 +1738,7 @@ final class GuideCoordinator: ObservableObject {
 
     private func scheduleNewRoomPrompt() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { [weak self] in
-            guard let self, self.isActive, self.liveClient.isLiveReady else { return }
+            guard let self, self.isActive, !self.isCameraPausedBySystem, self.liveClient.isLiveReady else { return }
             let now = CACurrentMediaTime()
             let snap = self.shared.snapshotForPrompt(now: now)
             guard snap.sessionAgeSec >= 5.0,
@@ -1713,7 +1751,7 @@ final class GuideCoordinator: ObservableObject {
             // Capture a fresh post-doorway 768px JPEG (runLocalVision=false so Neural Engine stays 100% dedicated to YOLO11s!)
             self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.66, runLocalVision: false) { [weak self] hiJpeg, _ in
                 DispatchQueue.main.async {
-                    guard let self, self.isActive, self.liveClient.isLiveReady else { return }
+                    guard let self, self.isActive, !self.isCameraPausedBySystem, self.liveClient.isLiveReady else { return }
                     let sendTime = CACurrentMediaTime()
                     let freshSnap = self.shared.snapshotForPrompt(now: sendTime)
                     guard !freshSnap.localLocked,
@@ -1745,7 +1783,7 @@ final class GuideCoordinator: ObservableObject {
 
     private func scheduleTurnViewPrompt() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.50) { [weak self] in
-            guard let self, self.isActive, self.liveClient.isLiveReady else { return }
+            guard let self, self.isActive, !self.isCameraPausedBySystem, self.liveClient.isLiveReady else { return }
             let now = CACurrentMediaTime()
             let snap = self.shared.snapshotForPrompt(now: now)
             guard snap.sessionAgeSec >= 4.5,
@@ -1757,7 +1795,7 @@ final class GuideCoordinator: ObservableObject {
 
             self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.66, runLocalVision: false) { [weak self] hiJpeg, _ in
                 DispatchQueue.main.async {
-                    guard let self, self.isActive, self.liveClient.isLiveReady else { return }
+                    guard let self, self.isActive, !self.isCameraPausedBySystem, self.liveClient.isLiveReady else { return }
                     let sendTime = CACurrentMediaTime()
                     let freshSnap = self.shared.snapshotForPrompt(now: sendTime)
                     guard !freshSnap.localLocked,
@@ -1788,7 +1826,7 @@ final class GuideCoordinator: ObservableObject {
 
     private func scheduleAimExplorePrompt() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
-            guard let self, self.isActive, self.liveClient.isLiveReady else { return }
+            guard let self, self.isActive, !self.isCameraPausedBySystem, self.liveClient.isLiveReady else { return }
             let now = CACurrentMediaTime()
             let snap = self.shared.snapshotForPrompt(now: now)
             guard snap.sessionAgeSec >= 4.5,
@@ -1890,7 +1928,7 @@ final class GuideCoordinator: ObservableObject {
     }
 
     private func maybeSendWalkAheadPrompt() {
-        guard isActive, liveClient.isLiveReady, !audioEngine.isCloudAudioPlaying, !audioEngine.isLocalAudioPlaying else { return }
+        guard isActive, !isCameraPausedBySystem, liveClient.isLiveReady, !audioEngine.isCloudAudioPlaying, !audioEngine.isLocalAudioPlaying else { return }
         let motion = controlLayer.currentMotionEstimate()
         guard motion.state == .walking, motion.walkingSpeedMps >= 0.24, motion.isCameraAimedForward else { return }
 
@@ -2011,9 +2049,22 @@ final class GuideCoordinator: ObservableObject {
                 if self.isActive && self.stateMachine.state != .loading {
                     let now = CACurrentMediaTime()
                     let frameStaleSec = self.shared.secondsSinceLastCameraFrame(now: now)
-                    if frameStaleSec >= 3.5 {
+                    // 0. Silent foreground self-heal at 1.6s before ever raising a camera alarm!
+                    if frameStaleSec >= 1.6 &&
+                        UIApplication.shared.applicationState == .active &&
+                        (now - self.lastAutoCameraHealAt) >= 3.0
+                    {
+                        self.lastAutoCameraHealAt = now
+                        self.metrics.recordEvent("camera_auto_heal", detail: String(format: "stale=%.1fs", frameStaleSec))
+                        self.cameraSession.forceResumeCapture()
+                    }
+                    if frameStaleSec >= 4.2 {
+                        let becamePaused = !self.isCameraPausedBySystem
                         self.isCameraPausedBySystem = true
                         self.stateMachine.cameraFps = 0
+                        if becamePaused {
+                            self.liveClient.sendCameraState(paused: true, reason: "watchdog_stale")
+                        }
                         if (now - self.lastCameraPauseWarnedAt) >= 18.0 {
                             self.lastCameraPauseWarnedAt = now
                             self.metrics.recordEvent("camera_watchdog", detail: String(format: "stale=%.1fs", frameStaleSec))

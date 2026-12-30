@@ -234,6 +234,10 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
         videoQueue.async { [weak self] in
             guard let self else { return }
             if self.isRunning {
+                if !self.captureSession.isRunning {
+                    self.captureSession.startRunning()
+                }
+                self.startMotionUpdates()
                 completion(.success(()))
                 return
             }
@@ -249,7 +253,9 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
                 self.worstFrameMsWindow = 0
                 self.lastLiveJpegDispatchTime = 0
                 self.setTorchFlag(false)
-                self.captureSession.startRunning()
+                if !self.captureSession.isRunning {
+                    self.captureSession.startRunning()
+                }
                 self.startMotionUpdates()
                 self.isRunning = true
                 completion(.success(()))
@@ -269,8 +275,10 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
                 }
             }
             self.setTorchFlag(false)
-            if self.isRunning {
-                self.captureSession.stopRunning()
+            if self.isRunning || self.captureSession.isRunning {
+                if self.captureSession.isRunning {
+                    self.captureSession.stopRunning()
+                }
                 self.motionManager.stopDeviceMotionUpdates()
                 self.isRunning = false
             }
@@ -285,8 +293,28 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
     /// Ensures the capture session is actively running after returning to foreground / unlocking screen.
     func resumeIfNeeded() {
         videoQueue.async { [weak self] in
-            guard let self, self.isRunning, !self.captureSession.isRunning else { return }
+            guard let self, self.isRunning else { return }
+            if !self.captureSession.isRunning {
+                self.captureSession.startRunning()
+            }
+            if !self.motionManager.isDeviceMotionActive {
+                self.startMotionUpdates()
+            }
+        }
+    }
+
+    /// Self-heals a stalled foreground AVCaptureSession (e.g. after rapid Start/Stop/Start or iOS unlock transition)
+    /// without touching hardware if iOS genuinely holds a background/lock-screen camera interruption.
+    func forceResumeCapture() {
+        videoQueue.async { [weak self] in
+            guard let self, self.isRunning, !self.captureSession.isInterrupted else { return }
+            if self.captureSession.isRunning {
+                self.captureSession.stopRunning()
+            }
             self.captureSession.startRunning()
+            if !self.motionManager.isDeviceMotionActive {
+                self.startMotionUpdates()
+            }
         }
     }
 

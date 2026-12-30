@@ -241,7 +241,7 @@ jobs:
                     "version": "${VERSION}",
                     "buildVersion": "${BUILD_VER}",
                     "date": "${RELEASE_DATE}",
-                    "localizedDescription": "Ellen — Din visuella ledsagare (ny exklusiv skrivbordsikon, dov Apple Pay-startklang, sval dedikerad Neural Engine 28–30 FPS, 360° 3D-gyro med sidolutning, förstärkt källar-ekospärr vid 85–100 % volym, automatisk mörkerlampa och OLED-skärmdämpning).",
+                    "localizedDescription": "Ellen — Din visuella ledsagare (Bygge 28: automatisk kameraväckning vid upplåsning, 20s OLED-ficklås mot feltryck, ärligt fickläge när skärmen är låst, frigjord 28–30 FPS lokal säkerhetsvakt utan GPU-kö samt förvärmd lokal varningsröst).",
                     "downloadURL": "${IPA_URL}",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"

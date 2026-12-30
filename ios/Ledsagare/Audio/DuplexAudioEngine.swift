@@ -137,6 +137,9 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
 
     /// Synthesizer used to render Swedish speech into PCM buffers played directly inside AVAudioEngine (AEC-aware).
     private var bufferSynthesizer = AVSpeechSynthesizer()
+    /// Silent background prewarm synthesizer so iOS maps Alva's Swedish voice tables into RAM before the first real alert.
+    private var prewarmSynthesizer: AVSpeechSynthesizer?
+    private var didPrewarmSwedishVoice = false
     /// Fallback synthesizer sharing our active loudspeaker AVAudioSession (ignores hardware silent switch).
     private let directSynthesizer = AVSpeechSynthesizer()
 
@@ -200,6 +203,44 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         applePayRigidHaptic.prepare()
         softLookupHaptic.prepare()
         installObserversIfNeeded()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.prewarmLocalSwedishVoiceIfNeeded()
+        }
+    }
+
+    /// Silently synthesizes a 1-letter buffer off-speaker once per app launch so the very first real "Stanna!" renders in <25 ms without cold-start fallback.
+    private func prewarmLocalSwedishVoiceIfNeeded() {
+        guard !didPrewarmSwedishVoice else { return }
+        didPrewarmSwedishVoice = true
+        let warmSynth = AVSpeechSynthesizer()
+        self.prewarmSynthesizer = warmSynth
+        let utt = AVSpeechUtterance(string: "a")
+        utt.voice = selectBestSwedishVoice().voice
+        utt.volume = 0.0
+        utt.rate = 0.54
+        utt.prefersAssistiveTechnologySettings = false
+        warmSynth.write(utt) { [weak self] buf in
+            if let pcm = buf as? AVAudioPCMBuffer, pcm.frameLength == 0 {
+                DispatchQueue.main.async {
+                    self?.prewarmSynthesizer = nil
+                }
+            }
+        }
+    }
+
+    /// Explicitly wakes AVAudioSession + AVAudioEngine when returning from iOS screen lock or interruption.
+    func ensureRunning(reason: String = "foreground_wake") {
+        engineQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let running = self.isRunning
+            let connected = self.isGraphConnected
+            self.stateLock.unlock()
+            guard running else { return }
+            if !self.audioEngine.isRunning || !connected {
+                self.recoverEngineLocked(reason: reason)
+            }
+        }
     }
 
     deinit {
@@ -612,16 +653,17 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                 return
             }
 
-            // Tight 300 ms urgent fallback so an acute stop phrase NEVER waits 850 ms if write() hesitates!
+            // Tight 300 ms urgent fallback so an acute stop phrase NEVER waits 850 ms if write() hesitates or engine is suspended by screen lock!
             let timeoutSec: TimeInterval = urgent ? 0.30 : 0.60
             var totalFramesScheduled: Int = 0
+            var actualEngineFramesPlayed: Int = 0
             var maxSrcPeak: Float = 0
             var maxOutPeak: Float = 0
             var didReportStart = false
             var didFallback = false
 
             self.speechQueue.asyncAfter(deadline: .now() + timeoutSec) { [weak self] in
-                guard let self, self.speechGeneration == gen, totalFramesScheduled == 0, !didFallback else { return }
+                guard let self, self.speechGeneration == gen, actualEngineFramesPlayed == 0, !didFallback else { return }
                 didFallback = true
                 self.onAudioDiagnostic?("speech_fallback_timeout", "v=\(voiceLabel) txt=\(text.prefix(24))")
                 DispatchQueue.main.async {
@@ -637,11 +679,11 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                         guard self.speechGeneration == gen, !didFallback else { return }
                         self.onAudioDiagnostic?(
                             "speech_pcm_done",
-                            "fr=\(totalFramesScheduled) sPk=\(String(format: "%.3f", maxSrcPeak)) oPk=\(String(format: "%.3f", maxOutPeak)) eng=\(self.audioEngine.isRunning)"
+                            "fr=\(totalFramesScheduled) played=\(actualEngineFramesPlayed) sPk=\(String(format: "%.3f", maxSrcPeak)) oPk=\(String(format: "%.3f", maxOutPeak)) eng=\(self.audioEngine.isRunning)"
                         )
-                        if totalFramesScheduled == 0 || maxSrcPeak < 0.002 {
+                        if totalFramesScheduled == 0 || actualEngineFramesPlayed == 0 || maxSrcPeak < 0.002 {
                             didFallback = true
-                            self.onAudioDiagnostic?("speech_pcm_silent", "sPk=\(String(format: "%.4f", maxSrcPeak)) v=\(voiceLabel)")
+                            self.onAudioDiagnostic?("speech_pcm_silent", "sPk=\(String(format: "%.4f", maxSrcPeak)) played=\(actualEngineFramesPlayed) v=\(voiceLabel)")
                             DispatchQueue.main.async {
                                 self.speakDirectFallback(text: text, urgent: urgent)
                             }
@@ -676,12 +718,11 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                         self.stateLock.lock()
                         let ok = self.isRunning && self.isGraphConnected && resampled.buffer.format == self.renderFormat
                         self.stateLock.unlock()
-                        guard ok else { return }
                         if !self.audioEngine.isRunning {
                             self.recoverEngineLocked(reason: "speech_chunk_stopped")
                         }
                         self.stateLock.lock()
-                        let canSchedule = self.isRunning && self.isGraphConnected && resampled.buffer.format == self.renderFormat
+                        let canSchedule = (ok || self.isGraphConnected) && self.isRunning && resampled.buffer.format == self.renderFormat
                         self.stateLock.unlock()
                         guard canSchedule, self.audioEngine.isRunning else { return }
                         self.speechPlayerNode.pan = clampedPan
@@ -689,6 +730,10 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
                             self.speechPlayerNode.play()
                         }
                         self.speechPlayerNode.scheduleBuffer(resampled.buffer, at: nil, options: [], completionHandler: nil)
+                        let framesNow = Int(resampled.buffer.frameLength)
+                        self.speechQueue.async {
+                            actualEngineFramesPlayed += framesNow
+                        }
                     }
                 }
             }
@@ -1040,6 +1085,7 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func speakDirectFallback(text: String, urgent: Bool) {
+        try? AVAudioSession.sharedInstance().setActive(true, options: [])
         let (utterance, _) = makeSwedishUtterance(text: text, urgent: urgent)
         directDidStartCurrent = false
         if directSynthesizer.isSpeaking {

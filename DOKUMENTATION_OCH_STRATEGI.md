@@ -38,7 +38,9 @@ Utifrån 18-minuterspromenaden i mörk betongkällare och upplysta rum är följ
 - **Diskret 36 ms träknäpp vid uppslagning:** Bekräftar direkt att Ellen hörde frågan när hon hämtar exakt GPS-adress, väder, nyheter eller finstilt förpackningstext.
 - **Förstärkt källar-ekospärr vid 85–100 % högtalarvolym:** Rensar betongeko ur 0,6-sekunders förbufferten i 1,15 sekunder efter avslutat tal, kräver 2 sammanhängande röstblock på inbyggd högtalare (utan att klippa första stavelsen, och med omedelbar 1-blocks full-duplex på hörlurar/glasögon) samt filtrerar fördröjda ekon på serversidan upp till 22 sekunder.
 - **Hårdvaru-ISO mörkerlampa:** Läser kamerasensorns verkliga ISO och slutartid (tänder mjukt kameralampan efter 2 sekunder i beckmörker och släcker den i upplysta rum).
-- **20-sekunders automatisk OLED-skärmdämpning + Sval-vila:** Sänker skärmens strömförbrukning med ~90 % på OLED under promenad (vaknar direkt vid beröring), växlar ner GPS- och bildfrekvens vid stillastående tystnad och roterar tyst molnlänken vid ~4 minuter i en tyst paus.
+- **20-sekunders OLED-ficklås ("Ficklås") + Sval-vila:** Sänker skärmens strömförbrukning med ~90 % på OLED under promenad och spärrar oavsiktliga enkeltryck i handen eller fickan (vaknar med haptiskt klick vid dubbeltryck, medan tvåfingers-dubbeltryck för röststyrning alltid fungerar direkt).
+- **Sömlös kameraväckning & ärligt fickläge vid låst iPhone-skärm:** Om iOS fysiskt pausar kameran när skärmen låses informeras Ellen i realtid så att hon fungerar som ärlig röstassistent i fickan (adress, väder, nyheter, frågor) utan att gissa på gamla bilder, och väcker kamera + ljudmotor automatiskt samma ögonblick skärmen låses upp.
+- **Noll GPU-kö för lokal säkerhetsvakt (28–30 FPS) & förvärmd varningsröst:** CPU-SIMD (`Accelerate`/`vImage`) skalar och roterar kamerabilden på ~0,3 ms utan att köa bakom 3D-djupmodellen på GPU:n, och den lokala svenska varningsrösten förvärms tyst vid appstart så att första varningen alltid uttalas direkt utan kallstartsfördröjning.
 
 ---
 
