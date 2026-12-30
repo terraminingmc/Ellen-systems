@@ -14,15 +14,24 @@
       "bundleIdentifier": "se.ledsagare.app",
       "developerName": "Ellen Systems",
       "subtitle": "Din visuella ledsagare — seende röst, 3D-gyro, lokal säkerhetsvakt och full AI-assistent.",
-      "localizedDescription": "Ellen är din visuella ledsagare för iPhone med 28–30 FPS lokal säkerhetsvakt på Neural Engine, 16-strålars 3D-käpp, 360° 3D-gyro, dov Apple Pay-startklang, automatisk mörkerlampa, OLED-skärmdämpning och full röstassistent med GPS-adress, väder och nyheter.",
+      "localizedDescription": "Ellen är din visuella ledsagare för iPhone med 28–30 FPS lokal säkerhetsvakt på Neural Engine, 16-strålars 3D-käpp, 360° 3D-gyro, dov Apple Pay-startklang, smart objektsökning, naturligt tre-stegs textöga, OLED-skärmdämpning och full röstassistent med GPS-adress, väder och nyheter.",
       "iconURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/main/public/pwa-512x512.png",
       "tintColor": "#1DD56E",
       "versions": [
         {
+          "version": "0.6.5",
+          "buildVersion": "30",
+          "date": "2026-12-30T15:03:09Z",
+          "localizedDescription": "Ellen 0.6.5 — Din visuella ledsagare (Bygge 30: rak sökning efter tappade saker, bestick, kläder, nycklar, handtag och hissknappar + utökat visuellt minne, naturlig tre-stegs textläsning med överblick vid långa brev/tidningar, rappare röstsvar under gång med 100 % intakt ekoskydd samt svalare telefon utan automatisk ficklampa).",
+          "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.5.ipa",
+          "size": 80922523,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "0.6.4",
           "buildVersion": "29",
-          "date": "2026-12-30T11:07:35Z",
-          "localizedDescription": "Ellen 0.6.4 — Din visuella ledsagare (Bygge 29: smart lågbatteri- och värmeskydd för 28–30 FPS kameravakt + röstnotis vid 10 % och 5 % batteri, lugn bakgrundsförnyelse utan klippta ord, total tystning av fördröjda ekosvansar, tydligare diktion, ficklås och skärmlåsväckning).",
+          "date": "2026-12-30T11:25:00Z",
+          "localizedDescription": "Låst sparad guldversion: Ellen 0.6.4 (Bygge 29 — fälttestad 8 min inne och ute med stabil 3D-djup-GPU, noll själv-ekon och sömlös linjeförnyelse).",
           "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.4.ipa",
           "size": 80923680,
           "minOSVersion": "16.0"
@@ -31,7 +40,7 @@
           "version": "0.6.3",
           "buildVersion": "28",
           "date": "2026-12-30T10:02:34Z",
-          "localizedDescription": "Låst sparad bästa guldversion: Ellen 0.6.3 (Bygge 28 — Din visuella ledsagare).",
+          "localizedDescription": "Låst sparad guldversion: Ellen 0.6.3 (Bygge 28 — Din visuella ledsagare).",
           "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.3.ipa",
           "size": 80922180,
           "minOSVersion": "16.0"
