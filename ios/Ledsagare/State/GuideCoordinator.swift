@@ -31,6 +31,8 @@ private final class CrossLayerSyncState {
     private var micGateOpen = false
     private var micLastVoiceAt: Double = 0
     private var lastUserVoiceEndedAt: Double = 0
+    private var activeTurnIsUserReply = false
+    private var lastUserQuestionAnsweredAt: Double = 0
     private var micBargeInStreak = 0
     private var micPostCloudOpenStreak = 0
     private var micAwaitingReplyStreak = 0
@@ -62,6 +64,8 @@ private final class CrossLayerSyncState {
         micGateOpen = false
         micLastVoiceAt = 0
         lastUserVoiceEndedAt = 0
+        activeTurnIsUserReply = false
+        lastUserQuestionAnsweredAt = 0
         micBargeInStreak = 0
         micPostCloudOpenStreak = 0
         micAwaitingReplyStreak = 0
@@ -83,6 +87,8 @@ private final class CrossLayerSyncState {
         isUserStationary = true
         micGateOpen = false
         lastUserVoiceEndedAt = 0
+        activeTurnIsUserReply = false
+        lastUserQuestionAnsweredAt = 0
         micBargeInStreak = 0
         micPostCloudOpenStreak = 0
         micAwaitingReplyStreak = 0
@@ -103,7 +109,8 @@ private final class CrossLayerSyncState {
         micGateOpen ||
             now < forcedDictationUntil ||
             (micLastVoiceAt > 0 && (now - micLastVoiceAt) < 1.50) ||
-            (lastUserVoiceEndedAt > 0 && (now - lastUserVoiceEndedAt) < 6.0)
+            (lastUserVoiceEndedAt > 0 && (now - lastUserVoiceEndedAt) < 6.0) ||
+            (lastUserQuestionAnsweredAt > 0 && (now - lastUserQuestionAnsweredAt) < 5.5)
     }
 
     func isUserActivelySpeakingQuestion(now: Double = CACurrentMediaTime()) -> Bool {
@@ -118,6 +125,8 @@ private final class CrossLayerSyncState {
         lastStopEventAt = now
         awaitingCloudReplyUntil = 0
         lastUserVoiceEndedAt = 0
+        activeTurnIsUserReply = false
+        lastUserQuestionAnsweredAt = 0
         cloudTurnSpeakingActive = false
         stopAfterPromptGeneration &+= 1
         cloudTurnTranscript = ""
@@ -214,6 +223,10 @@ private final class CrossLayerSyncState {
         defer { lock.unlock() }
         awaitingCloudReplyUntil = 0
         lastUserVoiceEndedAt = 0
+        if activeTurnIsUserReply {
+            lastUserQuestionAnsweredAt = now
+            activeTurnIsUserReply = false
+        }
         cloudTurnSpeakingActive = false
         lastCloudTurnEndedAt = now
         let result = cloudTurnTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -224,6 +237,7 @@ private final class CrossLayerSyncState {
     func clearCloudTranscript(now: Double = CACurrentMediaTime()) {
         lock.lock()
         awaitingCloudReplyUntil = 0
+        activeTurnIsUserReply = false
         cloudTurnSpeakingActive = false
         lastCloudTurnEndedAt = now
         cloudTurnTranscript = ""
@@ -292,6 +306,7 @@ private final class CrossLayerSyncState {
             micPreRollChunks.removeAll(keepingCapacity: true)
             if wasOpen {
                 lastUserVoiceEndedAt = now
+                activeTurnIsUserReply = true
                 return .sendStreamEnd
             }
             return .ignore
@@ -306,13 +321,15 @@ private final class CrossLayerSyncState {
             }
             if rms >= 0.011 {
                 forcedDictationHeardVoice = true
+                activeTurnIsUserReply = true
                 micLastVoiceAt = now
             }
-            if forcedDictationHeardVoice && (now - micLastVoiceAt) >= 0.50 {
+            if forcedDictationHeardVoice && (now - micLastVoiceAt) >= 0.34 {
                 micGateOpen = false
                 forcedDictationUntil = 0
                 forcedDictationHeardVoice = false
                 lastUserVoiceEndedAt = now
+                activeTurnIsUserReply = true
                 micPreRollChunks.removeAll(keepingCapacity: true)
                 return .sendStreamEnd
             }
@@ -337,6 +354,7 @@ private final class CrossLayerSyncState {
                 pushPreRollLocked(pcmChunk)
                 if micBargeInStreak >= requiredChunks {
                     micGateOpen = true
+                    activeTurnIsUserReply = true
                     micLastVoiceAt = now
                     micBargeInStreak = 0
                     cloudTurnSpeakingActive = false
@@ -374,6 +392,7 @@ private final class CrossLayerSyncState {
                     micPostCloudOpenStreak = 0
                     awaitingCloudReplyUntil = 0
                     micGateOpen = true
+                    activeTurnIsUserReply = true
                     micLastVoiceAt = now
                     let chunks = drainPreRollLocked()
                     let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 0.85
@@ -405,6 +424,7 @@ private final class CrossLayerSyncState {
                     micAwaitingReplyStreak = 0
                     awaitingCloudReplyUntil = 0
                     micGateOpen = true
+                    activeTurnIsUserReply = true
                     micLastVoiceAt = now
                     let chunks = drainPreRollLocked()
                     let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 0.85
@@ -427,6 +447,7 @@ private final class CrossLayerSyncState {
             if rms >= 0.014 {
                 let openingNow = !micGateOpen
                 micGateOpen = true
+                activeTurnIsUserReply = true
                 micNormalOpenStreak = 0
                 micLastVoiceAt = now
                 if openingNow {
@@ -451,6 +472,7 @@ private final class CrossLayerSyncState {
                 if micNormalOpenStreak >= 2 {
                     micNormalOpenStreak = 0
                     micGateOpen = true
+                    activeTurnIsUserReply = true
                     micLastVoiceAt = now
                     let chunks = drainPreRollLocked()
                     let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 0.85
@@ -464,12 +486,13 @@ private final class CrossLayerSyncState {
         }
 
         if micGateOpen {
-            if (now - micLastVoiceAt) <= 0.44 {
+            if (now - micLastVoiceAt) <= 0.30 {
                 return .sendAudio([pcmChunk])
             } else {
                 micGateOpen = false
                 micNormalOpenStreak = 0
                 lastUserVoiceEndedAt = now
+                activeTurnIsUserReply = true
                 micPreRollChunks.removeAll(keepingCapacity: true)
                 return .sendStreamEnd
             }
@@ -517,6 +540,7 @@ private final class CrossLayerSyncState {
         if clearLocalLock {
             localAlertLockUntil = 0
         }
+        activeTurnIsUserReply = false
         lastCloudPromptSentAt = now
         awaitingCloudReplyUntil = now + 5.5
         if isWalkAhead {
@@ -1052,8 +1076,8 @@ final class GuideCoordinator: ObservableObject {
                 speedMps: mot.walkingSpeedMps,
                 motionState: mot.state.rawValue
             )
-            // Capture ONE crisp 896px JPEG with runLocalVision=false so YOLO11s retains 100% Neural Engine priority!
-            cam.captureSnapshot(maxDim: 896.0, quality: 0.68, runLocalVision: false) { hiJpeg, _ in
+            // Capture ONE fast, crisp 768px JPEG with runLocalVision=false so voice answers begin faster & YOLO11s retains 100% Neural Engine priority!
+            cam.captureSnapshot(maxDim: 768.0, quality: 0.64, runLocalVision: false) { hiJpeg, _ in
                 if let hiJpeg {
                     live.sendVideoFrame(hiJpeg, force: true)
                 }
@@ -1153,10 +1177,10 @@ final class GuideCoordinator: ObservableObject {
             self?.locationProvider.requestImmediateFix()
         }
 
-        // Strict on-demand Apple Vision fine-print OCR + barcode scan ONLY when Ellen invokes `get_local_detail_reading`!
+        // Strict on-demand 1024px Apple Vision fine-print OCR + barcode + small-object detail scan ONLY when Ellen invokes `get_local_detail_reading`!
         liveClient.onRequestLocalDetail = { [weak self] in
             guard let self else { return }
-            self.cameraSession.captureSnapshot(maxDim: 1024.0, quality: 0.72, runLocalVision: true) { hiJpeg, vision in
+            self.cameraSession.captureSnapshot(maxDim: 1024.0, quality: 0.74, runLocalVision: true) { hiJpeg, vision in
                 if let hiJpeg {
                     live.sendVideoFrame(hiJpeg, force: true)
                 }
@@ -1700,27 +1724,7 @@ final class GuideCoordinator: ObservableObject {
                 }
             }
 
-            if let torchWant = decision.torchRequest {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.isActive, self.manualTorchOverride == nil else { return }
-                    if torchWant && !self.autoTorchActive {
-                        self.autoTorchActive = true
-                        self.cameraSession.setTorch(enabled: true, level: 0.35) { [weak self] ok in
-                            guard let self, ok else { return }
-                            DispatchQueue.main.async {
-                                self.metrics.recordEvent("auto_torch", detail: "on_dark_room")
-                                if !self.stateMachine.isLocalWarningLocked && !self.audioEngine.isCloudAudioPlaying {
-                                    self.audioEngine.speakLocal("Mörkt rum, tänder lampan.", urgent: false)
-                                }
-                            }
-                        }
-                    } else if !torchWant && self.autoTorchActive {
-                        self.autoTorchActive = false
-                        self.cameraSession.setTorch(enabled: false)
-                        self.metrics.recordEvent("auto_torch", detail: "off_bright_room")
-                    }
-                }
-            }
+            // v0.6.5: Automatic flashlight disabled — rear torch ONLY turns on when the user explicitly requests it by voice ("Tänd lampan").
 
             if decision.didPassDoorway && !decision.shouldSpeakNow {
                 DispatchQueue.main.async {
@@ -2101,42 +2105,7 @@ final class GuideCoordinator: ObservableObject {
                         )
                     }
 
-                    // 3. Hardware ISO + shutter low-light auto-torch (catches dark basement rooms despite auto-exposure brightening!)
-                    if !self.isCameraPausedBySystem && self.manualTorchOverride == nil {
-                        switch self.cameraSession.sampleHardwareLightingState() {
-                        case .dark:
-                            self.hwDarkSecondsStreak += 1
-                            self.hwBrightSecondsStreak = 0
-                            if self.hwDarkSecondsStreak >= 2 && !self.autoTorchActive {
-                                self.autoTorchActive = true
-                                self.hwDarkSecondsStreak = 0
-                                self.cameraSession.setTorch(enabled: true, level: 0.35) { [weak self] ok in
-                                    guard let self, ok else { return }
-                                    DispatchQueue.main.async {
-                                        self.metrics.recordEvent("auto_torch", detail: "on_hw_iso_dark")
-                                        if !self.stateMachine.isLocalWarningLocked &&
-                                            !self.audioEngine.isCloudAudioPlaying &&
-                                            !self.shared.isUserActivelySpeakingQuestion()
-                                        {
-                                            self.audioEngine.speakLocal("Mörkt rum, tänder lampan.", urgent: false)
-                                        }
-                                    }
-                                }
-                            }
-                        case .bright:
-                            self.hwBrightSecondsStreak += 1
-                            self.hwDarkSecondsStreak = 0
-                            if self.hwBrightSecondsStreak >= 4 && self.autoTorchActive {
-                                self.autoTorchActive = false
-                                self.hwBrightSecondsStreak = 0
-                                self.cameraSession.setTorch(enabled: false)
-                                self.metrics.recordEvent("auto_torch", detail: "off_hw_iso_bright")
-                            }
-                        case .normal:
-                            self.hwDarkSecondsStreak = 0
-                            self.hwBrightSecondsStreak = 0
-                        }
-                    }
+                    // 3. v0.6.5: Automatic hardware-ISO flashlight intentionally disabled so the rear LED never turns on uninvited in living rooms or restaurants (and keeps iPhone 13 mini cool!).
 
                     // 3b. Low-battery GPU-depth power saver + calm spoken 10% / 5% battery warnings
                     let batLevel = UIDevice.current.batteryLevel

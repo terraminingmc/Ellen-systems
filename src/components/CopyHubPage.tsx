@@ -1,11 +1,17 @@
-import { Check, Copy, RotateCcw } from "lucide-react";
-import { useState } from "react";
+import { Check, Copy, Layers, RotateCcw } from "lucide-react";
+import { useEffect, useState } from "react";
 
-const LATEST_IPA_URL =
+const DEFAULT_LATEST_IPA_URL =
+  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.5.ipa";
+
+const ALTLOAD_SOURCE_URL =
+  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/apps.json";
+
+const ROLLBACK_064_IPA_URL =
+  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.4.ipa";
+
+const ROLLBACK_063_IPA_URL =
   "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.3.ipa";
-
-const ROLLBACK_IPA_URL =
-  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.1.ipa";
 
 function fallbackCopy(text: string): boolean {
   const textarea = document.createElement("textarea");
@@ -52,23 +58,52 @@ function speakStatus(message: string) {
 }
 
 export function CopyHubPage() {
-  const [copiedSlot, setCopiedSlot] = useState<"latest" | "rollback" | null>(null);
+  const [latestIpaUrl, setLatestIpaUrl] = useState<string>(DEFAULT_LATEST_IPA_URL);
+  const [copiedSlot, setCopiedSlot] = useState<"latest" | "source" | "rollback064" | "rollback063" | null>(null);
   const [confirmingRollback, setConfirmingRollback] = useState(false);
   const [iconFailed, setIconFailed] = useState(false);
 
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/ios/apps.json", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        const topUrl = data?.apps?.[0]?.versions?.[0]?.downloadURL;
+        if (typeof topUrl === "string" && topUrl.startsWith("https://") && topUrl.endsWith(".ipa")) {
+          setLatestIpaUrl(topUrl);
+        }
+      })
+      .catch(() => {
+        // Keep DEFAULT_LATEST_IPA_URL
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const handleCopyLatestIpa = async () => {
     setConfirmingRollback(false);
-    const ok = await copyTextReliably(LATEST_IPA_URL);
+    const ok = await copyTextReliably(latestIpaUrl);
     if (ok) {
       setCopiedSlot("latest");
-      speakStatus("Klart! Länken till Ellen är kopierad till urklipp.");
+      speakStatus("Klart! IPA-länken till Ellen är kopierad till urklipp.");
+    }
+  };
+
+  const handleCopySourceUrl = async () => {
+    setConfirmingRollback(false);
+    const ok = await copyTextReliably(ALTLOAD_SOURCE_URL);
+    if (ok) {
+      setCopiedSlot("source");
+      speakStatus("Klart! Source-länken är kopierad. Öppna Sources i AltLoad och klistra in.");
     }
   };
 
   const handleAskRollbackConfirmation = () => {
     setConfirmingRollback(true);
     speakStatus(
-      "Säkerhetskontroll. Vill du kopiera den låsta sparade reservversionen? Välj Ja bekräfta återställning, eller Avbryt."
+      "Säkerhetskontroll. Välj vilken låst sparad reservversion du vill kopiera: 0.6.4 eller 0.6.3, eller välj Avbryt."
     );
   };
 
@@ -77,24 +112,29 @@ export function CopyHubPage() {
     speakStatus("Återställning avbruten. Ingen reservlänk kopierades.");
   };
 
-  const handleConfirmCopyRollbackIpa = async () => {
-    const ok = await copyTextReliably(ROLLBACK_IPA_URL);
+  const handleConfirmCopyRollbackIpa = async (version: "0.6.4" | "0.6.3") => {
+    const url = version === "0.6.4" ? ROLLBACK_064_IPA_URL : ROLLBACK_063_IPA_URL;
+    const ok = await copyTextReliably(url);
     setConfirmingRollback(false);
     if (ok) {
-      setCopiedSlot("rollback");
+      setCopiedSlot(version === "0.6.4" ? "rollback064" : "rollback063");
       speakStatus(
-        "Bekräftat! Återställningslänken till den sparade reservversionen är nu kopierad till urklipp."
+        `Bekräftat! Återställningslänken till sparade reservversionen ${version} är nu kopierad till urklipp.`
       );
     }
   };
 
   const statusText = confirmingRollback
-    ? "Säkerhetskontroll: ingen länk har kopierats än. Bekräfta nedan om du vill kopiera den sparade reservversionen, eller välj Avbryt."
+    ? "Säkerhetskontroll: ingen länk har kopierats än. Välj sparad reservversion 0.6.4 eller 0.6.3 nedan, eller välj Avbryt."
     : copiedSlot === "latest"
-      ? "Länken till Ellen ligger nu i ditt urklipp — öppna AltLoad och klistra in."
-      : copiedSlot === "rollback"
-        ? "Återställningslänken till den sparade reservversionen ligger nu i ditt urklipp."
-        : "Kopiera direktlänken till Ellen för iPhone med ett enda tryck.";
+      ? "IPA-länken till Ellen ligger nu i ditt urklipp — öppna AltLoad och klistra in."
+      : copiedSlot === "source"
+        ? "Source-länken till Ellen ligger nu i ditt urklipp — klistra in den under Sources i AltLoad."
+        : copiedSlot === "rollback064"
+          ? "Återställningslänken till sparade reservversionen 0.6.4 ligger nu i ditt urklipp."
+          : copiedSlot === "rollback063"
+            ? "Återställningslänken till sparade reservversionen 0.6.3 ligger nu i ditt urklipp."
+            : "Välj nedan för att kopiera direkt IPA-länk eller Source-länk till AltLoad.";
 
   return (
     <div className="min-h-dvh bg-[#07090D] text-[#F8FAFC] font-['Plus_Jakarta_Sans',sans-serif] flex flex-col relative overflow-hidden">
@@ -180,46 +220,67 @@ export function CopyHubPage() {
 
         {/* Action studio card */}
         <section className="lg:col-span-6 w-full">
-          <div className="rounded-3xl bg-[#0D1117]/90 border border-white/[0.08] p-6 sm:p-8 shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col gap-6">
+          <div className="rounded-3xl bg-[#0D1117]/90 border border-white/[0.08] p-6 sm:p-8 shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col gap-4">
             <p
               role="status"
               aria-live="assertive"
-              className="text-base sm:text-lg font-medium text-slate-200 leading-relaxed"
+              className="text-base sm:text-lg font-medium text-slate-200 leading-relaxed mb-1"
             >
               {statusText}
             </p>
 
-            {/* Single dominant emerald jewel CTA */}
+            {/* Button 1: Direct IPA copy CTA */}
             <button
               type="button"
               onClick={() => void handleCopyLatestIpa()}
-              className="w-full min-h-[72px] px-7 py-5 rounded-full bg-gradient-to-b from-[#25E07A] to-[#16B85F] hover:from-[#32E885] hover:to-[#1AC467] active:scale-[0.985] text-[#04120A] text-lg sm:text-xl font-semibold tracking-tight shadow-[0_12px_32px_rgba(29,213,110,0.25)] border-t border-white/40 flex items-center justify-center gap-3 transition cursor-pointer whitespace-nowrap"
+              className="w-full min-h-[68px] px-6 py-4 rounded-2xl bg-gradient-to-b from-[#25E07A] to-[#16B85F] hover:from-[#32E885] hover:to-[#1AC467] active:scale-[0.985] text-[#04120A] text-lg sm:text-xl font-semibold tracking-tight shadow-[0_12px_32px_rgba(29,213,110,0.25)] border-t border-white/40 flex items-center justify-center gap-3 transition cursor-pointer"
             >
               {copiedSlot === "latest" && !confirmingRollback ? (
                 <>
                   <Check className="w-5 h-5 shrink-0 stroke-[2.5]" aria-hidden="true" />
-                  <span>Länk kopierad till Ellen</span>
+                  <span>IPA-länk kopierad</span>
                 </>
               ) : (
                 <>
                   <Copy className="w-5 h-5 shrink-0 stroke-[2.2]" aria-hidden="true" />
-                  <span>Kopiera länk till Ellen</span>
+                  <span>Kopiera IPA-länk till Ellen</span>
                 </>
               )}
             </button>
 
-            <div className="pt-2 border-t border-white/[0.06]">
+            {/* Button 2: AltLoad Source copy CTA */}
+            <button
+              type="button"
+              onClick={() => void handleCopySourceUrl()}
+              className="w-full min-h-[64px] px-6 py-4 rounded-2xl bg-white/[0.09] hover:bg-white/[0.14] active:scale-[0.985] border border-emerald-400/35 text-white text-base sm:text-lg font-semibold tracking-tight flex items-center justify-center gap-3 transition cursor-pointer"
+            >
+              {copiedSlot === "source" && !confirmingRollback ? (
+                <>
+                  <Check className="w-5 h-5 shrink-0 text-emerald-400 stroke-[2.5]" aria-hidden="true" />
+                  <span>Source-länk kopierad</span>
+                </>
+              ) : (
+                <>
+                  <Layers className="w-5 h-5 shrink-0 text-emerald-400 stroke-[2.2]" aria-hidden="true" />
+                  <span>Kopiera Source-länk till AltLoad</span>
+                </>
+              )}
+            </button>
+
+            <div className="pt-3 mt-1 border-t border-white/[0.06]">
               {!confirmingRollback ? (
                 <button
                   type="button"
                   onClick={handleAskRollbackConfirmation}
-                  className="w-full min-h-[56px] px-5 py-3.5 rounded-full bg-white/[0.04] hover:bg-white/[0.08] active:scale-[0.99] border border-white/10 text-slate-300 text-sm sm:text-base font-medium flex items-center justify-center gap-2.5 transition cursor-pointer whitespace-nowrap"
+                  className="w-full min-h-[54px] px-5 py-3.5 rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] active:scale-[0.99] border border-white/10 text-slate-300 text-sm sm:text-base font-medium flex items-center justify-center gap-2.5 transition cursor-pointer"
                 >
                   <RotateCcw className="w-4 h-4 shrink-0 text-slate-400" aria-hidden="true" />
                   <span>
-                    {copiedSlot === "rollback"
-                      ? "Reservlänk kopierad"
-                      : "Återställ sparad reservversion"}
+                    {copiedSlot === "rollback064"
+                      ? "Reservlänk 0.6.4 kopierad"
+                      : copiedSlot === "rollback063"
+                        ? "Reservlänk 0.6.3 kopierad"
+                        : "Återställ sparad reservversion"}
                   </span>
                 </button>
               ) : (
@@ -229,23 +290,31 @@ export function CopyHubPage() {
                   className="flex flex-col gap-3 pt-1"
                 >
                   <p className="text-sm sm:text-base font-medium text-slate-200">
-                    Vill du kopiera länken till den låsta sparade reservversionen?
+                    Välj vilken låst sparad reservversion du vill kopiera till urklipp:
                   </p>
 
                   <button
                     type="button"
                     onClick={handleCancelRollback}
-                    className="w-full min-h-[54px] px-5 py-3.5 rounded-full bg-white text-[#07090D] text-base font-semibold active:scale-[0.99] transition cursor-pointer whitespace-nowrap"
+                    className="w-full min-h-[54px] px-5 py-3.5 rounded-2xl bg-white text-[#07090D] text-base font-semibold active:scale-[0.99] transition cursor-pointer"
                   >
                     Avbryt återställning
                   </button>
 
                   <button
                     type="button"
-                    onClick={() => void handleConfirmCopyRollbackIpa()}
-                    className="w-full min-h-[54px] px-5 py-3.5 rounded-full bg-white/[0.06] hover:bg-white/[0.11] border border-white/15 text-slate-200 text-base font-medium active:scale-[0.99] transition cursor-pointer whitespace-nowrap"
+                    onClick={() => void handleConfirmCopyRollbackIpa("0.6.4")}
+                    className="w-full min-h-[54px] px-5 py-3.5 rounded-2xl bg-white/[0.08] hover:bg-white/[0.13] border border-emerald-400/30 text-white text-base font-medium active:scale-[0.99] transition cursor-pointer"
                   >
-                    Ja, kopiera sparad reservversion
+                    Kopiera sparad version 0.6.4
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleConfirmCopyRollbackIpa("0.6.3")}
+                    className="w-full min-h-[54px] px-5 py-3.5 rounded-2xl bg-white/[0.05] hover:bg-white/[0.10] border border-white/15 text-slate-200 text-base font-medium active:scale-[0.99] transition cursor-pointer"
+                  >
+                    Kopiera sparad version 0.6.3
                   </button>
                 </div>
               )}

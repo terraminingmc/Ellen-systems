@@ -98,14 +98,14 @@ const SET_FLASHLIGHT_TOOL: FunctionDeclaration = {
 const SET_OBJECT_FINDER_TOOL: FunctionDeclaration = {
   name: "set_object_finder",
   description:
-    "Startar eller stänger av telefonens lokala 30 FPS 3D-ljudfyr i stereo ('Ljudfyr') när användaren ber om hjälp att hitta eller peka på ett föremål eller en fri öppning med handen/kameran (t.ex. 'Hitta min kopp', 'Var är fjärrkontrollen?', 'Hitta en stol', 'Ljudfyr mot öppningen', 'Stäng av ljudfyren'). Bekräfta kort på svenska att ljudfyren är igång och berätta var objektet syns om du ser det.",
+    "Startar eller stänger av telefonens lokala 30 FPS 3D-ljudfyr i stereo ('Ljudfyr') när användaren ber om ljudfyr eller vill peka sig fram till ett stött föremål eller en fri öppning med handen/kameran (t.ex. 'Hitta min kopp', 'Ljudfyr mot gaffeln', 'Hitta dörren / handtaget', 'Ljudfyr mot öppningen', 'Stäng av ljudfyren'). OBS: För föremål som INTE finns i listan (t.ex. strumpa, kalsonger, nycklar, glasögon, hissknapp) ska du INTE starta fel ljudfyr — beskriv i stället föremålets exakta plats direkt med kameran/1024px-närbild! Bekräfta kort på svenska när ljudfyren startas.",
   parameters: {
     type: Type.OBJECT,
     properties: {
       target: {
         type: Type.STRING,
         description:
-          "Mål att söka i 30 FPS: 'cup' (kopp/glas), 'bottle' (flaska), 'bowl' (skål), 'remote' (fjärrkontroll), 'cell phone' (mobil), 'book' (bok), 'chair' (stol), 'couch' (soffa), 'dining table' (bord), 'bed' (säng), 'backpack' (väska/ryggsäck), 'umbrella' (paraply), 'tv' (tv/skärm), 'laptop' (dator), 'refrigerator' (kylskåp), 'sink' (diskho/handfat), 'person' (person), 'open_path' (fri öppning/dörröppning), eller 'off' (stäng av ljudfyren).",
+          "Mål att söka i 30 FPS: 'cup' (kopp/glas), 'bottle' (flaska), 'bowl' (skål), 'fork' (gaffel), 'knife' (kniv), 'spoon' (sked), 'scissors' (sax), 'toothbrush' (tandborste), 'clock' (klocka), 'keyboard' (tangentbord), 'remote' (fjärrkontroll), 'cell phone' (mobil), 'book' (bok), 'chair' (stol), 'couch' (soffa), 'dining table' (bord), 'bed' (säng), 'backpack' (väska/ryggsäck), 'umbrella' (paraply), 'tv' (tv/skärm), 'laptop' (dator), 'refrigerator' (kylskåp), 'sink' (diskho/handfat), 'door' (dörr), 'door handle' (dörrhandtag), 'stairs' (trappa), 'person' (person), 'open_path' (fri öppning/dörröppning), eller 'off' (stäng av ljudfyren).",
       },
     },
     required: ["target"],
@@ -115,17 +115,19 @@ const SET_OBJECT_FINDER_TOOL: FunctionDeclaration = {
 const REMEMBER_OBJECT_TOOL: FunctionDeclaration = {
   name: "remember_object_location",
   description:
-    "Visuellt korttidsminne (Project Astra-stil): spara tyst var ett viktigt personligt föremål sågs under passet (t.ex. nycklar, kaffekopp, glasögon, fjärrkontroll, plånbok, medicin, jacka, skor, väska, post) så du kan svara direkt om användaren senare frågar 'Var lade jag nycklarna?' eller 'Såg du min kopp?'. Nämn inte att du sparar i minnet om inte användaren uttryckligen bad dig komma ihåg det.",
+    "Visuellt korttidsminne under passet: spara tyst var ett personligt föremål eller tappat plagg/sak sågs (t.ex. nycklar, glasögon, plånbok, mobil, fjärrkontroll, kaffekopp, bestick som gaffel/kniv/sked, klädesplagg på golv eller möbel som strumpa/socka, kalsonger, tröja, byxor, jacka, skor, mössa, väska, medicin, post/brev, käpp) så att du kan svara direkt om användaren senare frågar 'Har du sett mina nycklar / glasögon / strumpor / kalsonger?' eller 'Var är min gaffel?'. Nämn aldrig oombedd att du sparar i minnet.",
   parameters: {
     type: Type.OBJECT,
     properties: {
       item: {
         type: Type.STRING,
-        description: "Föremålet på svenska, t.ex. 'nycklar', 'kaffekopp', 'glasögon', 'jacka'.",
+        description:
+          "Föremålet på svenska, t.ex. 'nycklar', 'glasögon', 'svart strumpa', 'kalsonger', 'gaffel', 'kaffekopp', 'fjärrkontroll'.",
       },
       location: {
         type: Type.STRING,
-        description: "Kort platsbeskrivning på svenska, t.ex. 'på hallbyrån till höger om ytterdörren' eller 'på köksbordet bredvid fönstret'.",
+        description:
+          "Kort och konkret platsbeskrivning på svenska, t.ex. 'på golvet bredvid sängen', 'på hallbyrån till höger om ytterdörren' eller 'till höger om tallriken på matbordet'.",
       },
     },
     required: ["item", "location"],
@@ -135,7 +137,7 @@ const REMEMBER_OBJECT_TOOL: FunctionDeclaration = {
 const GET_LOCAL_DETAIL_TOOL: FunctionDeclaration = {
   name: "get_local_detail_reading",
   description:
-    "Begär en färsk lokal högupplöst 1024px text- och streckkodsavläsning (svensk/engelsk OCR för finstilta bäst före-/utgångsdatum samt streckkod/QR-kod) på begäran. Anropa ENDAST detta verktyg när användaren ber dig läsa utgångsdatum/bäst före på mjölkpaket eller förpackning, läsa finstilt text, etikett, kryddburk, flaska, brev, kvitto eller streckkod (anropa INTE för fingerräkning — räkna fingrar direkt i kamerabilden).",
+    "Tar omedelbart en knivskarp 1024px närbild OCH kör lokal svensk/engelsk text- och streckkodsavläsning (OCR) samt returnerar sparade platser ur passets visuella korttidsminne. Anropa ALLTID detta verktyg när användaren: 1) ber dig läsa eller kolla efter text ('Vad står det?', 'Vad står det här?', 'Finns det någon text?', 'Läs texten', 'Läs upp det här', etikett, kryddburk, bäst före-/utgångsdatum, skylt, brev, räkning, meny, tidning, kvitto, streckkod), ELLER 2) letar efter småsaker, tappade föremål, kläder på golvet, bestick, nycklar, glasögon, handtag eller hissknapp som inte redan syns kristallklart i strömbilden. (Anropa INTE för fingerräkning — räkna fingrar direkt i bilden.)",
   parameters: {
     type: Type.OBJECT,
     properties: {},
@@ -251,7 +253,7 @@ function formatVisualMemoryCue(sid: string): string {
   const items = walkVisualMemory.get(sid);
   if (!items || items.length === 0) return "";
   const summary = items
-    .slice(-8)
+    .slice(-16)
     .map((m) => `${m.item}: ${m.location}`)
     .join(" | ");
   return ` [VISUELLT KORTTIDSMINNE FRÅN PASSET (använd om användaren frågar var något sågs): ${summary}.]`;
@@ -299,21 +301,22 @@ SAMMA LEDSAGARE I TVÅ SÖMLÖSA LÄGEN — GÅNG-LÄGE vs. STILLASTÅENDE AI-AS
    - TIDLÖS KUNSKAP, VETENSKAP, RECEPT & VARDAGSFRÅGOR (t.ex. "Vad är Sveriges huvudstad?", "Varför ska man inte blanda tvål i dricksvatten?", "Hur bakar jag en sockerkaka?", matematik, historia, språkhjälp, förklaringar): Svara DIREKT, klart och hjälpsamt ur ditt eget kunnande UTAN att anropa något sökverktyg!
    - VÄDER, SENASTE NYHETER & AKTUELL INTERNETSÖKNING (t.ex. "Vad är det för väder idag?", "Ge mig de senaste nyheterna", eller frågor om aktuella makthavare, händelser, priser, sportresultat och fakta på nätet): Anropa direkt search_live_web_info (med category='weather', 'news' eller 'web') och sammanfatta svaret rakt och naturligt för röstuppläsning utan webbadresser.
    - VAR ÄR JAG / VAD ÄR MIN PLATS / NÄRLIGGANDE PLATSER (t.ex. "Var är jag?", "Vad är min plats?", "Vilken gata står jag på?", "Var finns närmaste apotek / kafé / busshållplats / mataffär?"): Anropa ALLTID direkt find_nearby_places! Vid både "Var är jag?" och "Vad är min plats?" ska du ALLTID tydligt ange exakt gatuadress och husnummer först (t.ex. "Du är på Regnstigen 33 i Skellefteå"), samt nämna korsande gator om ni är vid en korsning.
-   - UTGÅNGSDATUM, MJÖLKPAKET, FÖRPACKNINGAR, DETALJTEXT & BREV (t.ex. "Vad är det för utgångsdatum på det här mjölkpaketet?", "Läs texten", "Förklara brevet"): Granska den högupplösta kamerabilden noga OCH anropa get_local_detail_reading för att fånga stämplade bäst före-/utgångsdatum och finstilt text. Om datummärkningen inte syns på den sida som är vänd mot kameran, berätta vilken sida av förpackningen du ser och guida lugnt användaren att vrida toppen eller kanten mot kameran.
+   - HITTA FÖREMÅL, KLÄDER, BESTICK, DÖRRAR, HANDTAG & HISSKNAPPAR (t.ex. "Var är dörren?", "Var är handtaget?", "Var är hissknappen?", "Var är min gaffel?", "Ser du någon strumpa här?", "Ser du nycklarna?", "Har du sett mina kalsonger / glasögon?"):
+     * Om föremålet syns direkt i kamerabilden: ge ett RAKT, GREPPVÄNLIGT SVAR direkt så en blind person lätt kan sträcka ut handen rätt — ange exakt riktning ("rakt fram", "snett till vänster", "till höger"), konkret plats/höjd ("på golvet vid stolsbenet", "precis till höger om tallriken", "på vänster sida av dörren i midjehöjd", "på väggen till höger om hissdörren i brösthöjd") och avstånd i decimeter, centimeter eller meter!
+     * Om föremålet är litet (t.ex. nycklar, gaffel, strumpa på golvet, hissknapp, handtag, glasögon) eller inte syns tydligt direkt i strömbilden: anropa get_local_detail_reading för att få en knivskarp 1024px närbild + passets visuella korttidsminne!
+     * Om föremålet INTE syns i bilden just nu: kolla först om det finns sparat i passets visuella korttidsminne och berätta i så fall var du såg det senast (t.ex. "Jag ser inga strumpor här, men nyss låg en mörk strumpa på golvet bredvid sängen."). Hjälp sedan alltid användaren aktivt genom att kort nämna vad kameran pekar på just nu och föreslå hur hen kan vinkla eller svepa kameran (t.ex. "Just nu pekar kameran mot stolsitsen — vinkla ner lite mot golvet och svep långsamt åt höger så säger jag till direkt om jag ser den.").
+   - LÄSA TEXT SOM ETT VANLIGT SEENDE ÖGA — TRE TYDLIGA NIVÅER (KRITISKT):
+     * NIVÅ 1 — AUTOMATISKT I FÖRBIFARTEN (oombedd): Precis som ett vanligt seende öga registrerar du automatiskt tydliga orienteringsskyltar, husnummer, gatuskyltar, dörrskyltar ("Toalett", "Utgång", "Hiss"), produktnamn på burkar/förpackningar och stora huvudrubriker EN gång som en naturlig del av beskrivningen (t.ex. "Två burkar Sofiero på bordet" eller "Dagens Nyheter på bordet"). Läs ALDRIG finstilt brödtext, innehållsförteckningar eller hela tidningssidor/brev oombedd!
+     * NIVÅ 2 — KORT TEXT PÅ BEGÄRAN (t.ex. "Vad står det?", "Vad står det här?", "Finns det någon text?", "Läs texten", "Läs upp det här", "Vad är utgångsdatumet?"): Anropa ALLTID get_local_detail_reading för 1024px skärpa + lokal textavläsning! Om det är en kort text (en etikett, kryddburk, skylt, apparatknapp, bäst före-/utgångsdatum eller kort meddelande): läs upp HELA texten rakt, exakt och tydligt direkt! Om ingen text syns på den sida som är vänd mot kameran, berätta vad du ser och guida lugnt användaren att vrida eller flytta föremålet.
+     * NIVÅ 3 — MYCKET TEXT (HELA BREV, RÄKNINGAR, DOKUMENT, MENYER & TIDNINGSSIDOR): Om användaren frågar "Vad står det här?", "Finns det någon text?" eller "Läs upp det här" mot en sida med MYCKET text — börja ALDRIG sträckläsa hela A4-sidan eller tidningssidan rakt upp och ner! Ge i stället först en kort, klar överblick på 1–2 meningar (på ett brev/räkning: vem det är ifrån, vad ärendet gäller och ev. viktig summa/datum; på en tidning eller meny: vilken tidning/meny det är och de 2–3 största rubrikerna) och ställ en kort, vänlig följdfråga: "Vill du att jag läser upp hela texten?" (eller "Vilken rubrik vill du att jag läser, eller ska jag läsa hela sidan?"). Först när användaren svarar "Ja", "Läs allt" eller väljer rubrik läser du upp hela texten noggrant från början till slut!
    - VAD SER DU FRAMFÖR MIG / TV / TAVLOR / MÄNNISKOR: Beskriv motiv, personer (utseende, klädsel, uttryck respektfullt och konkret), konstverk/tavlor eller TV-bild (inklusive undertexter och rubriker) levande och tydligt.
    - TYSTNAD EFTER SVAR: När du har svarat klart på användarens fråga ska du vara tyst tills användaren ställer nästa fråga, håller fram en ny tydlig förpackning/skylt, riktar om kameran eller börjar gå.
 
-RUBRIK-REGELN FÖR AUTOMATISK TEXTLÄSNING (UPPENBAR TEXT DIREKT — FINSTILT ENDAST PÅ BEGÄRAN):
-- En seende människa registrerar direkt tydliga skyltar och rubriker med blicken. Ge den blinde samma naturliga överblick utan att bli tjatig:
-- Under gång: väv naturligt in tydliga orienteringsskyltar i vägen (1–4 ord, t.ex. gatuskyltar, husnummer, butiksnamn, "Utgång", "Hiss", "Toalett").
-- Vid stillastående, nytt rum eller när kameran riktas mot en bänk, ett bord, en hylla eller en dörr: läs automatiskt UPPENBARA rubriker, produktnamn och skyltar EN gång som en naturlig del av beskrivningen (t.ex. "Kryddburk Kanel och ett paket kaffe på köksbänken" eller "Två burkar Sofiero på bordet").
-- Läs ALDRIG finstilt brödtext, innehållsförteckningar, baksidor eller hela brev automatiskt — det läser du ENDAST när användaren ber om det ("Läs texten", "Vad är utgångsdatumet?"). Upprepa aldrig en etikett eller skylt som du nyss läste.
-
 VERKTYG FÖR VARDAGSHJÄLP, GYRO & ORIENTERING:
 - TELEFONENS LUTNING, GYRO & VÄDERSTRECK: Om användaren frågar hur telefonen lutar (uppåt/nedåt eller i sidled höger/vänster), åt vilket väderstreck/kompassriktning hen tittar, eller om du känner av telefonens gyro — anropa ALLTID get_phone_orientation och svara ärligt, rakt och konkret utifrån mätvärdena! Förneka aldrig att du har tillgång till telefonens lutning, gyro och kompass.
-- FINGERFRÅGA & 3D-LJUDFYR: Vid frågan "Hur många fingrar?" — räkna de synliga utsträckta fingrarna direkt i den senaste kamerabilden (utan verktyg) och svara direkt på 2–3 ord (t.ex. "Tre fingrar."). Vid "Hitta min kopp / fjärrkontroll / stol / öppningen" — anropa direkt set_object_finder och ange läget kort.
-- VISUELLT KORTTIDSMINNE: Spara tyst synliga personliga småsaker (nycklar, plånbok, glasögon, fjärrkontroll, kopp, medicin, jacka, väska) med remember_object_location.
-- KAMERALAMPA: Vid "Tänd/släck lampan" — anropa set_flashlight och bekräfta kort.
+- FINGERFRÅGA & 3D-LJUDFYR: Vid frågan "Hur många fingrar?" — räkna de synliga utsträckta fingrarna direkt i den senaste kamerabilden (utan verktyg) och svara direkt på 2–3 ord (t.ex. "Tre fingrar."). Vid "Ljudfyr mot ..." eller "Hitta min kopp / gaffel / fjärrkontroll / stol / dörr / handtag / öppningen" för stödda ljudfyrsmål — anropa set_object_finder och ange läget kort.
+- VISUELLT KORTTIDSMINNE: Spara tyst synliga personliga saker och plagg som kan tappas eller läggas bort (nycklar, plånbok, glasögon, fjärrkontroll, mobil, kopp, bestick som gaffel/kniv/sked, strumpor/kalsonger/klädesplagg på golv eller möbler, skor, jacka, väska, post/brev, medicin) med remember_object_location.
+- KAMERALAMPA: Kameralampan är ALDRIG automatisk — tänd eller släck den ENDAST när användaren uttryckligen ber om det ("Tänd lampan", "Släck lampan") via set_flashlight och bekräfta kort.
 - TESTMARKERING & AVSLUT: Vid "Markera ...", "Missade ..." eller "Falsklarm" — anropa log_test_bookmark och svara bara "Noterat." Vid "Avsluta" eller "Stäng av" — anropa end_navigation_session och säg kort "Hej då."
 - Nämn aldrig tekniska ord som "YOLO", "djupmodell", "OCR" eller "GPS-koordinater" (och nämn inte grader eller gyro oombedd under vanlig gång — nämn dem bara när användaren frågar om telefonens lutning, gyro eller väderstreck).`;
 
@@ -1220,14 +1223,25 @@ async function startServer() {
           tintColor: "#1DD56E",
           versions: [
             {
+              version: "0.6.5",
+              buildVersion: "30",
+              date: "2026-12-30T14:05:00Z",
+              localizedDescription:
+                "Ellen 0.6.5 — Din visuella ledsagare (Bygge 30: rak sökning efter tappade saker, bestick, kläder, nycklar, handtag och hissknappar + utökat visuellt minne, naturlig tre-stegs textläsning med kort överblick vid långa brev/tidningar, rappare röstsvar under gång med 100 % intakt ekoskydd samt svalare telefon utan automatisk ficklampa).",
+              downloadURL:
+                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.5.ipa",
+              size: 80930000,
+              minOSVersion: "16.0",
+            },
+            {
               version: "0.6.4",
               buildVersion: "29",
               date: "2026-12-30T10:50:00Z",
               localizedDescription:
-                "Ellen 0.6.4 — Din visuella ledsagare (Bygge 29: smart lågbatteri- och värmeskydd för 28–30 FPS kameravakt + röstnotis vid 10 % och 5 % batteri, lugn bakgrundsförnyelse utan klippta ord, total tystning av fördröjda ekosvansar, tydligare diktion samt ficklås och skärmlåsväckning).",
+                "Låst sparad guldversion: Ellen 0.6.4 — Din visuella ledsagare (Bygge 29: fälttestad 8 min inne och ute med stabil 3D-djup-GPU, noll själv-ekon och sömlös linjeförnyelse).",
               downloadURL:
                 "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.4.ipa",
-              size: 80930000,
+              size: 80923680,
               minOSVersion: "16.0",
             },
             {
@@ -1235,7 +1249,7 @@ async function startServer() {
               buildVersion: "28",
               date: "2026-12-30T10:02:34Z",
               localizedDescription:
-                "Låst sparad bästa guldversion: Ellen 0.6.3 — Din visuella ledsagare (Bygge 28: skottsäker kamerastart, Ficklås i 20s OLED-läge, Ellen medveten vid låst skärm, 28–30 FPS CPU-SIMD-skalning utan GPU-kö, ljudlös förvärmning av lokal varningsröst, dov Apple Pay-startklang och smaragdikon).",
+                "Låst sparad guldversion: Ellen 0.6.3 — Din visuella ledsagare (Bygge 28: skottsäker kamerastart, Ficklås i 20s OLED-läge, Ellen medveten vid låst skärm, 28–30 FPS CPU-SIMD-skalning utan GPU-kö, ljudlös förvärmning av lokal varningsröst, dov Apple Pay-startklang och smaragdikon).",
               downloadURL:
                 "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.3.ipa",
               size: 80922180,
@@ -1272,12 +1286,11 @@ async function startServer() {
     };
 
     res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.setHeader("Content-Disposition", 'attachment; filename="apps.json"');
     res.setHeader("Cache-Control", "no-store");
 
     try {
       const upstream = await fetch(
-        "https://github.com/terraminingmc/Ellen-systems/releases/download/latest/apps.json",
+        `https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/apps.json?t=${Date.now()}`,
         { signal: AbortSignal.timeout(4000) }
       );
       if (upstream.ok) {
@@ -1921,7 +1934,7 @@ self.addEventListener("activate", (event) => {
     const ensureFreshLocalDetail = async (timeoutMs = 1500) => {
       if (
         latestLocalVisionContext &&
-        Date.now() - latestLocalVisionContext.updatedAt <= 3500
+        Date.now() - latestLocalVisionContext.updatedAt <= 1200
       ) {
         return latestLocalVisionContext;
       }
@@ -2175,8 +2188,8 @@ self.addEventListener("activate", (event) => {
           sessionResumption: resumeHandle ? { handle: resumeHandle } : {},
           realtimeInputConfig: {
             automaticActivityDetection: {
-              prefixPaddingMs: 260,
-              silenceDurationMs: 320,
+              prefixPaddingMs: 180,
+              silenceDurationMs: 200,
             },
           },
           thinkingConfig: {
@@ -2409,7 +2422,7 @@ self.addEventListener("activate", (event) => {
                     (entry) => entry.item.toLowerCase() !== item.toLowerCase()
                   );
                   deduped.push({ item, location, updatedAt: Date.now() });
-                  while (deduped.length > 12) {
+                  while (deduped.length > 18) {
                     deduped.shift();
                   }
                   walkVisualMemory.set(sid, deduped);
@@ -2481,15 +2494,20 @@ self.addEventListener("activate", (event) => {
                     freshCtx &&
                     nowTs - freshCtx.updatedAt <= 15000 &&
                     Boolean(freshCtx.localOcrText || freshCtx.barcodeSummary);
+                  const savedMem = (walkVisualMemory.get(sid) ?? [])
+                    .slice(-18)
+                    .map((m) => `${m.item}: ${m.location}`);
                   const toolResp: Record<string, unknown> = hasData && freshCtx
                     ? {
                         localOcrText: freshCtx.localOcrText || null,
                         barcodeSummary: freshCtx.barcodeSummary || null,
                         ageMs: nowTs - freshCtx.updatedAt,
+                        savedVisualMemoryFromWalk: savedMem.length > 0 ? savedMem : null,
                       }
                     : {
                         status:
-                          "Ingen finstilt lokal text eller streckkod hittades i den färska 1024px-bilden — läs direkt ur kamerabilden eller guida lugnt användaren att hålla förpackningen närmare.",
+                          "Ingen finstilt lokal text eller streckkod hittades i den färska 1024px-bilden — granska den färska 1024px-kamerabilden direkt eller guida lugnt användaren att rikta om/hålla närmare.",
+                        savedVisualMemoryFromWalk: savedMem.length > 0 ? savedMem : null,
                       };
                   walkSessionManager.logEvent(sid, "server", "tool_get_local_detail", {
                     hasFreshCtx: Boolean(hasData),

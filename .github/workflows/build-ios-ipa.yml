@@ -178,8 +178,8 @@ jobs:
           else
             mkdir -p prev_builds
           fi
-          # Guarantee pinned Ledsagare-0.6.3.ipa and Ledsagare-0.6.1.ipa (>= 70 MB) are present in prev_builds before proceeding
-          for PIN_VER in 0.6.3 0.6.1; do
+          # Guarantee pinned Ledsagare-0.6.4.ipa, Ledsagare-0.6.3.ipa, and Ledsagare-0.6.1.ipa (>= 70 MB) are present in prev_builds before proceeding
+          for PIN_VER in 0.6.4 0.6.3 0.6.1; do
             if [ ! -f "prev_builds/Ledsagare-${PIN_VER}.ipa" ] || [ "$(stat -f%z "prev_builds/Ledsagare-${PIN_VER}.ipa")" -lt 70000000 ]; then
               echo "Fetching locked best backup Ledsagare-${PIN_VER}.ipa from builds branch..."
               curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/builds/Ledsagare-${PIN_VER}.ipa" -o "prev_builds/Ledsagare-${PIN_VER}.ipa"
@@ -203,6 +203,20 @@ jobs:
           ICON_URL="https://raw.githubusercontent.com/${REPO}/main/public/pwa-512x512.png"
 
           ROLLBACK_ENTRY=""
+          if [ "${VERSION}" != "0.6.4" ] && [ -f "../prev_builds/Ledsagare-0.6.4.ipa" ]; then
+            RB064_SIZE=$(stat -f%z "../prev_builds/Ledsagare-0.6.4.ipa")
+            RB064_URL="https://raw.githubusercontent.com/${REPO}/builds/Ledsagare-0.6.4.ipa"
+            ROLLBACK_ENTRY="${ROLLBACK_ENTRY},
+                  {
+                    \"version\": \"0.6.4\",
+                    \"buildVersion\": \"29\",
+                    \"date\": \"2026-12-30T11:25:00Z\",
+                    \"localizedDescription\": \"Låst sparad guldversion: Ellen 0.6.4 (Bygge 29 — fälttestad 8 min inne och ute med stabil 3D-djup-GPU, noll själv-ekon och sömlös linjeförnyelse).\",
+                    \"downloadURL\": \"${RB064_URL}\",
+                    \"size\": ${RB064_SIZE},
+                    \"minOSVersion\": \"16.0\"
+                  }"
+          fi
           if [ "${VERSION}" != "0.6.3" ] && [ -f "../prev_builds/Ledsagare-0.6.3.ipa" ]; then
             RB063_SIZE=$(stat -f%z "../prev_builds/Ledsagare-0.6.3.ipa")
             RB063_URL="https://raw.githubusercontent.com/${REPO}/builds/Ledsagare-0.6.3.ipa"
@@ -211,7 +225,7 @@ jobs:
                     \"version\": \"0.6.3\",
                     \"buildVersion\": \"28\",
                     \"date\": \"2026-12-30T10:02:34Z\",
-                    \"localizedDescription\": \"Låst sparad bästa guldversion: Ellen 0.6.3 (Bygge 28 — Din visuella ledsagare).\",
+                    \"localizedDescription\": \"Låst sparad guldversion: Ellen 0.6.3 (Bygge 28 — Din visuella ledsagare).\",
                     \"downloadURL\": \"${RB063_URL}\",
                     \"size\": ${RB063_SIZE},
                     \"minOSVersion\": \"16.0\"
@@ -249,7 +263,7 @@ jobs:
                 "bundleIdentifier": "se.ledsagare.app",
                 "developerName": "Ellen Systems",
                 "subtitle": "Din visuella ledsagare — seende röst, 3D-gyro, lokal säkerhetsvakt och full AI-assistent.",
-                "localizedDescription": "Ellen är din visuella ledsagare för iPhone med 28–30 FPS lokal säkerhetsvakt på Neural Engine, 16-strålars 3D-käpp, 360° 3D-gyro, dov Apple Pay-startklang, automatisk mörkerlampa, OLED-skärmdämpning och full röstassistent med GPS-adress, väder och nyheter.",
+                "localizedDescription": "Ellen är din visuella ledsagare för iPhone med 28–30 FPS lokal säkerhetsvakt på Neural Engine, 16-strålars 3D-käpp, 360° 3D-gyro, dov Apple Pay-startklang, smart objektsökning, naturligt tre-stegs textöga, OLED-skärmdämpning och full röstassistent med GPS-adress, väder och nyheter.",
                 "iconURL": "${ICON_URL}",
                 "tintColor": "#1DD56E",
                 "versions": [
@@ -257,7 +271,7 @@ jobs:
                     "version": "${VERSION}",
                     "buildVersion": "${BUILD_VER}",
                     "date": "${RELEASE_DATE}",
-                    "localizedDescription": "Ellen ${VERSION} — Din visuella ledsagare (Bygge ${BUILD_VER}: smart lågbatteri- och värmeskydd för 28–30 FPS kameravakt + röstnotis vid 10 % och 5 % batteri, lugn bakgrundsförnyelse utan klippta ord, total tystning av fördröjda ekosvansar, tydligare diktion, ficklås och skärmlåsväckning).",
+                    "localizedDescription": "Ellen ${VERSION} — Din visuella ledsagare (Bygge ${BUILD_VER}: rak sökning efter tappade saker, bestick, kläder, nycklar, handtag och hissknappar + utökat visuellt minne, naturlig tre-stegs textläsning med överblick vid långa brev/tidningar, rappare röstsvar under gång med 100 % intakt ekoskydd samt svalare telefon utan automatisk ficklampa).",
                     "downloadURL": "${IPA_URL}",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"
@@ -272,15 +286,20 @@ jobs:
           EOF
           cat apps.json
 
-      - name: Publish zero-redirect IPA and apps.json to builds branch (preserving pinned v0.6.3, v0.6.1 & v0.5.9 rollbacks)
+      - name: Publish zero-redirect IPA and apps.json to builds branch (preserving pinned v0.6.4, v0.6.3, v0.6.1 & v0.5.9 rollbacks)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" ios/build/Ledsagare.app/Info.plist)
           if [ ! -d "prev_builds/.git" ]; then
+            SAVED_064=""
             SAVED_063=""
             SAVED_061=""
+            if [ -f "prev_builds/Ledsagare-0.6.4.ipa" ]; then
+              cp "prev_builds/Ledsagare-0.6.4.ipa" "$RUNNER_TEMP/Ledsagare-0.6.4.ipa"
+              SAVED_064="$RUNNER_TEMP/Ledsagare-0.6.4.ipa"
+            fi
             if [ -f "prev_builds/Ledsagare-0.6.3.ipa" ]; then
               cp "prev_builds/Ledsagare-0.6.3.ipa" "$RUNNER_TEMP/Ledsagare-0.6.3.ipa"
               SAVED_063="$RUNNER_TEMP/Ledsagare-0.6.3.ipa"
@@ -293,6 +312,9 @@ jobs:
             mkdir -p prev_builds
             git -C prev_builds init -b builds
             git -C prev_builds remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            if [ -n "$SAVED_064" ]; then
+              cp "$SAVED_064" "prev_builds/Ledsagare-0.6.4.ipa"
+            fi
             if [ -n "$SAVED_063" ]; then
               cp "$SAVED_063" "prev_builds/Ledsagare-0.6.3.ipa"
             fi
@@ -300,17 +322,19 @@ jobs:
               cp "$SAVED_061" "prev_builds/Ledsagare-0.6.1.ipa"
             fi
           fi
-          # Remove unpinned intermediate IPAs while NEVER touching pinned Ledsagare-0.6.3.ipa or Ledsagare-0.6.1.ipa (or 0.5.9 / 0.5.7 archives)
+          # Remove unpinned intermediate IPAs while NEVER touching pinned Ledsagare-0.6.4.ipa, Ledsagare-0.6.3.ipa, or Ledsagare-0.6.1.ipa (or 0.5.9 / 0.5.7 archives)
           for f in prev_builds/Ledsagare-*.ipa; do
             [ -e "$f" ] || continue
             base=$(basename "$f")
-            if [ "$base" != "Ledsagare-0.6.3.ipa" ] && [ "$base" != "Ledsagare-0.6.1.ipa" ] && [ "$base" != "Ledsagare-0.5.9.ipa" ] && [ "$base" != "Ledsagare-0.5.7.ipa" ] && [ "$base" != "Ledsagare-${VERSION}.ipa" ]; then
+            if [ "$base" != "Ledsagare-0.6.4.ipa" ] && [ "$base" != "Ledsagare-0.6.3.ipa" ] && [ "$base" != "Ledsagare-0.6.1.ipa" ] && [ "$base" != "Ledsagare-0.5.9.ipa" ] && [ "$base" != "Ledsagare-0.5.7.ipa" ] && [ "$base" != "Ledsagare-${VERSION}.ipa" ]; then
               git -C prev_builds rm -f --ignore-unmatch "$base" || rm -f "$f"
             fi
           done
           cp "ios/Ledsagare-${VERSION}.ipa" "prev_builds/Ledsagare-${VERSION}.ipa"
           cp ios/apps.json prev_builds/apps.json
-          # Hard safety guard: abort immediately if pinned best backups Ledsagare-0.6.3.ipa or Ledsagare-0.6.1.ipa are ever missing or < 70 MB!
+          # Hard safety guard: abort immediately if pinned best backups Ledsagare-0.6.4.ipa, Ledsagare-0.6.3.ipa, or Ledsagare-0.6.1.ipa are ever missing or < 70 MB!
+          test -f "prev_builds/Ledsagare-0.6.4.ipa"
+          test "$(stat -f%z prev_builds/Ledsagare-0.6.4.ipa)" -ge 70000000
           test -f "prev_builds/Ledsagare-0.6.3.ipa"
           test "$(stat -f%z prev_builds/Ledsagare-0.6.3.ipa)" -ge 70000000
           test -f "prev_builds/Ledsagare-0.6.1.ipa"
@@ -326,11 +350,11 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit on builds branch"
           else
-            git commit -m "build: Ellen ${VERSION} (with pinned 0.6.3 & 0.6.1 gold rollbacks)"
+            git commit -m "build: Ellen ${VERSION} (with pinned 0.6.4, 0.6.3 & 0.6.1 gold rollbacks)"
           fi
           for attempt in 1 2 3; do
             if git push origin HEAD:builds || git push --force origin HEAD:builds; then
-              echo "Successfully published Ledsagare-${VERSION}.ipa + preserved pinned 0.6.3 & 0.6.1 gold rollbacks!"
+              echo "Successfully published Ledsagare-${VERSION}.ipa + preserved pinned 0.6.4, 0.6.3 & 0.6.1 gold rollbacks!"
               exit 0
             fi
             echo "Push attempt ${attempt} failed, retrying in 5s..."
@@ -347,14 +371,21 @@ jobs:
             ios/apps.json
           retention-days: 30
 
-      - name: Publish direct IPA and apps.json to GitHub Release (latest + permanent v0.6.3-gold & v0.6.1-gold archives)
+      - name: Publish direct IPA and apps.json to GitHub Release (latest + permanent v0.6.4-gold, v0.6.3-gold & v0.6.1-gold archives)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if [ -f "prev_builds/Ledsagare-0.6.4.ipa" ] && [ "$(stat -f%z prev_builds/Ledsagare-0.6.4.ipa)" -ge 70000000 ]; then
+            if ! gh release view v0.6.4-gold >/dev/null 2>&1; then
+              gh release create v0.6.4-gold "prev_builds/Ledsagare-0.6.4.ipa" \
+                --title "Ellen 0.6.4 (Låst sparad guldversion — Bygge 29)" \
+                --notes "Permanent låst guldversion av Ellen — Din visuella ledsagare 0.6.4 (Bygge 29)." || true
+            fi
+          fi
           if [ -f "prev_builds/Ledsagare-0.6.3.ipa" ] && [ "$(stat -f%z prev_builds/Ledsagare-0.6.3.ipa)" -ge 70000000 ]; then
             if ! gh release view v0.6.3-gold >/dev/null 2>&1; then
               gh release create v0.6.3-gold "prev_builds/Ledsagare-0.6.3.ipa" \
-                --title "Ellen 0.6.3 (Låst sparad bästa guldversion — Bygge 28)" \
+                --title "Ellen 0.6.3 (Låst sparad guldversion — Bygge 28)" \
                 --notes "Permanent låst guldversion av Ellen — Din visuella ledsagare 0.6.3 (Bygge 28)." || true
             fi
           fi
@@ -365,7 +396,7 @@ jobs:
                 --notes "Permanent låst guldversion av Ledsagare 0.6.1 (Bygge 24)." || true
             fi
           fi
-          BUILD_NOTE="Senaste osignerade IPA + AltLoad-källa (apps.json). Byggd $(date -u '+%Y-%m-%d %H:%M UTC') (${GITHUB_SHA:0:7}). Låsta guldversioner Ellen 0.6.3 (Bygge 28) och 0.6.1 (Bygge 24) är sparade parallellt."
+          BUILD_NOTE="Senaste osignerade IPA + AltLoad-källa (apps.json). Byggd $(date -u '+%Y-%m-%d %H:%M UTC') (${GITHUB_SHA:0:7}). Låsta guldversioner Ellen 0.6.4 (Bygge 29), 0.6.3 (Bygge 28) och 0.6.1 (Bygge 24) är sparade parallellt."
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest ios/Ledsagare-unsigned.ipa ios/apps.json --clobber
             gh release edit latest --notes "$BUILD_NOTE"
