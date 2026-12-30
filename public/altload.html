@@ -3,31 +3,43 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Ledsagare — Kopiera AltLoad-länk</title>
+    <title>Ellen — Din visuella ledsagare</title>
     <style>
       * {
         box-sizing: border-box;
       }
       body {
         margin: 0;
-        padding: 20px;
-        background: #000;
-        color: #fff;
-        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+        padding: 28px 22px;
+        background: radial-gradient(circle at 50% 0%, #101b24 0%, #07090d 65%);
+        color: #f8fafc;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Plus Jakarta Sans", sans-serif;
         min-height: 100vh;
         display: flex;
         flex-direction: column;
-        gap: 18px;
+        justify-content: center;
+        max-width: 540px;
+        margin-inline: auto;
+        gap: 20px;
+      }
+      .kicker {
+        font-size: 13px;
+        font-weight: 600;
+        color: #34d399;
+        letter-spacing: 0.02em;
       }
       h1 {
-        margin: 0;
-        font-size: 24px;
-        line-height: 1.25;
+        margin: 4px 0 0;
+        font-size: 30px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+        line-height: 1.2;
       }
       #status {
-        font-size: 20px;
-        font-weight: 700;
-        color: #facc15;
+        font-size: 17px;
+        font-weight: 500;
+        color: #cbd5e1;
+        line-height: 1.5;
         min-height: 28px;
       }
       button,
@@ -37,56 +49,48 @@
         justify-content: center;
         text-align: center;
         width: 100%;
-        min-height: 120px;
-        padding: 20px;
-        border: none;
-        border-radius: 22px;
-        font-size: 26px;
-        font-weight: 800;
+        min-height: 72px;
+        padding: 18px 24px;
+        border-radius: 9999px;
+        font-size: 19px;
+        font-weight: 600;
         text-decoration: none;
         cursor: pointer;
         -webkit-tap-highlight-color: transparent;
       }
       #copyBtn {
-        background: #22c55e;
-        color: #000;
+        border: none;
+        background: linear-gradient(180deg, #25e07a 0%, #16b85f 100%);
+        color: #04120a;
+        box-shadow: 0 12px 32px rgba(29, 213, 110, 0.24);
       }
       #openBtn {
-        background: #38bdf8;
-        color: #000;
-        min-height: 96px;
-        font-size: 22px;
-      }
-      .url-box {
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 13px;
-        color: #d4d4d8;
-        word-break: break-all;
-        background: #18181b;
-        padding: 12px;
-        border-radius: 12px;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        color: #f8fafc;
+        min-height: 60px;
+        font-size: 17px;
       }
     </style>
   </head>
   <body>
-    <h1>Ledsagare till AltLoad</h1>
+    <div>
+      <div class="kicker">Din visuella ledsagare</div>
+      <h1>Ellen för AltLoad</h1>
+    </div>
     <div id="status" role="status" aria-live="assertive">
-      Tryck på den stora gröna knappen för att kopiera länken rent.
+      Tryck på knappen nedan för att kopiera käll-länken till Ellen.
     </div>
 
-    <button id="copyBtn" type="button">KOPIERA ALTLOAD-LÄNK</button>
+    <button id="copyBtn" type="button">Kopiera länk till AltLoad</button>
 
     <a
       id="openBtn"
       class="btn"
       href="altstore://source?url=https://github.com/terraminingmc/Ellen-systems/releases/download/latest/apps.json"
     >
-      ÖPPNA DIREKT I ALTLOAD
+      Öppna direkt i AltLoad
     </a>
-
-    <div class="url-box" aria-hidden="true">
-      https://github.com/terraminingmc/Ellen-systems/releases/download/latest/apps.json
-    </div>
 
     <script>
       const SOURCE_URL =
@@ -128,12 +132,12 @@
         }
 
         if (copied) {
-          copyBtn.textContent = "KOPIERAD! KLISTRA IN I ALTLOAD";
+          copyBtn.textContent = "Länk kopierad — klistra in i AltLoad";
           statusEl.textContent =
-            "Klart! Exakt rätt länk är kopierad. Öppna AltLoad och klistra in.";
+            "Klart! Länken till Ellen är kopierad. Öppna AltLoad och klistra in.";
           try {
             const u = new SpeechSynthesisUtterance(
-              "Kopierad! Öppna AltLoad och klistra in."
+              "Klart! Länken till Ellen är kopierad. Öppna AltLoad och klistra in."
             );
             u.lang = "sv-SE";
             window.speechSynthesis.cancel();

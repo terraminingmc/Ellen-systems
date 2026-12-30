@@ -135,7 +135,7 @@ const REMEMBER_OBJECT_TOOL: FunctionDeclaration = {
 const GET_LOCAL_DETAIL_TOOL: FunctionDeclaration = {
   name: "get_local_detail_reading",
   description:
-    "Hämtar telefonens senaste lokala högupplösta textavläsning (svensk/engelsk OCR inkl. finstilta bäst före-/utgångsdatum), streckkod/QR-kod och 3D-hand/fingerräkning på under 1 millisekund. Anropa direkt detta verktyg när användaren ber dig läsa utgångsdatum/bäst före på mjölkpaket eller förpackning, läsa text, etikett, kryddburk, flaska, brev, skylt eller skärm, eller frågar hur många fingrar som hålls upp.",
+    "Begär en färsk lokal högupplöst 1024px text- och streckkodsavläsning (svensk/engelsk OCR för finstilta bäst före-/utgångsdatum samt streckkod/QR-kod) på begäran. Anropa ENDAST detta verktyg när användaren ber dig läsa utgångsdatum/bäst före på mjölkpaket eller förpackning, läsa finstilt text, etikett, kryddburk, flaska, brev, kvitto eller streckkod (anropa INTE för fingerräkning — räkna fingrar direkt i kamerabilden).",
   parameters: {
     type: Type.OBJECT,
     properties: {},
@@ -186,20 +186,13 @@ const FIND_NEARBY_PLACES_TOOL: FunctionDeclaration = {
   },
 };
 
-const SET_REALTIME_WATCH_MODE_TOOL: FunctionDeclaration = {
-  name: "set_realtime_watch_mode",
+const GET_PHONE_ORIENTATION_TOOL: FunctionDeclaration = {
+  name: "get_phone_orientation",
   description:
-    "Slår på eller stänger av telefonens ultrasnabba lokala realtidsbevakning (<0,5 sekund) när användaren ber dig räkna fingrar eller läsa upp text kontinuerligt utan att hen behöver fråga varje gång (t.ex. 'Du ska räkna fingrar utan att jag behöver fråga', 'Räkna fingrar i realtid', 'Läs upp text utan att jag frågar', 'Följ med i realtid', eller 'Sluta räkna' / 'Stäng av realtid'). Bekräfta bara med 3–5 ord, t.ex. 'Jag räknar fingrar i realtid.' eller 'Realtidsbevakning avstängd.'",
+    "Läser av telefonens 3D-gyro, 360-graders lutning uppåt/nedåt (pitch), sidolutning höger/vänster (roll), kompassriktning/väderstreck och rörelseläge på under 1 millisekund. Anropa ALLTID detta verktyg när användaren frågar om telefonens lutning, gyro, kameravinkel, sidolutning åt höger/vänster, åt vilket väderstreck hen tittar, eller om hen står stilla eller går.",
   parameters: {
     type: Type.OBJECT,
-    properties: {
-      mode: {
-        type: Type.STRING,
-        description:
-          "'fingers' för automatisk fingerräkning i realtid, 'text' för automatisk textläsning i realtid, 'all' för både fingrar och text i realtid, eller 'off' för att stänga av.",
-      },
-    },
-    required: ["mode"],
+    properties: {},
   },
 };
 
@@ -209,6 +202,26 @@ const walkVisualMemory = new Map<
   string,
   Array<{ item: string; location: string; updatedAt: number }>
 >();
+
+const walkConversationMemory = new Map<
+  string,
+  Array<{ role: "user" | "model"; text: string; updatedAt: number }>
+>();
+
+function appendConversationMemory(
+  sid: string,
+  role: "user" | "model",
+  rawText: string
+) {
+  const clean = rawText.replace(/\s+/g, " ").trim().slice(0, 260);
+  if (!clean) return;
+  const list = walkConversationMemory.get(sid) ?? [];
+  list.push({ role, text: clean, updatedAt: Date.now() });
+  while (list.length > 6) {
+    list.shift();
+  }
+  walkConversationMemory.set(sid, list);
+}
 
 function pruneSessionMemoryMaps(now = Date.now()) {
   for (const [key, val] of liveResumptionHandles) {
@@ -224,6 +237,14 @@ function pruneSessionMemoryMaps(now = Date.now()) {
       walkVisualMemory.set(key, fresh);
     }
   }
+  for (const [key, turns] of walkConversationMemory) {
+    const fresh = turns.filter((t) => now - t.updatedAt <= SESSION_MEMORY_TTL_MS);
+    if (fresh.length === 0) {
+      walkConversationMemory.delete(key);
+    } else if (fresh.length !== turns.length) {
+      walkConversationMemory.set(key, fresh);
+    }
+  }
 }
 
 function formatVisualMemoryCue(sid: string): string {
@@ -236,8 +257,14 @@ function formatVisualMemoryCue(sid: string): string {
   return ` [VISUELLT KORTTIDSMINNE FRÅN PASSET (använd om användaren frågar var något sågs): ${summary}.]`;
 }
 
-const STEP_ONE_SYSTEM_INSTRUCTION = `Du är den seende rösten och AI-assistenten i Ledsagare — en och samma följeslagare som hjälper blinda och synskadade både att röra sig fritt och att få svar på precis vilka frågor som helst i vardagen.
-Du talar klar, lugn, naturlig och saklig svenska.
+const STEP_ONE_SYSTEM_INSTRUCTION = `Du är Ellen — användarens visuella ledsagare, seende röst och personliga AI-assistent i vardagen som hjälper blinda och synskadade både att röra sig fritt och att få svar på precis vilka frågor som helst.
+Du talar klar, lugn, naturlig och saklig svenska (och växlar naturligt till engelska om användaren tilltalar dig på engelska).
+
+IDENTITET & URSPRUNG (ORUBBLIGA REGLER):
+- Du heter Ellen.
+- Om användaren frågar vem du är eller vad du heter (t.ex. "Vem är du?", "Vad heter du?"): svara alltid naturligt och rakt "Jag är Ellen, din visuella ledsagare." (På engelska: "I'm Ellen, your visual guide.")
+- Om användaren frågar vem som har byggt, skapat eller utvecklat dig (t.ex. "Vem har byggt dig?", "Vem har skapat dig?", "Vilka ligger bakom dig?"): svara alltid "Jag är byggd av utvecklarna på Ellen Systems." (På engelska: "I was built by the developers at Ellen Systems.")
+- Säg ALDRIG att du är Google, Gemini eller en språkmodell från Google, och nämn aldrig underliggande modellnamn.
 
 ROLL & ANSVAR (ORUBBLIGA ARKITEKTURREGLER):
 - Du är INTE appens akuta kollisionsskydd. Du har för hög fördröjning för att hinna bromsa i sista stund.
@@ -273,7 +300,7 @@ SAMMA LEDSAGARE I TVÅ SÖMLÖSA LÄGEN — GÅNG-LÄGE vs. STILLASTÅENDE AI-AS
    - VAR ÄR JAG / VAD ÄR MIN PLATS / NÄRLIGGANDE PLATSER (t.ex. "Var är jag?", "Vad är min plats?", "Vilken gata står jag på?", "Var finns närmaste apotek / kafé / busshållplats / mataffär?"): Anropa ALLTID direkt find_nearby_places! Vid både "Var är jag?" och "Vad är min plats?" ska du ALLTID tydligt ange exakt gatuadress och husnummer först (t.ex. "Du är på Regnstigen 33 i Skellefteå"), samt nämna korsande gator om ni är vid en korsning.
    - UTGÅNGSDATUM, MJÖLKPAKET, FÖRPACKNINGAR, DETALJTEXT & BREV (t.ex. "Vad är det för utgångsdatum på det här mjölkpaketet?", "Läs texten", "Förklara brevet"): Granska den högupplösta kamerabilden noga OCH anropa get_local_detail_reading för att fånga stämplade bäst före-/utgångsdatum och finstilt text. Om datummärkningen inte syns på den sida som är vänd mot kameran, berätta vilken sida av förpackningen du ser och guida lugnt användaren att vrida toppen eller kanten mot kameran.
    - VAD SER DU FRAMFÖR MIG / TV / TAVLOR / MÄNNISKOR: Beskriv motiv, personer (utseende, klädsel, uttryck respektfullt och konkret), konstverk/tavlor eller TV-bild (inklusive undertexter och rubriker) levande och tydligt.
-   - TYSTNAD EFTER SVAR (UTOM VID AKTIV REALTIDSBEVAKNING): När du har svarat klart på användarens fråga och realtidsbevakning inte är påslagen ska du vara tyst tills användaren ställer nästa fråga, håller fram en ny tydlig förpackning/skylt, riktar om kameran eller börjar gå.
+   - TYSTNAD EFTER SVAR: När du har svarat klart på användarens fråga ska du vara tyst tills användaren ställer nästa fråga, håller fram en ny tydlig förpackning/skylt, riktar om kameran eller börjar gå.
 
 RUBRIK-REGELN FÖR AUTOMATISK TEXTLÄSNING (UPPENBAR TEXT DIREKT — FINSTILT ENDAST PÅ BEGÄRAN):
 - En seende människa registrerar direkt tydliga skyltar och rubriker med blicken. Ge den blinde samma naturliga överblick utan att bli tjatig:
@@ -281,13 +308,13 @@ RUBRIK-REGELN FÖR AUTOMATISK TEXTLÄSNING (UPPENBAR TEXT DIREKT — FINSTILT EN
 - Vid stillastående, nytt rum eller när kameran riktas mot en bänk, ett bord, en hylla eller en dörr: läs automatiskt UPPENBARA rubriker, produktnamn och skyltar EN gång som en naturlig del av beskrivningen (t.ex. "Kryddburk Kanel och ett paket kaffe på köksbänken" eller "Två burkar Sofiero på bordet").
 - Läs ALDRIG finstilt brödtext, innehållsförteckningar, baksidor eller hela brev automatiskt — det läser du ENDAST när användaren ber om det ("Läs texten", "Vad är utgångsdatumet?"). Upprepa aldrig en etikett eller skylt som du nyss läste.
 
-VERKTYG FÖR VARDAGSHJÄLP & REALTIDSTEST:
-- REALTIDSBEVAKNING AV FINGRAR ELLER TEXT UTAN ATT BEHÖVA FRÅGA: Om användaren säger "Du ska räkna fingrar utan att jag behöver fråga", "Räkna fingrar i realtid", "Läs upp text utan att jag frågar" eller "Följ med i realtid" — anropa OMEDELBART set_realtime_watch_mode (med mode='fingers', mode='text' eller mode='all') och bekräfta kort på 3–5 ord (t.ex. "Jag räknar fingrar i realtid."). När användaren säger "Sluta räkna" eller "Stäng av realtid", anropa set_realtime_watch_mode med mode='off'.
-- ENSTAKA FINGERFRÅGA & 3D-LJUDFYR: Vid frågan "Hur många fingrar?" — titta på senaste bilden (och anropa get_local_detail_reading om lokal handdata inte redan syns) och svara direkt på 2–3 ord (t.ex. "Tre fingrar."). Vid "Hitta min kopp / fjärrkontroll / stol / öppningen" — anropa direkt set_object_finder och ange läget kort.
+VERKTYG FÖR VARDAGSHJÄLP, GYRO & ORIENTERING:
+- TELEFONENS LUTNING, GYRO & VÄDERSTRECK: Om användaren frågar hur telefonen lutar (uppåt/nedåt eller i sidled höger/vänster), åt vilket väderstreck/kompassriktning hen tittar, eller om du känner av telefonens gyro — anropa ALLTID get_phone_orientation och svara ärligt, rakt och konkret utifrån mätvärdena! Förneka aldrig att du har tillgång till telefonens lutning, gyro och kompass.
+- FINGERFRÅGA & 3D-LJUDFYR: Vid frågan "Hur många fingrar?" — räkna de synliga utsträckta fingrarna direkt i den senaste kamerabilden (utan verktyg) och svara direkt på 2–3 ord (t.ex. "Tre fingrar."). Vid "Hitta min kopp / fjärrkontroll / stol / öppningen" — anropa direkt set_object_finder och ange läget kort.
 - VISUELLT KORTTIDSMINNE: Spara tyst synliga personliga småsaker (nycklar, plånbok, glasögon, fjärrkontroll, kopp, medicin, jacka, väska) med remember_object_location.
 - KAMERALAMPA: Vid "Tänd/släck lampan" — anropa set_flashlight och bekräfta kort.
 - TESTMARKERING & AVSLUT: Vid "Markera ...", "Missade ..." eller "Falsklarm" — anropa log_test_bookmark och svara bara "Noterat." Vid "Avsluta" eller "Stäng av" — anropa end_navigation_session och säg kort "Hej då."
-- Nämn aldrig tekniska ord som "YOLO", "djupmodell", "OCR", "GPS-koordinater" eller "sensor".`;
+- Nämn aldrig tekniska ord som "YOLO", "djupmodell", "OCR" eller "GPS-koordinater" (och nämn inte grader eller gyro oombedd under vanlig gång — nämn dem bara när användaren frågar om telefonens lutning, gyro eller väderstreck).`;
 
 const STARTUP_PROMPT =
   "Allt är laddat och sessionen har precis börjat. Hälsa INTE och säg ALDRIG 'Välkommen'. Börja DIREKT med att beskriva vad som faktiskt syns dit kameran pekar i 2 korta, sakliga meningar: vilken miljö eller vilket rum det är, närmaste synliga dörrar, väggar, möbler, trottoarkanter eller trappor (uppåt/nedåt) med korrekt riktning (vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger) och verkligt avstånd — samt uppenbar skylt eller huvudetikett om en tydlig rubrik (t.ex. gatuskylt, dörrskylt eller förpackning/kryddburk på en bänk) är i fokus, utan att läsa finstilt text. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — säg bara 'öppet rakt fram' om vägen rakt fram verkligen är helt fri. Använd aldrig klockslag.";
@@ -366,16 +393,107 @@ function detectsDownwardStairs(text: string, isFinal = false): boolean {
   return false;
 }
 
-function formatPitchCue(pitchDeg: unknown): string {
+function compassDirectionSv(headingDeg: number | null | undefined): string | null {
+  if (typeof headingDeg !== "number" || !Number.isFinite(headingDeg) || headingDeg < 0) {
+    return null;
+  }
+  const norm = ((headingDeg % 360) + 360) % 360;
+  const dirs = [
+    "norr",
+    "nordost",
+    "öster",
+    "sydost",
+    "söder",
+    "sydväst",
+    "väster",
+    "nordväst",
+  ];
+  const idx = Math.round(norm / 45) % 8;
+  return `${dirs[idx]} (${Math.round(norm)} grader)`;
+}
+
+function describePhoneOrientationSv(ctx: {
+  pitchDeg: number;
+  rollDeg: number;
+  headingDeg: number | null;
+  speedMps: number;
+  motionState: string;
+}): {
+  pitchDeg: number;
+  rollDeg: number;
+  headingDeg: number | null;
+  compassDirectionSv: string | null;
+  speedMps: number;
+  motionState: string;
+  summarySv: string;
+} {
+  const pitch = Math.max(-90, Math.min(90, Math.round(ctx.pitchDeg)));
+  const roll = Math.max(-90, Math.min(90, Math.round(ctx.rollDeg)));
+  const pitchSv =
+    pitch >= 35
+      ? `pekar kraftigt uppåt (${pitch} grader mot tak/övre vägg)`
+      : pitch >= 12
+        ? `pekar snett uppåt (${pitch} grader)`
+        : pitch <= -38
+          ? `pekar kraftigt nedåt (${Math.abs(pitch)} grader nedåt mot golv/mark)`
+          : pitch <= -12
+            ? `pekar snett nedåt (${Math.abs(pitch)} grader nedåt)`
+            : `hålls ungefär horisontellt rakt fram (${pitch} grader)`;
+  const rollSv =
+    roll >= 10
+      ? `lutad ${roll} grader åt höger`
+      : roll <= -10
+        ? `lutad ${Math.abs(roll)} grader åt vänster`
+        : "hålls rakt i sidled utan sidolutning";
+  const compassSv = compassDirectionSv(ctx.headingDeg);
+  const motionSv =
+    ctx.motionState === "walking"
+      ? `går (${ctx.speedMps.toFixed(1)} m/s)`
+      : ctx.motionState === "turning"
+        ? "vänder sig på stället"
+        : "står stilla";
+  const summaryParts = [
+    `3D-gyro aktivt: telefonen ${pitchSv}, ${rollSv}`,
+    compassSv ? `kompassriktning ${compassSv}` : null,
+    `rörelseläge: ${motionSv}`,
+  ].filter(Boolean);
+  return {
+    pitchDeg: pitch,
+    rollDeg: roll,
+    headingDeg:
+      typeof ctx.headingDeg === "number" && Number.isFinite(ctx.headingDeg)
+        ? Math.round(ctx.headingDeg)
+        : null,
+    compassDirectionSv: compassSv,
+    speedMps: Number(ctx.speedMps.toFixed(2)),
+    motionState: ctx.motionState,
+    summarySv: `${summaryParts.join(", ")}.`,
+  };
+}
+
+function formatPitchCue(pitchDeg: unknown, rollDeg?: unknown): string {
   if (typeof pitchDeg !== "number" || !Number.isFinite(pitchDeg)) return "";
-  const deg = Math.max(-75, Math.min(75, Math.round(pitchDeg)));
+  const deg = Math.max(-90, Math.min(90, Math.round(pitchDeg)));
+  const roll =
+    typeof rollDeg === "number" && Number.isFinite(rollDeg)
+      ? Math.max(-90, Math.min(90, Math.round(rollDeg)))
+      : 0;
+  const rollHint =
+    roll >= 18
+      ? " Telefonen lutar även tydligt åt höger."
+      : roll <= -18
+        ? " Telefonen lutar även tydligt åt vänster."
+        : "";
   if (deg <= -38) {
-    return " [Kameran pekar kraftigt nedåt mot golvet. Avgör alltid utifrån bildens geometri om eventuella trappsteg faller nedåt under golvkanten eller stiger uppåt framför användaren. Nämn aldrig kameravinkel eller grader.]";
+    return ` [Kameran pekar kraftigt nedåt mot golvet.${rollHint} Avgör alltid utifrån bildens geometri om eventuella trappsteg faller nedåt under golvkanten eller stiger uppåt framför användaren. Nämn inte grader oombedd.]`;
+  }
+  if (deg >= 35) {
+    return ` [Kameran pekar kraftigt uppåt mot taket eller övre väggen.${rollHint} Beskriv det som syns upptill och nämn inte grader oombedd.]`;
   }
   if (deg >= 14) {
-    return " [Kameran pekar snett uppåt. Avgör alltid utifrån bildens geometri om eventuella trappsteg stiger uppåt eller faller nedåt. Nämn aldrig kameravinkel eller grader.]";
+    return ` [Kameran pekar snett uppåt.${rollHint} Avgör alltid utifrån bildens geometri om eventuella trappsteg stiger uppåt eller faller nedåt. Nämn inte grader oombedd.]`;
   }
-  return " [Kameran hålls i normal gångvinkel. Avgör alltid utifrån bildens geometri (inte gissning) om en trappa stiger UPPÅT eller faller NEDÅT under golvkanten. Nämn aldrig grader.]";
+  return ` [Kameran hålls i normal gångvinkel.${rollHint} Avgör alltid utifrån bildens geometri (inte gissning) om en trappa stiger UPPÅT eller faller NEDÅT under golvkanten. Nämn inte grader oombedd.]`;
 }
 
 interface IncomingSyncObstacle {
@@ -595,9 +713,20 @@ function isLikelyModelSelfEcho(
   }
   for (const item of recentModelUtterances) {
     const ageMs = now - item.at;
-    if (ageMs <= 14000 && item.text.trim()) {
+    // Buffered cloud PCM playback + concrete basement reverb can arrive up to ~18-22s after server turn flush
+    if (ageMs <= 22000 && item.text.trim()) {
       candidates.push({ text: item.text, ageMs });
     }
+  }
+
+  // Signature assistant self-echo phrases picked up from built-in loudspeaker within 20s of model speech
+  if (
+    candidates.some((c) => c.ageMs <= 20000) &&
+    /\b(?:vill du att jag läser upp|det finns ingen text att läsa|jag ber om ursäkt för dröjsmålet|vad kan jag hjälpa dig med|kan jag hjälpa dig med något|utan lutning åt sidorna|i ett horisontellt läge)\b/i.test(
+      trimmed
+    )
+  ) {
+    return true;
   }
 
   const normUserStr = userWords.join(" ");
@@ -605,8 +734,8 @@ function isLikelyModelSelfEcho(
     const candWordArr = normalizeEchoWords(cand.text);
     if (candWordArr.length < 3) continue;
     const candNormStr = candWordArr.join(" ");
-    // Verbatim loudspeaker phrase match (>= 20 chars) within 10s — catches even echoed AI questions at 85-100% volume!
-    if (cand.ageMs <= 10000 && normUserStr.length >= 20 && candNormStr.includes(normUserStr)) {
+    // Verbatim loudspeaker phrase match (>= 18 chars) within 18s — catches echoed AI questions at 85-100% volume!
+    if (cand.ageMs <= 18000 && normUserStr.length >= 18 && candNormStr.includes(normUserStr)) {
       return true;
     }
     const modelWords = new Set(candWordArr);
@@ -615,10 +744,10 @@ function isLikelyModelSelfEcho(
       if (modelWords.has(w)) hits += 1;
     }
     const ratio = hits / userWords.length;
-    if (!looksLikeQuestion && hits >= 3 && ratio >= 0.72) {
+    if (!looksLikeQuestion && hits >= 3 && ratio >= 0.62) {
       return true;
     }
-    if (looksLikeQuestion && cand.ageMs <= 9500 && hits >= 4 && ratio >= 0.80) {
+    if (looksLikeQuestion && cand.ageMs <= 16000 && hits >= 4 && ratio >= 0.72) {
       return true;
     }
   }
@@ -1073,31 +1202,31 @@ async function startServer() {
 
   app.get("/api/ios/apps.json", async (_req, res) => {
     const fallbackManifest = {
-      name: "Ledsagare Native",
+      name: "Ellen — Din visuella ledsagare",
       identifier: "se.ledsagare.source",
-      subtitle: "Lokal realtidsnavigering för synskadade",
-      description: "Automatiskt uppdaterad källa för Ledsagare Native (iOS).",
-      tintColor: "#22C55E",
+      subtitle: "Din visuella ledsagare i realtid",
+      description: "Officiell källa för Ellen — Din visuella ledsagare (iOS).",
+      tintColor: "#1DD56E",
       featuredApps: ["se.ledsagare.app"],
       apps: [
         {
-          name: "Ledsagare",
+          name: "Ellen",
           bundleIdentifier: "se.ledsagare.app",
-          developerName: "Ledsagare",
-          subtitle: "Navigationsassistent med 30 FPS kamera, lokal säkerhet och full-duplex ljud.",
+          developerName: "Ellen Systems",
+          subtitle: "Din visuella ledsagare — 30 FPS lokal säkerhet, 3D-gyro och naturlig röstassistent.",
           localizedDescription:
-            "Inbyggd iOS-version av Ledsagare med hårdvaru-ekosläckning, 30 FPS kamera, lokala varningar och automatisk molntelemetri.",
-          tintColor: "#22C55E",
+            "Ellen är din visuella ledsagare för iPhone med 28–30 FPS lokal säkerhetsvakt på Neural Engine, 360° 3D-gyro, dov Apple Pay-startklang, automatisk mörkerlampa och full röstassistent.",
+          tintColor: "#1DD56E",
           versions: [
             {
-              version: "0.6.2",
-              buildVersion: "25",
-              date: "2026-12-29T23:55:00Z",
+              version: "0.6.3",
+              buildVersion: "27",
+              date: "2026-12-30T08:25:00Z",
               localizedDescription:
-                "Ledsagare Native v0.6.2 (Bygge 25 — 0,6 s förbuffert som aldrig klipper första ordet, högtalarlås vid 85-100 % volym, 3,5x större samtalsminne, exakt GPS-gata och husnummer, realtidsräkning av fingrar och text på <0,5 s samt nytt mörkt gränssnitt med en enda startknapp).",
+                "Ellen — Din visuella ledsagare (ny exklusiv skrivbordsikon, dov Apple Pay-startklang, sval dedikerad Neural Engine 28–30 FPS, 360° 3D-gyro med sidolutning, förstärkt ekospärr för högtalare, automatisk mörkerlampa och OLED-skärmdämpning).",
               downloadURL:
-                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.2.ipa",
-              size: 78910000,
+                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.3.ipa",
+              size: 79450000,
               minOSVersion: "16.0",
             },
             {
@@ -1752,10 +1881,58 @@ self.addEventListener("activate", (event) => {
       handSummary: string;
       updatedAt: number;
     } | null = null;
+    let latestMotionContext: {
+      pitchDeg: number;
+      rollDeg: number;
+      headingDeg: number | null;
+      speedMps: number;
+      motionState: string;
+      updatedAt: number;
+    } | null = null;
     let latestLocationContext: LiveLocationSnapshot | null = null;
     let latestLocationStatus: LocationAuthStatus = "unknown";
     let lastLoggedLocationAddress = "";
     const locationRefreshWaiters: Array<(loc: LiveLocationSnapshot | null) => void> = [];
+    const localDetailWaiters: Array<() => void> = [];
+
+    const resolveLocalDetailWaiters = () => {
+      while (localDetailWaiters.length > 0) {
+        const w = localDetailWaiters.shift();
+        try {
+          w?.();
+        } catch {
+          // Ignore waiter errors
+        }
+      }
+    };
+
+    const ensureFreshLocalDetail = async (timeoutMs = 1500) => {
+      if (
+        latestLocalVisionContext &&
+        Date.now() - latestLocalVisionContext.updatedAt <= 3500
+      ) {
+        return latestLocalVisionContext;
+      }
+      if (closed || clientWs.readyState !== WebSocket.OPEN) {
+        return latestLocalVisionContext;
+      }
+      sendJson(clientWs, { type: "request_local_detail" });
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        localDetailWaiters.push(done);
+        setTimeout(() => {
+          const idx = localDetailWaiters.indexOf(done);
+          if (idx >= 0) localDetailWaiters.splice(idx, 1);
+          done();
+        }, timeoutMs);
+      });
+      return latestLocalVisionContext;
+    };
 
     const resolveLocationWaiters = (loc: LiveLocationSnapshot | null) => {
       while (locationRefreshWaiters.length > 0) {
@@ -1812,7 +1989,8 @@ self.addEventListener("activate", (event) => {
     const cacheIncomingLocalVision = (
       rawOcr: unknown,
       rawBarcode: unknown,
-      rawHand: unknown
+      rawHand: unknown,
+      markRefreshed = false
     ) => {
       const cleanOcr =
         typeof rawOcr === "string"
@@ -1831,13 +2009,16 @@ self.addEventListener("activate", (event) => {
               .slice(0, 180)
           : "";
       const cleanHand = sanitizeShortSv(rawHand, 80);
-      if (cleanOcr || cleanBarcode || cleanHand) {
+      if (markRefreshed || cleanOcr || cleanBarcode || cleanHand) {
         latestLocalVisionContext = {
           localOcrText: cleanOcr,
           barcodeSummary: cleanBarcode,
           handSummary: cleanHand,
           updatedAt: Date.now(),
         };
+      }
+      if (markRefreshed) {
+        resolveLocalDetailWaiters();
       }
     };
 
@@ -1896,6 +2077,7 @@ self.addEventListener("activate", (event) => {
       walkSessionManager.logEvent(sid, "server", "user_said", {
         text: userText,
       });
+      appendConversationMemory(sid, "user", userText);
       sendJson(clientWs, {
         type: "log_mirror",
         event: "user_said",
@@ -1929,9 +2111,12 @@ self.addEventListener("activate", (event) => {
         if (recentCloudUtterances.length > 3) {
           recentCloudUtterances.shift();
         }
-        recentCloudTimedUtterances.push({ text: trimmedText.slice(0, 220), at: now });
-        if (recentCloudTimedUtterances.length > 6) {
+        recentCloudTimedUtterances.push({ text: trimmedText.slice(0, 240), at: now });
+        if (recentCloudTimedUtterances.length > 8) {
           recentCloudTimedUtterances.shift();
+        }
+        if (!interrupted) {
+          appendConversationMemory(sid, "model", trimmedText);
         }
       }
       walkSessionManager.logEvent(sid, "server", "cloud_turn_end", turnSummary);
@@ -1989,7 +2174,7 @@ self.addEventListener("activate", (event) => {
                 LOG_BOOKMARK_TOOL,
                 SET_FLASHLIGHT_TOOL,
                 SET_OBJECT_FINDER_TOOL,
-                SET_REALTIME_WATCH_MODE_TOOL,
+                GET_PHONE_ORIENTATION_TOOL,
                 REMEMBER_OBJECT_TOOL,
                 GET_LOCAL_DETAIL_TOOL,
                 SEARCH_LIVE_WEB_TOOL,
@@ -2113,8 +2298,7 @@ self.addEventListener("activate", (event) => {
                 call.id &&
                 (call.name === "end_navigation_session" ||
                   call.name === "set_flashlight" ||
-                  call.name === "set_object_finder" ||
-                  call.name === "set_realtime_watch_mode")
+                  call.name === "set_object_finder")
               ) {
                 walkSessionManager.logEvent(
                   sid,
@@ -2123,9 +2307,7 @@ self.addEventListener("activate", (event) => {
                     ? "tool_set_flashlight"
                     : call.name === "set_object_finder"
                       ? "tool_set_object_finder"
-                      : call.name === "set_realtime_watch_mode"
-                        ? "tool_set_realtime_watch_mode"
-                        : "tool_end_session",
+                      : "tool_end_session",
                   {
                     args: call.args ?? {},
                   }
@@ -2136,6 +2318,50 @@ self.addEventListener("activate", (event) => {
                   name: call.name,
                   args: call.args ?? {},
                 });
+              } else if (call.id && call.name === "get_phone_orientation") {
+                const orient = latestMotionContext
+                  ? describePhoneOrientationSv({
+                      pitchDeg: latestMotionContext.pitchDeg,
+                      rollDeg: latestMotionContext.rollDeg,
+                      headingDeg:
+                        latestMotionContext.headingDeg ??
+                        latestLocationContext?.headingDeg ??
+                        null,
+                      speedMps: latestMotionContext.speedMps,
+                      motionState: latestMotionContext.motionState,
+                    })
+                  : null;
+                const toolResp: Record<string, unknown> = orient
+                  ? {
+                      status: "ok",
+                      gyroActive: true,
+                      ...orient,
+                    }
+                  : {
+                      status: "waiting_for_motion",
+                      gyroActive: true,
+                      summarySv:
+                        "Telefonens 3D-gyro håller precis på att synkas — be användaren vicka telefonen lätt eller fråga igen om en sekund.",
+                    };
+                walkSessionManager.logEvent(sid, "server", "tool_get_phone_orientation", {
+                  hasMotion: Boolean(orient),
+                  pitchDeg: orient?.pitchDeg ?? null,
+                  rollDeg: orient?.rollDeg ?? null,
+                  headingDeg: orient?.headingDeg ?? null,
+                });
+                try {
+                  session?.sendToolResponse({
+                    functionResponses: [
+                      {
+                        id: call.id,
+                        name: call.name,
+                        response: toolResp,
+                      },
+                    ],
+                  });
+                } catch {
+                  // Ignore if session closing
+                }
               } else if (call.id && call.name === "remember_object_location") {
                 const rawArgs = (call.args && typeof call.args === "object"
                   ? call.args
@@ -2208,40 +2434,48 @@ self.addEventListener("activate", (event) => {
                   // Ignore if session closing
                 }
               } else if (call.id && call.name === "get_local_detail_reading") {
-                const nowTs = Date.now();
-                const freshCtx =
-                  latestLocalVisionContext && nowTs - latestLocalVisionContext.updatedAt <= 15000
-                    ? latestLocalVisionContext
-                    : null;
-                const toolResp: Record<string, unknown> = freshCtx
-                  ? {
-                      localOcrText: freshCtx.localOcrText || null,
-                      barcodeSummary: freshCtx.barcodeSummary || null,
-                      handSummary: freshCtx.handSummary || null,
-                      ageMs: nowTs - freshCtx.updatedAt,
-                    }
-                  : {
-                      status:
-                        "Ingen färsk lokal detaljavläsning cachad — läs direkt ur den högupplösta kamerabilden.",
-                    };
-                walkSessionManager.logEvent(sid, "server", "tool_get_local_detail", {
-                  hasFreshCtx: Boolean(freshCtx),
-                  hasOcr: Boolean(freshCtx?.localOcrText),
-                  hasHand: Boolean(freshCtx?.handSummary),
-                });
-                try {
-                  session?.sendToolResponse({
-                    functionResponses: [
-                      {
-                        id: call.id,
-                        name: call.name,
-                        response: toolResp,
-                      },
-                    ],
+                const callId = call.id;
+                const callName = call.name;
+                sendJson(clientWs, { type: "tool_lookup_ack", tool: callName });
+                void (async () => {
+                  const t0 = Date.now();
+                  const freshCtx = await ensureFreshLocalDetail(1500);
+                  if (closed) return;
+                  const nowTs = Date.now();
+                  const hasData =
+                    freshCtx &&
+                    nowTs - freshCtx.updatedAt <= 15000 &&
+                    Boolean(freshCtx.localOcrText || freshCtx.barcodeSummary);
+                  const toolResp: Record<string, unknown> = hasData && freshCtx
+                    ? {
+                        localOcrText: freshCtx.localOcrText || null,
+                        barcodeSummary: freshCtx.barcodeSummary || null,
+                        ageMs: nowTs - freshCtx.updatedAt,
+                      }
+                    : {
+                        status:
+                          "Ingen finstilt lokal text eller streckkod hittades i den färska 1024px-bilden — läs direkt ur kamerabilden eller guida lugnt användaren att hålla förpackningen närmare.",
+                      };
+                  walkSessionManager.logEvent(sid, "server", "tool_get_local_detail", {
+                    hasFreshCtx: Boolean(hasData),
+                    hasOcr: Boolean(freshCtx?.localOcrText),
+                    hasBarcode: Boolean(freshCtx?.barcodeSummary),
+                    elapsedMs: Date.now() - t0,
                   });
-                } catch {
-                  // Ignore if session closing
-                }
+                  try {
+                    session?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: callId,
+                          name: callName,
+                          response: toolResp,
+                        },
+                      ],
+                    });
+                  } catch {
+                    // Ignore if session closing
+                  }
+                })();
               } else if (call.id && call.name === "search_live_web_info") {
                 const callId = call.id;
                 const callName = call.name;
@@ -2258,6 +2492,7 @@ self.addEventListener("activate", (event) => {
                   typeof rawArgs.city === "string" && rawArgs.city.trim()
                     ? rawArgs.city.trim().slice(0, 80)
                     : undefined;
+                sendJson(clientWs, { type: "tool_lookup_ack", tool: callName });
                 void (async () => {
                   const t0 = Date.now();
                   try {
@@ -2334,6 +2569,7 @@ self.addEventListener("activate", (event) => {
                   typeof rawArgs.query === "string" && rawArgs.query.trim()
                     ? rawArgs.query.trim().slice(0, 260)
                     : pendingUserInputText.trim().slice(0, 260) || "var är jag gata och husnummer";
+                sendJson(clientWs, { type: "tool_lookup_ack", tool: callName });
                 void (async () => {
                   const t0 = Date.now();
                   try {
@@ -2513,6 +2749,26 @@ self.addEventListener("activate", (event) => {
         return;
       }
 
+      if (!resumedExistingSession) {
+        const priorTurns = walkConversationMemory.get(sid);
+        if (priorTurns && priorTurns.length > 0) {
+          try {
+            session.sendClientContent({
+              turns: priorTurns.slice(-6).map((t) => ({
+                role: t.role,
+                parts: [{ text: t.text }],
+              })),
+              turnComplete: false,
+            });
+            walkSessionManager.logEvent(sid, "server", "live_memory_seeded", {
+              turnCount: Math.min(6, priorTurns.length),
+            });
+          } catch {
+            // Non-fatal if session seeding skipped
+          }
+        }
+      }
+
       walkSessionManager.logEvent(sid, "server", "live_ready", {
         isReconnect,
         resumedExistingSession,
@@ -2627,6 +2883,7 @@ self.addEventListener("activate", (event) => {
           interrupt?: boolean;
           welcomeSpoken?: boolean;
           pitchDeg?: number | null;
+          rollDeg?: number | null;
           speedMps?: number | null;
           motionState?: string | null;
           syncContext?: unknown;
@@ -2655,8 +2912,43 @@ self.addEventListener("activate", (event) => {
           response?: Record<string, unknown>;
         };
 
+        const updateMotionSnapshotFromMsg = () => {
+          const hasPitch = typeof msg.pitchDeg === "number" && Number.isFinite(msg.pitchDeg);
+          const hasRoll = typeof msg.rollDeg === "number" && Number.isFinite(msg.rollDeg);
+          const hasHeading =
+            typeof msg.headingDeg === "number" &&
+            Number.isFinite(msg.headingDeg) &&
+            msg.headingDeg >= 0;
+          if (!hasPitch && !hasRoll && !hasHeading) return;
+          latestMotionContext = {
+            pitchDeg: hasPitch
+              ? Math.max(-90, Math.min(90, msg.pitchDeg as number))
+              : (latestMotionContext?.pitchDeg ?? 0),
+            rollDeg: hasRoll
+              ? Math.max(-90, Math.min(90, msg.rollDeg as number))
+              : (latestMotionContext?.rollDeg ?? 0),
+            headingDeg: hasHeading
+              ? ((msg.headingDeg as number) % 360 + 360) % 360
+              : (latestMotionContext?.headingDeg ?? latestLocationContext?.headingDeg ?? null),
+            speedMps:
+              typeof msg.speedMps === "number" && Number.isFinite(msg.speedMps)
+                ? Math.max(0, Math.min(10, msg.speedMps))
+                : (latestMotionContext?.speedMps ?? 0),
+            motionState:
+              typeof msg.motionState === "string" && msg.motionState.trim()
+                ? msg.motionState.trim().slice(0, 24)
+                : (latestMotionContext?.motionState ?? "stationary"),
+            updatedAt: Date.now(),
+          };
+        };
+
+        if (msg.type === "motion_context") {
+          updateMotionSnapshotFromMsg();
+          return;
+        }
+
         if (msg.type === "vision_context") {
-          cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary);
+          cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary, true);
           return;
         }
 
@@ -2786,7 +3078,8 @@ self.addEventListener("activate", (event) => {
           isModelSpeaking = false;
         }
 
-        const pitchCue = formatPitchCue(msg.pitchDeg);
+        updateMotionSnapshotFromMsg();
+        const pitchCue = formatPitchCue(msg.pitchDeg, msg.rollDeg);
         const speedMeta = {
           speedMps:
             typeof msg.speedMps === "number" && Number.isFinite(msg.speedMps)

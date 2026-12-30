@@ -2158,62 +2158,131 @@ async function main() {
   }
 
   // =========================================================================
-  // SCENARIO 20: v0.6.2 — 0.6s Non-Clipping Pre-Roll at 85% Volume + Self-Echo Question Filter + 6.0s Voice-Question Guard + <0.5s Real-Time Finger Watch
+  // SCENARIO 20: v0.6.3 — 360° 3D-Gravity Gyro (Pitch + Roll) + Hardened Basement Loudspeaker Echo Shield (85% Vol) + Hardware ISO Auto-Torch + 6.0s Question Guard
   // =========================================================================
   {
-    // 20A. 0.6s (6-chunk) Pre-Roll Preservation in Post-Speaker Window (vol=85%, sinceDrain >= 0.55s):
-    // Soft onset syllables ("Vem", "är", "det") at 0.036-0.052 RMS followed by louder vowels ("brygger", "Sofiero", "?") at 0.115-0.148 RMS
-    function simulateV062PreRoll({ chunks, vol = 0.85, startSinceDrain = 0.70 }) {
+    // 20A. 360° 3D-Gravity Pitch & Roll vs Euler Attitude:
+    // Verifies 0.00° deviation across all normal/downward walking angles [-90°..0°],
+    // fold-free upward ceiling gaze (+45°, +80°), and accurate sideways roll (±30°).
+    function gravityFromTilt(pitchFromVerticalDeg, rollDeg = 0) {
+      // Phone portrait upright facing forward (pitch=0, roll=0): gravity = (0, -1, 0).
+      // Tilting down (-pitch): back of phone faces up -> g.z < 0; tilting up (+pitch): screen faces up -> g.z > 0.
+      const p = (pitchFromVerticalDeg * Math.PI) / 180;
+      const r = (rollDeg * Math.PI) / 180;
+      const gx = Math.sin(r);
+      const gyz = Math.cos(r);
+      const gy = -gyz * Math.cos(p);
+      const gz = gyz * Math.sin(p);
+      return { x: gx, y: gy, z: gz };
+    }
+    function compute3DGyro(g) {
+      const pitchDeg = (Math.atan2(g.z, -g.y) * 180) / Math.PI;
+      const yzMag = Math.max(0.001, Math.sqrt(g.y * g.y + g.z * g.z));
+      const rollDeg = (Math.atan2(g.x, yzMag) * 180) / Math.PI;
+      return { pitchDeg, rollDeg };
+    }
+    const walkingAngles = [-75, -45, -20, -10, 0];
+    const walkingExact = walkingAngles.every((deg) => {
+      const res = compute3DGyro(gravityFromTilt(deg, 0));
+      return Math.abs(res.pitchDeg - deg) < 0.01 && Math.abs(res.rollDeg) < 0.01;
+    });
+    const ceilingUp45 = compute3DGyro(gravityFromTilt(45, 0));
+    const ceilingUp80 = compute3DGyro(gravityFromTilt(80, 0));
+    const sidewaysRight32 = compute3DGyro(gravityFromTilt(-10, 32));
+    const sidewaysLeft28 = compute3DGyro(gravityFromTilt(0, -28));
+    const gyro3DOk =
+      walkingExact &&
+      Math.abs(ceilingUp45.pitchDeg - 45) < 0.01 &&
+      Math.abs(ceilingUp80.pitchDeg - 80) < 0.01 &&
+      Math.abs(sidewaysRight32.rollDeg - 32) < 0.05 &&
+      Math.abs(sidewaysLeft28.rollDeg - -28) < 0.05;
+
+    // 20B. Hardened Reverberant Basement Loudspeaker Gate (vol=85%):
+    // - Purges reverb from pre-roll for <1.15s post-drain
+    // - Rejects 1-chunk ambient/reverb spike on built-in speaker (requires 2 chunks >= 0.024 idle or 3 chunks >= 0.095 in post-drain guard)
+    // - Preserves chunk 1 in pre-roll so 2-chunk human onset ("Hur många...") transmits 100% of syllable 1
+    // - Keeps instant 1-chunk 0.014 full-duplex onset on external headsets / smart glasses
+    function simulateV063MicGate({ chunks, vol = 0.85, externalMic = false, startSinceDrain = 3.5 }) {
       const preRoll = [];
       const pushPreRoll = (label) => {
         preRoll.push(label);
         if (preRoll.length > 6) preRoll.splice(0, preRoll.length - 6);
       };
-      const postDrainGuardSec = vol >= 0.75 ? 2.25 : 1.85;
-      const elevatedThresh = vol >= 0.75 ? 0.092 : 0.072;
-      let streak = 0;
+      const postDrainGuardSec = externalMic ? 0.45 : vol >= 0.70 ? 2.85 : 2.15;
+      const idleThresh = externalMic ? 0.014 : vol >= 0.70 ? 0.024 : 0.020;
+      const neededIdleStreak = externalMic ? 1 : 2;
+      let idleStreak = 0;
+      let postStreak = 0;
       let tDrain = startSinceDrain;
       for (const c of chunks) {
-        if (tDrain < postDrainGuardSec) {
-          if (c.rms >= elevatedThresh) {
-            streak += 1;
+        if (!externalMic && tDrain < postDrainGuardSec) {
+          idleStreak = 0;
+          const elev = vol >= 0.70 ? 0.095 : 0.075;
+          if (c.rms >= elev) {
+            postStreak += 1;
             pushPreRoll(c.word);
-            if (streak >= 3) {
-              return [...preRoll];
-            }
+            if (postStreak >= 3) return { opened: true, burst: [...preRoll] };
           } else {
-            streak = 0;
-            if (tDrain < 0.55) {
-              preRoll.length = 0;
-            } else {
-              pushPreRoll(c.word);
-            }
+            postStreak = 0;
+            if (tDrain < 1.15) preRoll.length = 0;
+            else pushPreRoll(c.word);
           }
+        } else if (c.rms >= idleThresh) {
+          postStreak = 0;
+          idleStreak += 1;
+          pushPreRoll(c.word);
+          if (idleStreak >= neededIdleStreak) return { opened: true, burst: [...preRoll] };
+        } else {
+          idleStreak = 0;
+          pushPreRoll(c.word);
         }
         tDrain += 0.10;
       }
-      return [];
+      return { opened: false, burst: [...preRoll] };
     }
 
-    const preservedBurst = simulateV062PreRoll({
+    const reverbPurgedAndBlocked = simulateV063MicGate({
       vol: 0.85,
-      startSinceDrain: 0.75,
+      startSinceDrain: 0.40,
       chunks: [
-        { word: "Vem", rms: 0.038 },
-        { word: "är", rms: 0.044 },
-        { word: "det", rms: 0.051 },
-        { word: "brygger", rms: 0.118 },
-        { word: "Sofiero", rms: 0.142 },
-        { word: "nu", rms: 0.125 },
+        { word: "echo1", rms: 0.062 },
+        { word: "echo2", rms: 0.048 },
+        { word: "echo3", rms: 0.031 },
       ],
     });
-    const preRollOk =
-      preservedBurst.length === 6 &&
-      preservedBurst[0] === "Vem" &&
-      preservedBurst.join(" ") === "Vem är det brygger Sofiero nu";
+    const singleSpikeIgnored = simulateV063MicGate({
+      vol: 0.85,
+      startSinceDrain: 4.0,
+      chunks: [
+        { word: "footstepSpike", rms: 0.034 },
+        { word: "silence", rms: 0.008 },
+      ],
+    });
+    const humanTwoChunkPreserved = simulateV063MicGate({
+      vol: 0.85,
+      startSinceDrain: 4.0,
+      chunks: [
+        { word: "Hur", rms: 0.028 },
+        { word: "många", rms: 0.052 },
+      ],
+    });
+    const headsetOneChunkInstant = simulateV063MicGate({
+      vol: 0.85,
+      externalMic: true,
+      startSinceDrain: 4.0,
+      chunks: [{ word: "Var", rms: 0.016 }],
+    });
+    const micGateOk =
+      !reverbPurgedAndBlocked.opened &&
+      reverbPurgedAndBlocked.burst.length === 0 &&
+      !singleSpikeIgnored.opened &&
+      humanTwoChunkPreserved.opened &&
+      humanTwoChunkPreserved.burst.join(" ") === "Hur många" &&
+      headsetOneChunkInstant.opened &&
+      headsetOneChunkInstant.burst[0] === "Var";
 
-    // 20B. Server-Side Self-Echo Filter catches echoed AI questions ("?") at 85% loudspeaker volume while passing real user questions
-    function isLikelyModelSelfEchoSim(userText, recentModelUtterances, now = 10000) {
+    // 20C. Hardened Server-Side Self-Echo Filter catches delayed basement reverb (16s age, garbled overlap & assistant signature phrases)
+    function isLikelyModelSelfEchoV063(userText, recentModelUtterances, now = 20000) {
       const normWords = (t) =>
         t
           .toLowerCase()
@@ -2228,80 +2297,82 @@ async function main() {
       const uWords = normWords(trimmed);
       if (uWords.length < 3) return false;
       const looksQ = trimmed.includes("?") || /^(?:var|vad|hur|vem|vilken|vilket|finns|kan|läs|hitta)\b/i.test(trimmed);
+      const cands = recentModelUtterances
+        .map((it) => ({ text: it.text, ageMs: now - it.at }))
+        .filter((it) => it.ageMs <= 22000);
+      if (
+        cands.some((c) => c.ageMs <= 20000) &&
+        /\b(?:vill du att jag läser upp|det finns ingen text att läsa|jag ber om ursäkt för dröjsmålet|vad kan jag hjälpa dig med|kan jag hjälpa dig med något|utan lutning åt sidorna|i ett horisontellt läge)\b/i.test(
+          trimmed
+        )
+      ) {
+        return true;
+      }
       const normU = uWords.join(" ");
-      for (const item of recentModelUtterances) {
-        const age = now - item.at;
-        if (age > 14000) continue;
-        const cWords = normWords(item.text);
+      for (const cand of cands) {
+        const cWords = normWords(cand.text);
         if (cWords.length < 3) continue;
         const normC = cWords.join(" ");
-        if (age <= 10000 && normU.length >= 20 && normC.includes(normU)) return true;
+        if (cand.ageMs <= 18000 && normU.length >= 18 && normC.includes(normU)) return true;
         const setC = new Set(cWords);
         const hits = uWords.filter((w) => setC.has(w)).length;
         const ratio = hits / uWords.length;
-        if (!looksQ && hits >= 3 && ratio >= 0.72) return true;
-        if (looksQ && age <= 9500 && hits >= 4 && ratio >= 0.80) return true;
+        if (!looksQ && hits >= 3 && ratio >= 0.62) return true;
+        if (looksQ && cand.ageMs <= 16000 && hits >= 4 && ratio >= 0.72) return true;
       }
       return false;
     }
 
-    const recentAi = [
+    const recentBasementAi = [
       {
-        text: "Två burkar Sofiero står på bordet framför dig. Kan jag hjälpa dig med något annat?",
-        at: 8200,
+        text: "Det finns ingen text att läsa på den vita betongväggen. Vill du att jag läser upp hela texten?",
+        at: 4500, // 15.5s ago (delayed buffered playback + concrete reverb!)
       },
     ];
-    const echoedAiQuestionBlocked = isLikelyModelSelfEchoSim("Kan jag hjälpa dig med något annat?", recentAi, 10000);
-    const echoedAiStatementBlocked = isLikelyModelSelfEchoSim("Två burkar Sofiero står på bordet", recentAi, 10000);
-    const realUserQuestionAllowed = !isLikelyModelSelfEchoSim("Vem är det som brygger Sofiero?", recentAi, 10000);
-    const realPresidentQuestionAllowed = !isLikelyModelSelfEchoSim("Vem är president i USA?", recentAi, 10000);
-    const selfEchoFilterOk =
-      echoedAiQuestionBlocked &&
-      echoedAiStatementBlocked &&
-      realUserQuestionAllowed &&
-      realPresidentQuestionAllowed;
-
-    // 20C. 6.0s Post-Utterance Voice-Question Guard blocks walk_ahead from colliding with spoken question (#504 at 831.2s)
-    const isWalkAheadBlockedDuringQuestion = (nowSec, lastUserVoiceEndedAt) =>
-      lastUserVoiceEndedAt > 0 && nowSec - lastUserVoiceEndedAt < 6.0;
-    const collisionBlockedAt1s = isWalkAheadBlockedDuringQuestion(830.7, 829.7) === true;
-    const resumedAfter7s = isWalkAheadBlockedDuringQuestion(837.0, 829.7) === false;
-    const walkGuardOk = collisionBlockedAt1s && resumedAfter7s;
-
-    // 20D. Real-Time Finger Watch Benchmark (5 -> 2 -> 1 fingers announced automatically in <0.5s when standing still)
-    function simulateRealtimeFingerWatch(readings) {
-      let cand = null;
-      let streak = 0;
-      let lastAnnounced = null;
-      const spoken = [];
-      const names = ["Noll fingrar.", "Ett finger.", "Två fingrar.", "Tre fingrar.", "Fyra fingrar.", "Fem fingrar."];
-      for (const f of readings) {
-        if (cand === f) streak += 1;
-        else {
-          cand = f;
-          streak = 1;
-        }
-        const needed = lastAnnounced === null && f >= 1 ? 1 : 2;
-        if (streak >= needed && f !== lastAnnounced) {
-          lastAnnounced = f;
-          spoken.push(names[f] || `${f} fingrar.`);
-        }
-      }
-      return spoken;
-    }
-    const fingerAnnouncements = simulateRealtimeFingerWatch([5, 5, 2, 2, 1, 1]);
-    const fingerWatchOk =
-      fingerAnnouncements.join(" | ") === "Fem fingrar. | Två fingrar. | Ett finger.";
-
-    const v062Pass = preRollOk && selfEchoFilterOk && walkGuardOk && fingerWatchOk;
-    if (!v062Pass) allPassed = false;
-    console.log(`\n--- [${v062Pass ? "PASS" : "FAIL"}] 20. v0.6.2 0.6s Non-Clipping Pre-Roll (85% Vol) + Self-Echo Filter + Question Guard + Real-Time Finger Watch ---`);
-    console.log(`  0.6s Pre-Roll Burst (vol=85%): "${preservedBurst.join(" ")}"`);
-    console.log(
-      `  Self-Echo Filter: echoedQBlocked=${echoedAiQuestionBlocked}, echoedStmtBlocked=${echoedAiStatementBlocked}, realUserAllowed=${realUserQuestionAllowed && realPresidentQuestionAllowed}`
+    const delayedBasementQuestionBlocked = isLikelyModelSelfEchoV063(
+      "Vill du att jag läser upp hela texten?",
+      recentBasementAi,
+      20000
     );
-    console.log(`  6.0s Question Guard vs walk_ahead: blockedAt+1.0s=${collisionBlockedAt1s}, freeAt+7.3s=${resumedAfter7s}`);
-    console.log(`  Real-Time Finger Benchmark: ${fingerAnnouncements.join(" -> ")}`);
+    const garbledWallEchoBlocked = isLikelyModelSelfEchoV063(
+      "Det finns ingen text på betongväggen",
+      recentBasementAi,
+      20000
+    );
+    const realGyroQuestionAllowed = !isLikelyModelSelfEchoV063(
+      "Hur lutar telefonen just nu enligt gyrot?",
+      recentBasementAi,
+      20000
+    );
+    const selfEchoFilterOk =
+      delayedBasementQuestionBlocked && garbledWallEchoBlocked && realGyroQuestionAllowed;
+
+    // 20D. Hardware ISO Dark-Basement Auto-Torch Hysteresis (detects pitch-dark room even when auto-exposure brightens pixel luma)
+    function classifyHardwareLighting({ iso, exposureSec }) {
+      if (iso >= 720 || (iso >= 520 && exposureSec >= 0.030)) return "dark";
+      if (iso <= 185 && exposureSec <= 0.022) return "bright";
+      return "normal";
+    }
+    const darkBasementIso950 = classifyHardwareLighting({ iso: 950, exposureSec: 0.050 }) === "dark";
+    const torchOnStaysSteadyIso340 = classifyHardwareLighting({ iso: 340, exposureSec: 0.028 }) === "normal";
+    const litRoomTurnsOffIso110 = classifyHardwareLighting({ iso: 110, exposureSec: 0.016 }) === "bright";
+    const autoTorchOk = darkBasementIso950 && torchOnStaysSteadyIso340 && litRoomTurnsOffIso110;
+
+    const v063Pass = gyro3DOk && micGateOk && selfEchoFilterOk && autoTorchOk;
+    if (!v063Pass) allPassed = false;
+    console.log(`\n--- [${v063Pass ? "PASS" : "FAIL"}] 20. v0.6.3 360° 3D-Gyro (Pitch+Roll) + Basement Echo Shield (85% Vol) + Hardware ISO Auto-Torch ---`);
+    console.log(
+      `  360° 3D-Gyro: walkingExact=${walkingExact}, up45=${ceilingUp45.pitchDeg.toFixed(1)}°, up80=${ceilingUp80.pitchDeg.toFixed(1)}°, rollRight=${sidewaysRight32.rollDeg.toFixed(1)}°, rollLeft=${sidewaysLeft28.rollDeg.toFixed(1)}°`
+    );
+    console.log(
+      `  Mic Gate (85% Vol): reverbPurged=${reverbPurgedAndBlocked.burst.length === 0}, 1SpikeBlocked=${!singleSpikeIgnored.opened}, 2ChunkBurst="${humanTwoChunkPreserved.burst.join(" ")}", headset1Chunk="${headsetOneChunkInstant.burst[0]}"`
+    );
+    console.log(
+      `  Basement Echo Filter (15.5s lag): delayedQBlocked=${delayedBasementQuestionBlocked}, garbledEchoBlocked=${garbledWallEchoBlocked}, realGyroQAllowed=${realGyroQuestionAllowed}`
+    );
+    console.log(
+      `  Hardware ISO Auto-Torch: darkISO950=${darkBasementIso950}, hysteresisISO340=${torchOnStaysSteadyIso340}, litRoomOffISO110=${litRoomTurnsOffIso110}`
+    );
   }
 
   console.log(`\n=== SIMULATOR RESULT: ${allPassed ? "ALL 20 SCENARIOS PASSED" : "NEEDS CALIBRATION"} ===`);

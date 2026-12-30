@@ -8,17 +8,22 @@ import QuartzCore
 import UIKit
 import Vision
 
-/// Local offline Apple Vision inspection result (Swedish/English OCR + EAN/QR barcodes + 21-point 3D hand/finger counting).
+/// Local offline Apple Vision inspection result (on-demand Swedish/English OCR + EAN/QR barcodes; zero background hand-pose drain).
 struct LocalVisionDetailResult: Sendable {
     let recognizedText: String?
     let barcodeSummary: String?
-    let handCount: Int
-    let extendedFingerCount: Int
+}
+
+/// Zero-CPU hardware camera sensor exposure snapshot (ISO + shutter duration) for reliable dark-basement auto-torch.
+enum HardwareLightingState: Sendable {
+    case dark
+    case normal
+    case bright
 }
 
 /// Native 30 FPS 4:3 wide-angle camera (with automatic iOS 17+ external smart-glasses camera discovery)
-/// + 50 Hz CoreMotion (chest-mount & handheld orientation-invariant) + offline Apple Vision OCR & hand-pose
-/// + low-light torch pipeline.
+/// + 50 Hz CoreMotion 3D-gravity orientation (fold-free pitch + sideways roll + yaw)
+/// + on-demand offline Apple Vision OCR + hardware ISO low-light torch pipeline.
 final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private struct PendingSnapshotRequest {
         let maxDim: CGFloat
@@ -30,7 +35,7 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
     private let captureSession = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "se.ledsagare.video", qos: .userInteractive)
     private let jpegQueue = DispatchQueue(label: "se.ledsagare.live.jpeg", qos: .utility)
-    private let visionDetailQueue = DispatchQueue(label: "se.ledsagare.vision.detail", qos: .userInitiated)
+    private let visionDetailQueue = DispatchQueue(label: "se.ledsagare.vision.detail", qos: .utility)
     private let motionManager = CMMotionManager()
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     private let motionQueue: OperationQueue = {
@@ -52,9 +57,12 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
     private var lastLiveJpegDispatchTime: Double = 0
     private let stateLock = NSLock()
     private var _liveStreamingEnabled = false
-    private var _highDetailLiveStream = true
+    private var _highDetailLiveStream = false
+    private var _liveStreamIntervalSec: Double = 1.35
     private var _isTorchActive = false
     private var _activeCameraName = "Bakre vidvinkel"
+    private var _latestCameraIso: Float = 100
+    private var _latestExposureSec: Double = 0.02
     private var observersInstalled = false
     private let liveJpegBusyLock = NSLock()
     private var isEncodingLiveJpeg = false
@@ -72,8 +80,8 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
         }
     }
 
-    /// When true (stationary / slow walk / watching TV / conversation), streams crisp 768px @ 0.64 frames to Gemini Live.
-    /// When false (fast walking), streams lighter 576px @ 0.56 frames for minimal mobile latency.
+    /// When true (active voice conversation), streams 768px @ 0.62 frames to Gemini Live.
+    /// When false (Cool-Idle / brisk walking), streams cool 608px @ 0.56 frames for minimal heat & battery drain.
     var highDetailLiveStream: Bool {
         get {
             stateLock.lock()
@@ -83,6 +91,21 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
         set {
             stateLock.lock()
             _highDetailLiveStream = newValue
+            stateLock.unlock()
+        }
+    }
+
+    /// Adaptive background JPEG interval: 1.75s in quiet stationary Cool-Idle, ~1.05s during active walking or conversation.
+    var liveStreamIntervalSec: Double {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _liveStreamIntervalSec
+        }
+        set {
+            let clamped = max(0.75, min(3.0, newValue))
+            stateLock.lock()
+            _liveStreamIntervalSec = clamped
             stateLock.unlock()
         }
     }
@@ -97,6 +120,21 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
         stateLock.lock()
         defer { stateLock.unlock() }
         return _activeCameraName
+    }
+
+    /// Zero-CPU hardware ISO + shutter exposure dark/bright detector (immune to iPhone auto-exposure digital brightening in dark basements).
+    func sampleHardwareLightingState() -> HardwareLightingState {
+        stateLock.lock()
+        let iso = _latestCameraIso
+        let expSec = _latestExposureSec
+        stateLock.unlock()
+        if (iso >= 680.0 && expSec >= 0.028) || iso >= 920.0 {
+            return .dark
+        }
+        if iso <= 185.0 && expSec <= 0.020 {
+            return .bright
+        }
+        return .normal
     }
 
     var onFpsUpdate: ((Double, Double) -> Void)?
@@ -439,11 +477,17 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
         motionManager.startDeviceMotionUpdates(using: frame, to: motionQueue) { [weak self] motion, _ in
             guard let self, let motion else { return }
             let now = CACurrentMediaTime()
-            let pitchDeg = (motion.attitude.pitch * 180.0 / .pi) - 90.0
 
             let ua = motion.userAcceleration
             let g = motion.gravity
             let gNorm = max(0.5, sqrt(g.x * g.x + g.y * g.y + g.z * g.z))
+            // 360° singularity-free 3D gravity pitch & sideways roll in iOS portrait (+X right, +Y top, +Z out of screen):
+            // Matches `(attitude.pitch * 180 / .pi) - 90` to 0.00° across all downward/level walking angles [-90° ... 0°],
+            // while continuing smoothly through +1° ... +90° when tilting upward toward ceiling lamps (never folding negative!).
+            let pitchDeg = atan2(g.z, -g.y) * 180.0 / .pi
+            let yzNorm = max(0.001, sqrt(g.y * g.y + g.z * g.z))
+            let rollDeg = atan2(g.x, yzNorm) * 180.0 / .pi
+
             let signedVerticalAccelMps2 = ((ua.x * g.x + ua.y * g.y + ua.z * g.z) / gNorm) * 9.81
             let gravityZRatio = abs(g.z) / gNorm
 
@@ -460,6 +504,7 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
             let reading = MotionReading(
                 pitchDeg: pitchDeg,
+                rollDeg: rollDeg,
                 signedVerticalAccelMps2: signedVerticalAccelMps2,
                 gravityZRatio: gravityZRatio,
                 yawRateDegPerSec: worldYawRateDeg,
@@ -487,6 +532,18 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
         frameCountWindow += 1
         let elapsed = now - lastFpsReportTime
+        if frameCountWindow == 1 || elapsed >= 1.0 {
+            if let dev = videoDevice {
+                let isoVal = dev.iso
+                let expVal = CMTimeGetSeconds(dev.exposureDuration)
+                stateLock.lock()
+                _latestCameraIso = isoVal
+                if expVal.isFinite && expVal > 0 {
+                    _latestExposureSec = expVal
+                }
+                stateLock.unlock()
+            }
+        }
         if elapsed >= 1.0 {
             let fps = Double(frameCountWindow) / elapsed
             let worstMs = worstFrameMsWindow
@@ -499,12 +556,11 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
         if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
             onFrame?(pixelBuffer, now)
 
-            // Non-blocking 1.0 Hz JPEG stream for Layer 1 (Gemini 4.0 Live):
-            // Uses sharp 768px @ 0.64 when stationary/watching TV/talking (counts fingers & reads TV!),
-            // and 576px @ 0.56 during brisk walking, releasing CVPixelBuffer IMMEDIATELY!
+            // Non-blocking adaptive JPEG stream for Layer 1 (Gemini 4.0 Live):
+            // 1.75s @ 608px in quiet Cool-Idle, ~1.05s during active walking or conversation (768px when talking).
             if liveStreamingEnabled,
                onLiveJpegFrame != nil,
-               (now - lastLiveJpegDispatchTime) >= 0.95 {
+               (now - lastLiveJpegDispatchTime) >= self.liveStreamIntervalSec {
                 var shouldDispatch = false
                 liveJpegBusyLock.lock()
                 if !isEncodingLiveJpeg {
@@ -516,8 +572,8 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
                 if shouldDispatch {
                     lastLiveJpegDispatchTime = now
                     let useHiDetail = self.highDetailLiveStream
-                    let liveDim: CGFloat = useHiDetail ? 768.0 : 576.0
-                    let liveQual: CGFloat = useHiDetail ? 0.64 : 0.56
+                    let liveDim: CGFloat = useHiDetail ? 768.0 : 608.0
+                    let liveQual: CGFloat = useHiDetail ? 0.62 : 0.56
                     if let cgImage = renderUprightCGImage(from: pixelBuffer, maxDim: liveDim) {
                         jpegQueue.async { [weak self] in
                             defer {
@@ -543,14 +599,14 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
                 pendingSnapshotRequests.removeAll(keepingCapacity: true)
                 let maxRequestedDim = requests.map(\.maxDim).max() ?? 768.0
                 let renderedCg = renderUprightCGImage(from: pixelBuffer, maxDim: maxRequestedDim)
-                // Release CVPixelBuffer immediately; run JPEG compression & Apple Vision OCR + HandPose off videoQueue!
+                // Release CVPixelBuffer immediately; run JPEG compression & on-demand Apple Vision OCR/barcode off videoQueue!
                 visionDetailQueue.async {
                     guard let cg = renderedCg else {
                         for req in requests { req.completion(nil, nil) }
                         return
                     }
                     let needsVision = requests.contains(where: \.runLocalVision)
-                    let visionResult: LocalVisionDetailResult? = needsVision ? Self.analyzeTextAndHandsSynchronously(in: cg) : nil
+                    let visionResult: LocalVisionDetailResult? = needsVision ? Self.analyzeTextAndBarcodesSynchronously(in: cg) : nil
                     for req in requests {
                         let jpegData = UIImage(cgImage: cg).jpegData(compressionQuality: req.quality)
                         req.completion(jpegData, req.runLocalVision ? visionResult : nil)
@@ -573,8 +629,8 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
         return ciContext.createCGImage(scaled, from: scaled.extent)
     }
 
-    /// Runs 100% offline Apple Vision Neural-Engine Swedish/English OCR + 21-point 3D Hand/Finger counting in ~45 ms.
-    private static func analyzeTextAndHandsSynchronously(in cgImage: CGImage) -> LocalVisionDetailResult {
+    /// Runs 100% offline on-demand Apple Vision Swedish/English OCR + EAN/QR barcode scan (zero background hand-pose ANE contention).
+    private static func analyzeTextAndBarcodesSynchronously(in cgImage: CGImage) -> LocalVisionDetailResult {
         var lines: [(midY: CGFloat, text: String)] = []
         let textRequest = VNRecognizeTextRequest { req, _ in
             guard let observations = req.results as? [VNRecognizedTextObservation] else { return }
@@ -591,13 +647,10 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
         textRequest.recognitionLanguages = ["sv-SE", "en-US"]
         textRequest.minimumTextHeight = 0.010
 
-        let handRequest = VNDetectHumanHandPoseRequest()
-        handRequest.maximumHandCount = 2
-
         let barcodeRequest = VNDetectBarcodesRequest()
 
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
-        try? handler.perform([textRequest, handRequest, barcodeRequest])
+        try? handler.perform([textRequest, barcodeRequest])
 
         var recognizedText: String?
         if !lines.isEmpty {
@@ -612,57 +665,6 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
             let joined = uniqueLines.joined(separator: ". ")
             if !joined.isEmpty {
                 recognizedText = String(joined.prefix(360))
-            }
-        }
-
-        var detectedHands = 0
-        var totalExtendedFingers = 0
-        for hand in handRequest.results ?? [] where hand.confidence >= 0.40 {
-            guard let wrist = try? hand.recognizedPoint(.wrist), wrist.confidence >= 0.25 else { continue }
-            detectedHands += 1
-
-            let fingerJoints: [(
-                VNHumanHandPoseObservation.JointName,
-                VNHumanHandPoseObservation.JointName,
-                VNHumanHandPoseObservation.JointName
-            )] = [
-                (.indexTip, .indexPIP, .indexMCP),
-                (.middleTip, .middlePIP, .middleMCP),
-                (.ringTip, .ringPIP, .ringMCP),
-                (.littleTip, .littlePIP, .littleMCP)
-            ]
-            for (tipJoint, pipJoint, mcpJoint) in fingerJoints {
-                if let tip = try? hand.recognizedPoint(tipJoint),
-                   let pip = try? hand.recognizedPoint(pipJoint),
-                   tip.confidence >= 0.32,
-                   pip.confidence >= 0.28 {
-                    let tipToWrist = hypot(tip.location.x - wrist.location.x, tip.location.y - wrist.location.y)
-                    let pipToWrist = max(0.01, hypot(pip.location.x - wrist.location.x, pip.location.y - wrist.location.y))
-                    if let mcp = try? hand.recognizedPoint(mcpJoint), mcp.confidence >= 0.25 {
-                        let tipToMcp = hypot(tip.location.x - mcp.location.x, tip.location.y - mcp.location.y)
-                        let pipToMcp = max(0.01, hypot(pip.location.x - mcp.location.x, pip.location.y - mcp.location.y))
-                        if tipToWrist >= pipToWrist * 1.13 && tipToMcp >= pipToMcp * 1.12 {
-                            totalExtendedFingers += 1
-                        }
-                    } else if tipToWrist >= pipToWrist * 1.15 {
-                        totalExtendedFingers += 1
-                    }
-                }
-            }
-
-            if let thumbTip = try? hand.recognizedPoint(.thumbTip),
-               let thumbIp = try? hand.recognizedPoint(.thumbIP),
-               let pinkyMcp = try? hand.recognizedPoint(.littleMCP),
-               let indexMcp = try? hand.recognizedPoint(.indexMCP),
-               thumbTip.confidence >= 0.32,
-               thumbIp.confidence >= 0.28,
-               pinkyMcp.confidence >= 0.25 {
-                let tipToPinky = hypot(thumbTip.location.x - pinkyMcp.location.x, thumbTip.location.y - pinkyMcp.location.y)
-                let ipToPinky = max(0.01, hypot(thumbIp.location.x - pinkyMcp.location.x, thumbIp.location.y - pinkyMcp.location.y))
-                let tipToIndex = hypot(thumbTip.location.x - indexMcp.location.x, thumbTip.location.y - indexMcp.location.y)
-                if tipToPinky >= ipToPinky * 1.12 && tipToIndex >= 0.045 {
-                    totalExtendedFingers += 1
-                }
             }
         }
 
@@ -681,9 +683,7 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
         return LocalVisionDetailResult(
             recognizedText: recognizedText,
-            barcodeSummary: barcodeSummary,
-            handCount: detectedHands,
-            extendedFingerCount: totalExtendedFingers
+            barcodeSummary: barcodeSummary
         )
     }
 }

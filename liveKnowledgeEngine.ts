@@ -26,7 +26,7 @@ export interface LiveLocationSnapshot {
 }
 
 const HTTP_HEADERS_SV = {
-  "User-Agent": "LedsagareAccessibilityAssistant/0.6.2 (+https://remix-ledsagare-1-1-2361.ai.studio)",
+  "User-Agent": "LedsagareAccessibilityAssistant/0.6.3 (+https://remix-ledsagare-1-1-2361.ai.studio)",
   "Accept-Language": "sv-SE,sv;q=0.95,en;q=0.7",
 };
 

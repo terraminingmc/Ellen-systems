@@ -150,6 +150,9 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     private let stopHaptic = UIImpactFeedbackGenerator(style: .heavy)
     private let startHaptic = UINotificationFeedbackGenerator()
     private let cautionHaptic = UINotificationFeedbackGenerator()
+    private let applePayMediumHaptic = UIImpactFeedbackGenerator(style: .medium)
+    private let applePayRigidHaptic = UIImpactFeedbackGenerator(style: .rigid)
+    private let softLookupHaptic = UIImpactFeedbackGenerator(style: .soft)
 
     private var renderFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
     private var isRunning = false
@@ -193,6 +196,9 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         stopHaptic.prepare()
         startHaptic.prepare()
         cautionHaptic.prepare()
+        applePayMediumHaptic.prepare()
+        applePayRigidHaptic.prepare()
+        softLookupHaptic.prepare()
         installObserversIfNeeded()
     }
 
@@ -220,12 +226,12 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     /// True while Gemini Live cloud voice audio is currently playing or bridging brief inter-sentence pauses on the loudspeaker.
-    /// Holds 1.35s at >=75% loudspeaker volume (1.05s below) so multi-sentence AI answers never drop `cloudPlaying` mid-reply, and 0.12s on headsets.
+    /// Holds 1.50s at >=70% loudspeaker volume (1.15s below) so multi-sentence AI answers never drop `cloudPlaying` mid-reply, and 0.12s on headsets.
     var isCloudAudioPlaying: Bool {
         if isExternalHeadsetOrGlassesRoute {
             return cloudRingBuffer.isPlayingOrDraining(tailSec: 0.12)
         }
-        let speakerTail = currentOutputVolume >= 0.75 ? 1.35 : 1.05
+        let speakerTail = currentOutputVolume >= 0.70 ? 1.50 : 1.15
         return cloudRingBuffer.isPlayingOrDraining(tailSec: speakerTail)
     }
 
@@ -458,10 +464,25 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         return 0.0
     }
 
-    /// Plays a clear ascending 2-tone chime through AVAudioEngine (always audible + AEC-cancelled).
+    /// Plays a warm, muffled, resonant Apple Pay-inspired low two-note acoustic fifth (D4 -> A4) through AVAudioEngine (AEC-cancelled).
     func playStartChime() {
-        markLocalAudioWindow(seconds: 0.75)
-        playToneSequence([(660, 0.12, 0.75), (0, 0.04, 0.0), (880, 0.16, 0.82)], label: "start_chime", pan: 0.0)
+        markLocalAudioWindow(seconds: 0.62)
+        playWarmAcousticSequence(
+            [(freqHz: 293.66, durationSec: 0.115, gain: 0.68), (freqHz: 440.00, durationSec: 0.235, gain: 0.74)],
+            label: "apple_pay_start"
+        )
+    }
+
+    /// Plays a subtle 36 ms muffled wooden confirmation tap when Ellen performs a GPS/weather/news/detail lookup.
+    func playLookupTick() {
+        markLocalAudioWindow(seconds: 0.14)
+        DispatchQueue.main.async { [weak self] in
+            self?.softLookupHaptic.impactOccurred(intensity: 0.45)
+        }
+        playWarmAcousticSequence(
+            [(freqHz: 220.0, durationSec: 0.038, gain: 0.26)],
+            label: "lookup_tick"
+        )
     }
 
     /// Plays an unmistakable sharp directional double-beep through AVAudioEngine for acute stop alerts.
@@ -505,11 +526,17 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
         playToneSequence([(659.25, 0.07, 0.55), (0, 0.025, 0.0), (987.77, 0.11, 0.62)], label: "finder_locked", pan: clampedPan)
     }
 
-    /// Plays a short descending tone when stopping the session.
+    /// Plays a warm, muffled descending two-note acoustic fifth (A4 -> D4) when stopping the session.
     func playShutdownChime() {
         preemptCloudAudioImmediately()
-        markLocalAudioWindow(seconds: 0.6)
-        playToneSequence([(660, 0.09, 0.65), (0, 0.03, 0.0), (440, 0.12, 0.65)], label: "shutdown_chime", pan: 0.0)
+        markLocalAudioWindow(seconds: 0.52)
+        DispatchQueue.main.async { [weak self] in
+            self?.softLookupHaptic.impactOccurred(intensity: 0.65)
+        }
+        playWarmAcousticSequence(
+            [(freqHz: 440.00, durationSec: 0.105, gain: 0.60), (freqHz: 293.66, durationSec: 0.215, gain: 0.64)],
+            label: "apple_pay_shutdown"
+        )
     }
 
     /// Instant local Swedish voice feedback (100% offline) with directional stereo panning.
@@ -677,8 +704,12 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
     func triggerStartHaptic() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.startHaptic.prepare()
-            self.startHaptic.notificationOccurred(.success)
+            self.applePayMediumHaptic.prepare()
+            self.applePayRigidHaptic.prepare()
+            self.applePayMediumHaptic.impactOccurred(intensity: 0.78)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+                self.applePayRigidHaptic.impactOccurred(intensity: 0.95)
+            }
         }
     }
 
@@ -1085,6 +1116,73 @@ final class DuplexAudioEngine: NSObject, AVSpeechSynthesizerDelegate {
             }
             self.tonePlayerNode.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
             self.onAudioDiagnostic?("tone_played", "\(label) pan=\(String(format: "%.2f", clampedPan)) sr=\(Int(sampleRate)) eng=\(self.audioEngine.isRunning)")
+        }
+    }
+
+    /// Synthesizes a warm, muffled ("dov"), Apple Pay-style wooden/glass mallet sequence with sub-octave body and exponential acoustic decay.
+    private func playWarmAcousticSequence(
+        _ notes: [(freqHz: Double, durationSec: Double, gain: Float)],
+        label: String
+    ) {
+        engineQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let running = self.isRunning
+            let connected = self.isGraphConnected
+            let fmt = self.renderFormat
+            self.stateLock.unlock()
+            guard running else { return }
+
+            if !self.audioEngine.isRunning || !connected {
+                self.recoverEngineLocked(reason: "warm_tone_stopped")
+            }
+            self.stateLock.lock()
+            let graphReady = self.isGraphConnected
+            self.stateLock.unlock()
+            guard graphReady, self.audioEngine.isRunning else { return }
+
+            let sampleRate = fmt.sampleRate
+            let totalFrames = notes.reduce(0) { $0 + Int(sampleRate * $1.durationSec) }
+            guard totalFrames > 0,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(totalFrames)),
+                  let channel = buffer.floatChannelData?[0]
+            else { return }
+
+            buffer.frameLength = AVAudioFrameCount(totalFrames)
+            var offset = 0
+            for note in notes {
+                let count = Int(sampleRate * note.durationSec)
+                let attackFrames = max(1, min(Int(sampleRate * 0.008), count / 3))
+                let releaseFrames = max(1, min(Int(sampleRate * 0.014), count / 3))
+                let decayRate = note.durationSec <= 0.06 ? 52.0 : 10.5
+                for i in 0..<count {
+                    let t = Double(i) / sampleRate
+                    var attackEnv = 1.0
+                    if i < attackFrames {
+                        let p = Double(i) / Double(attackFrames)
+                        attackEnv = 0.5 * (1.0 - cos(Double.pi * p))
+                    }
+                    var tailEnv = 1.0
+                    if i > count - releaseFrames {
+                        tailEnv = Double(count - i) / Double(releaseFrames)
+                    }
+                    let bodyDecay = exp(-t * decayRate)
+                    let overtoneDecay = exp(-t * (decayRate * 2.4))
+                    let w = 2.0 * Double.pi * note.freqHz * t
+                    // Warm muffled mallet blend: fundamental + soft sub-octave body + fast-decaying 2nd harmonic (no harsh upper buzz)
+                    let wave = 0.74 * sin(w) + 0.20 * sin(0.5 * w) + 0.08 * sin(2.0 * w) * overtoneDecay
+                    let sample = Float(wave * attackEnv * bodyDecay * tailEnv) * note.gain
+                    channel[offset + i] = max(-0.92, min(0.92, sample))
+                }
+                offset += count
+            }
+
+            self.tonePlayerNode.pan = 0.0
+            if !self.tonePlayerNode.isPlaying {
+                self.tonePlayerNode.play()
+            }
+            self.tonePlayerNode.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+            self.onAudioDiagnostic?("tone_played", "\(label) sr=\(Int(sampleRate))")
         }
     }
 

@@ -29,6 +29,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
     private let stateLock = NSLock()
     private var _isReady = false
+    private var _socketReadyAt: Double = 0
 
     private var desiredConnected = false
     private var activeSessionId = ""
@@ -41,6 +42,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         set {
             stateLock.lock()
             _isReady = newValue
+            if !newValue {
+                _socketReadyAt = 0
+            }
             stateLock.unlock()
         }
     }
@@ -51,6 +55,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private var turnsCompletedCount = 0
     private var latestLocationPayload: [String: Any]?
     private var latestLocationStatusPayload: [String: Any]?
+    private var latestMotionPayload: [String: Any]?
 
     // Callbacks (dispatched on background `queue` unless noted; callers hop to main/audio queue as needed)
     var onStatusChange: ((String) -> Void)?
@@ -65,6 +70,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     var onGoAway: (() -> Void)?
     var onToolCall: ((String, String, [String: Any]) -> Void)?
     var onRequestLocationRefresh: (() -> Void)?
+    var onRequestLocalDetail: (() -> Void)?
+    var onToolLookupAck: ((String) -> Void)?
     var onDiagnostic: ((String, String) -> Void)?
 
     init(baseWsUrl: String = "wss://remix-ledsagare-1-1-2361.ai.studio/live") {
@@ -75,6 +82,14 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     /// Lock-protected non-blocking read (<0.001 ms) — never blocks MainActor or micEmitQueue on `queue.sync`!
     var isLiveReady: Bool {
         isReady
+    }
+
+    /// Seconds elapsed since current `/live` WebSocket became ready (used for proactive quiet ~245s rotation before Cloud Run's 300s timeout).
+    var connectionAgeSec: Double {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard _isReady, _socketReadyAt > 0 else { return 0 }
+        return max(0, CACurrentMediaTime() - _socketReadyAt)
     }
 
     func connect(sessionId: String) {
@@ -175,6 +190,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     func sendTurnPrompt(
         type: String,
         pitchDeg: Double,
+        rollDeg: Double = 0,
+        headingDeg: Double = 0,
         speedMps: Double,
         motionState: String,
         syncContext: [String: Any],
@@ -185,6 +202,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             var payload: [String: Any] = [
                 "type": type,
                 "pitchDeg": pitchDeg.rounded(),
+                "rollDeg": rollDeg.rounded(),
+                "headingDeg": headingDeg.rounded(),
                 "speedMps": (speedMps * 100).rounded() / 100,
                 "motionState": motionState,
                 "syncContext": syncContext
@@ -197,19 +216,42 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    /// Streams offline Apple Vision OCR, barcode, and 3D finger-pose context to the `/live` bridge cache
+    /// Streams live 3D phone orientation (`pitchDeg`, `rollDeg`, `headingDeg`, `speedMps`, `motionState`) to `/live`
+    /// without interrupting an active voice stream so `get_phone_orientation` always reflects real-time gyro state.
+    func sendMotionContext(
+        pitchDeg: Double,
+        rollDeg: Double,
+        headingDeg: Double,
+        speedMps: Double,
+        motionState: String
+    ) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let payload: [String: Any] = [
+                "type": "motion_context",
+                "pitchDeg": pitchDeg.rounded(),
+                "rollDeg": rollDeg.rounded(),
+                "headingDeg": headingDeg.rounded(),
+                "speedMps": (speedMps * 100).rounded() / 100,
+                "motionState": motionState
+            ]
+            self.latestMotionPayload = payload
+            if self.isReady {
+                self.sendJsonLocked(payload)
+            }
+        }
+    }
+
+    /// Streams on-demand offline Apple Vision OCR & barcode context to the `/live` bridge cache
     /// WITHOUT closing or interrupting an active user voice stream (`0x02` audio VAD).
-    func sendVisionContext(localOcrText: String?, barcodeSummary: String?, handSummary: String?) {
+    func sendVisionContext(localOcrText: String?, barcodeSummary: String?) {
         let ocr = localOcrText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let bc = barcodeSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let hand = handSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !ocr.isEmpty || !bc.isEmpty || !hand.isEmpty else { return }
+        var payload: [String: Any] = ["type": "vision_context"]
+        if !ocr.isEmpty { payload["localOcrText"] = ocr }
+        if !bc.isEmpty { payload["barcodeSummary"] = bc }
         queue.async { [weak self] in
             guard let self, self.isReady else { return }
-            var payload: [String: Any] = ["type": "vision_context"]
-            if !ocr.isEmpty { payload["localOcrText"] = ocr }
-            if !bc.isEmpty { payload["barcodeSummary"] = bc }
-            if !hand.isEmpty { payload["handSummary"] = hand }
             self.sendJsonLocked(payload)
         }
     }
@@ -368,7 +410,10 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
         switch type {
         case "ready":
-            isReady = true
+            stateLock.lock()
+            _isReady = true
+            _socketReadyAt = CACurrentMediaTime()
+            stateLock.unlock()
             reconnectBackoffStep = 0
             if let locStatus = latestLocationStatusPayload {
                 sendJsonLocked(locStatus)
@@ -376,12 +421,22 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             if let loc = latestLocationPayload {
                 sendJsonLocked(loc)
             }
+            if let mot = latestMotionPayload {
+                sendJsonLocked(mot)
+            }
             onStatusChange?("Ansluten")
             onDiagnostic?("live_ready", isReconnectAttempt ? "reconnected" : "initial")
             onReady?(isReconnectAttempt)
 
         case "request_location_refresh":
             onRequestLocationRefresh?()
+
+        case "request_local_detail":
+            onRequestLocalDetail?()
+
+        case "tool_lookup_ack":
+            let toolName = (json["tool"] as? String) ?? "lookup"
+            onToolLookupAck?(toolName)
 
         case "interrupted":
             onInterrupted?()

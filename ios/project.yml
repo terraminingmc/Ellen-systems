@@ -11,8 +11,8 @@ settings:
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-    MARKETING_VERSION: "0.6.2"
-    CURRENT_PROJECT_VERSION: "25"
+    MARKETING_VERSION: "0.6.3"
+    CURRENT_PROJECT_VERSION: "27"
     DEVELOPMENT_TEAM: ""
 
 targets:
@@ -33,14 +33,14 @@ targets:
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""
         ENABLE_BITCODE: NO
-        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: Ledsagare/Info.plist
       properties:
-        CFBundleDisplayName: Ledsagare
-        CFBundleName: Ledsagare
-        CFBundleShortVersionString: "0.6.2"
-        CFBundleVersion: "25"
+        CFBundleDisplayName: Ellen
+        CFBundleName: Ellen
+        CFBundleShortVersionString: "0.6.3"
+        CFBundleVersion: "27"
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         UIRequiresFullScreen: true
@@ -48,10 +48,10 @@ targets:
           - UIInterfaceOrientationPortrait
         UIBackgroundModes:
           - audio
-        NSCameraUsageDescription: "Ledsagare använder kameran i realtid för att upptäcka hinder och beskriva omgivningen."
-        NSMicrophoneUsageDescription: "Ledsagare använder mikrofonen för röstkommandon och full-duplex samtal."
-        NSMotionUsageDescription: "Ledsagare använder rörelsesensorer för att mäta gånghastighet och riktning."
-        NSLocationWhenInUseUsageDescription: "Ledsagare använder din GPS-plats för att läsa upp exakt gata och husnummer samt svara på väder och platser i närheten."
+        NSCameraUsageDescription: "Ellen använder kameran i realtid för att upptäcka hinder och beskriva omgivningen."
+        NSMicrophoneUsageDescription: "Ellen använder mikrofonen för röstkommandon och naturliga samtal."
+        NSMotionUsageDescription: "Ellen använder rörelsesensorer för att mäta gånghastighet, lutning och riktning."
+        NSLocationWhenInUseUsageDescription: "Ellen använder din GPS-plats för att läsa upp exakt gata och husnummer samt svara på väder och platser i närheten."
 
 schemes:
   Ledsagare:

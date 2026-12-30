@@ -3,58 +3,73 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var coordinator = GuideCoordinator()
     @State private var showingDiagnostics = false
+    @State private var oledDimmed = false
+    @State private var lastTouchAt = Date()
 
-    private static let spotifyEmerald = Color(red: 0.118, green: 0.843, blue: 0.376)
-    private static let obsidianTop = Color(red: 0.035, green: 0.043, blue: 0.059)
-    private static let obsidianBottom = Color(red: 0.055, green: 0.075, blue: 0.098)
-    private static let surfaceElevated = Color(red: 0.098, green: 0.118, blue: 0.149)
+    private let dimTimer = Timer.publish(every: 2.0, on: .main, in: .common).autoconnect()
+
+    private static let nordicEmerald = Color(red: 0.114, green: 0.835, blue: 0.431)
+    private static let nordicJadeDeep = Color(red: 0.043, green: 0.365, blue: 0.243)
+    private static let obsidianTop = Color(red: 0.027, green: 0.035, blue: 0.047)
+    private static let obsidianBottom = Color(red: 0.047, green: 0.063, blue: 0.082)
+    private static let titaniumSurface = Color(red: 0.094, green: 0.114, blue: 0.141)
 
     var body: some View {
         ZStack {
-            // Deep commercial dark canvas with subtle state-reactive ambient radial glow
+            // Brushed midnight obsidian canvas
             LinearGradient(
                 colors: [Self.obsidianTop, Self.obsidianBottom],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
+                startPoint: .top,
+                endPoint: .bottom
             )
             .ignoresSafeArea()
 
+            // Subtle ambient studio aura
             RadialGradient(
-                colors: [ambientGlowColor.opacity(coordinator.isActive ? 0.24 : 0.10), Color.clear],
+                colors: [ambientGlowColor.opacity(coordinator.isActive ? 0.22 : 0.09), Color.clear],
                 center: .center,
-                startRadius: 24,
-                endRadius: 340
+                startRadius: 16,
+                endRadius: 320
             )
             .ignoresSafeArea()
             .animation(.easeInOut(duration: 0.45), value: coordinator.stateMachine.state)
 
             VStack(spacing: 0) {
-                // Minimalist top bar
+                // Clean Scandinavian top bar — zero version clutter
                 HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Ledsagare")
-                            .font(.system(size: 24, weight: .bold, design: .rounded))
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text("Ellen")
+                            .font(.system(size: 26, weight: .semibold, design: .default))
+                            .tracking(-0.6)
                             .foregroundColor(.white)
-                        Text("Version 0.6.2")
-                            .font(.system(size: 12, weight: .medium))
+
+                        Text("Din visuella ledsagare")
+                            .font(.system(size: 13, weight: .medium, design: .default))
+                            .tracking(0.2)
                             .foregroundColor(.white.opacity(0.46))
                     }
                     .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Ellen, din visuella ledsagare")
 
                     Spacer()
 
                     Button(action: {
+                        wakeScreen()
                         showingDiagnostics = true
                     }) {
-                        Image(systemName: "waveform")
-                            .font(.system(size: 15, weight: .semibold))
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 15, weight: .medium))
                             .foregroundColor(.white.opacity(0.72))
-                            .frame(width: 40, height: 40)
-                            .background(Color.white.opacity(0.07))
+                            .frame(width: 44, height: 44)
+                            .background(Color.white.opacity(0.05))
                             .clipShape(Circle())
+                            .overlay(
+                                Circle()
+                                    .stroke(Color.white.opacity(0.10), lineWidth: 0.75)
+                            )
                     }
                     .accessibilityLabel("Teknisk status")
-                    .accessibilityHint("Visar bildfrekvens, modellstatus och kopiering av logg")
+                    .accessibilityHint("Visar driftstatus och kopiering av teknisk logg")
                     .accessibilityHidden(coordinator.isActive)
                 }
                 .padding(.horizontal, 24)
@@ -62,56 +77,95 @@ struct ContentView: View {
 
                 Spacer()
 
-                // Centerpiece: Organic audio/presence aura + clean live caption
-                VStack(spacing: 28) {
+                // Centerpiece: Nordic Aurora Smoked-Glass Acoustic Sphere (GPU-only scale & opacity, zero clipart)
+                VStack(spacing: 32) {
                     ZStack {
+                        // Outer precision satin bezel ring
                         Circle()
-                            .stroke(ambientGlowColor.opacity(coordinator.isActive ? 0.20 : 0.08), lineWidth: 1.5)
-                            .frame(width: outerRingSize, height: outerRingSize)
-
-                        Circle()
-                            .fill(ambientGlowColor.opacity(coordinator.isActive ? 0.14 : 0.05))
-                            .frame(width: middleRingSize, height: middleRingSize)
-
-                        Circle()
-                            .fill(
+                            .stroke(
                                 LinearGradient(
                                     colors: [
-                                        coordinator.isActive ? ambientGlowColor : Self.surfaceElevated,
-                                        coordinator.isActive ? ambientGlowColor.opacity(0.72) : Self.obsidianBottom
+                                        Color.white.opacity(coordinator.isActive ? 0.28 : 0.14),
+                                        ambientGlowColor.opacity(coordinator.isActive ? 0.34 : 0.10),
+                                        Color.white.opacity(0.04)
                                     ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 1.25
+                            )
+                            .frame(width: 188, height: 188)
+                            .scaleEffect(outerHaloScale)
+
+                        // Soft acoustic breathing field
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    colors: [
+                                        ambientGlowColor.opacity(coordinator.isActive ? 0.26 : 0.08),
+                                        Color.clear
+                                    ],
+                                    center: .center,
+                                    startRadius: 20,
+                                    endRadius: 96
                                 )
                             )
-                            .frame(width: 112, height: 112)
-                            .shadow(color: ambientGlowColor.opacity(coordinator.isActive ? 0.38 : 0.0), radius: 24, x: 0, y: 8)
+                            .frame(width: 176, height: 176)
+                            .scaleEffect(innerHaloScale)
 
-                        Image(systemName: centerSymbolName)
-                            .font(.system(size: 38, weight: .semibold))
-                            .foregroundColor(coordinator.isActive ? .black : .white.opacity(0.85))
+                        // Machined smoked-glass emerald sphere
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    colors: coordinator.isActive
+                                        ? [ambientGlowColor.opacity(0.92), Self.nordicJadeDeep, Self.obsidianTop]
+                                        : [Color(red: 0.14, green: 0.18, blue: 0.22), Self.obsidianBottom, Self.obsidianTop],
+                                    center: UnitPoint(x: 0.42, y: 0.32),
+                                    startRadius: 6,
+                                    endRadius: 76
+                                )
+                            )
+                            .frame(width: 124, height: 124)
+                            .overlay(
+                                Circle()
+                                    .stroke(
+                                        LinearGradient(
+                                            colors: [
+                                                Color.white.opacity(coordinator.isActive ? 0.42 : 0.20),
+                                                Color.white.opacity(0.03)
+                                            ],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        ),
+                                        lineWidth: 1
+                                    )
+                            )
+                            .shadow(
+                                color: ambientGlowColor.opacity(coordinator.isActive ? 0.36 : 0.06),
+                                radius: 28,
+                                x: 0,
+                                y: 12
+                            )
+                            .scaleEffect(orbCoreScale)
                     }
-                    .animation(.easeOut(duration: 0.22), value: coordinator.stateMachine.micLevelRms)
+                    .animation(.easeOut(duration: 0.18), value: coordinator.stateMachine.micLevelRms)
+                    .animation(.easeInOut(duration: 0.35), value: coordinator.stateMachine.state)
                     .accessibilityHidden(true)
 
                     VStack(spacing: 10) {
                         Text(headlineStateText)
-                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                            .font(.system(size: 23, weight: .semibold, design: .default))
+                            .tracking(-0.4)
                             .foregroundColor(.white)
                             .multilineTextAlignment(.center)
 
-                        if !coordinator.stateMachine.realtimeWatchLabelSv.isEmpty {
-                            Text(coordinator.stateMachine.realtimeWatchLabelSv)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(Self.spotifyEmerald)
-                        }
-
                         Text(liveSubtitleText)
-                            .font(.system(size: 16, weight: .regular))
-                            .foregroundColor(.white.opacity(0.74))
+                            .font(.system(size: 15, weight: .regular, design: .default))
+                            .lineSpacing(3)
+                            .foregroundColor(.white.opacity(0.68))
                             .multilineTextAlignment(.center)
                             .lineLimit(4)
-                            .frame(maxWidth: 320)
+                            .frame(maxWidth: 316)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.horizontal, 24)
@@ -120,53 +174,114 @@ struct ContentView: View {
 
                 Spacer()
 
-                // ONE single sleek elongated primary button
+                // Single jewel-crafted elongated primary CTA
                 Button(action: {
+                    wakeScreen()
                     coordinator.toggleSession()
                 }) {
-                    HStack(spacing: 12) {
-                        Image(systemName: coordinator.isActive ? "stop.fill" : "play.fill")
-                            .font(.system(size: 18, weight: .bold))
-                        Text(coordinator.isActive ? "Stoppa Ledsagare" : "Starta Ledsagare")
-                            .font(.system(size: 21, weight: .bold, design: .rounded))
-                    }
-                    .foregroundColor(coordinator.isActive ? .white : .black)
-                    .frame(maxWidth: .infinity, minHeight: 72)
-                    .background(
-                        Capsule()
-                            .fill(coordinator.isActive ? Self.surfaceElevated : Self.spotifyEmerald)
-                    )
-                    .overlay(
-                        Capsule()
-                            .stroke(Color.white.opacity(coordinator.isActive ? 0.18 : 0.0), lineWidth: 1)
-                    )
-                    .shadow(
-                        color: (coordinator.isActive ? Color.black : Self.spotifyEmerald).opacity(0.28),
-                        radius: 18,
-                        x: 0,
-                        y: 8
-                    )
+                    Text(coordinator.isActive ? "Stoppa ledsagare" : "Starta ledsagare")
+                        .font(.system(size: 19, weight: .semibold, design: .default))
+                        .tracking(-0.2)
+                        .foregroundColor(coordinator.isActive ? .white : Color(red: 0.02, green: 0.05, blue: 0.03))
+                        .frame(maxWidth: .infinity, minHeight: 68)
+                        .background(
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: coordinator.isActive
+                                            ? [Self.titaniumSurface, Color(red: 0.071, green: 0.086, blue: 0.110)]
+                                            : [Color(red: 0.145, green: 0.878, blue: 0.478), Self.nordicEmerald],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [
+                                            Color.white.opacity(coordinator.isActive ? 0.22 : 0.40),
+                                            Color.white.opacity(0.04)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    lineWidth: 1
+                                )
+                        )
+                        .shadow(
+                            color: (coordinator.isActive ? Color.black : Self.nordicEmerald).opacity(0.26),
+                            radius: 20,
+                            x: 0,
+                            y: 10
+                        )
                 }
-                .accessibilityLabel(coordinator.isActive ? "Stoppa Ledsagare" : "Starta Ledsagare")
+                .buttonStyle(LuxuryScaleButtonStyle())
+                .accessibilityLabel(coordinator.isActive ? "Stoppa ledsagare" : "Starta ledsagare")
                 .accessibilityHint(
                     coordinator.isActive
-                        ? "Stänger av kamera, lokal säkerhetsvakt och röstassistent"
-                        : "Startar kamera, lokal säkerhetsvakt och röstassistent. Allt styrs sedan med din röst"
+                        ? "Stänger av Ellen. Dubbeltryck med två fingrar var som helst på skärmen om du i stället vill ställa en röstfråga direkt."
+                        : "Startar Ellen med kamera, lokal säkerhet och röstsamtal."
                 )
                 .padding(.horizontal, 24)
-                .padding(.bottom, 26)
+                .padding(.bottom, 28)
+            }
+
+            // Automatic 20-second OLED battery & thermal veil during active walks (0 mW black OLED pixels, instant wake on touch)
+            if oledDimmed && coordinator.isActive {
+                Color.black.opacity(0.90)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    if oledDimmed {
+                        wakeScreen()
+                    } else {
+                        lastTouchAt = Date()
+                    }
+                }
+        )
+        .onReceive(dimTimer) { now in
+            guard coordinator.isActive else {
+                if oledDimmed {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        oledDimmed = false
+                    }
+                }
+                return
+            }
+            let st = coordinator.stateMachine.state
+            if st == .acuteStop || st == .caution || showingDiagnostics {
+                wakeScreen()
+                return
+            }
+            if !oledDimmed && now.timeIntervalSince(lastTouchAt) >= 20.0 {
+                withAnimation(.easeInOut(duration: 0.8)) {
+                    oledDimmed = true
+                }
+            }
+        }
+        .onChange(of: coordinator.isActive) { active in
+            lastTouchAt = Date()
+            if !active && oledDimmed {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    oledDimmed = false
+                }
             }
         }
         .sheet(isPresented: $showingDiagnostics) {
             DiagnosticsSheetView(coordinator: coordinator)
         }
         .accessibilityAction(.magicTap) {
+            wakeScreen()
             if coordinator.isActive {
-                if coordinator.stateMachine.state == .describing {
-                    coordinator.startVoiceDictation()
-                } else {
-                    coordinator.describeNow()
-                }
+                coordinator.startVoiceDictation()
             } else {
                 coordinator.toggleSession()
             }
@@ -174,61 +289,59 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
     }
 
-    private var micBoost: CGFloat {
+    private func wakeScreen() {
+        lastTouchAt = Date()
+        if oledDimmed {
+            withAnimation(.easeOut(duration: 0.16)) {
+                oledDimmed = false
+            }
+        }
+    }
+
+    private var normalizedMicBoost: CGFloat {
         guard coordinator.isActive else { return 0 }
-        return min(34, CGFloat(coordinator.stateMachine.micLevelRms) * 210)
+        return min(1.0, CGFloat(coordinator.stateMachine.micLevelRms) * 6.5)
     }
 
-    private var outerRingSize: CGFloat {
-        196 + micBoost
+    private var outerHaloScale: CGFloat {
+        1.0 + normalizedMicBoost * 0.14
     }
 
-    private var middleRingSize: CGFloat {
-        152 + (micBoost * 0.6)
+    private var innerHaloScale: CGFloat {
+        1.0 + normalizedMicBoost * 0.10
+    }
+
+    private var orbCoreScale: CGFloat {
+        1.0 + normalizedMicBoost * 0.045
     }
 
     private var ambientGlowColor: Color {
         switch coordinator.stateMachine.state {
         case .idle:
-            return Self.spotifyEmerald
+            return Self.nordicEmerald
         case .loading:
-            return Color(red: 0.25, green: 0.78, blue: 0.62)
+            return Color(red: 0.22, green: 0.78, blue: 0.58)
         case .listening:
-            return Self.spotifyEmerald
+            return Self.nordicEmerald
         case .describing:
-            return Color(red: 0.18, green: 0.86, blue: 0.68)
+            return Color(red: 0.16, green: 0.86, blue: 0.64)
         case .caution:
-            return Color.orange
+            return Color(red: 0.96, green: 0.62, blue: 0.14)
         case .acuteStop:
-            return Color.red
-        }
-    }
-
-    private var centerSymbolName: String {
-        switch coordinator.stateMachine.state {
-        case .idle:
-            return "waveform"
-        case .loading:
-            return "sparkles"
-        case .listening:
-            return "mic.fill"
-        case .describing:
-            return "speaker.wave.2.fill"
-        case .caution, .acuteStop:
-            return "hand.raised.fill"
+            return Color(red: 0.94, green: 0.27, blue: 0.27)
         }
     }
 
     private var headlineStateText: String {
         switch coordinator.stateMachine.state {
         case .idle:
-            return "Redo att ledsaga"
+            return "Redo när du är"
         case .loading:
-            return "Startar Ledsagare..."
+            return "Vaknar..."
         case .listening:
-            return "Lyssnar och vaktar"
+            return "Ellen lyssnar"
         case .describing:
-            return "Ledsagare talar"
+            return "Ellen talar"
         case .caution:
             return coordinator.stateMachine.statusMessage
         case .acuteStop:
@@ -238,12 +351,21 @@ struct ContentView: View {
 
     private var liveSubtitleText: String {
         if !coordinator.isActive {
-            return "Styrs helt med din röst när ledsagningen är igång."
+            return "Tryck för att starta. Allt sköts sedan naturligt med din röst."
         }
         if !coordinator.stateMachine.lastCloudTranscript.isEmpty {
             return coordinator.stateMachine.lastCloudTranscript
         }
-        return coordinator.stateMachine.statusMessage
+        return "Lokal säkerhetsvakt och direktsänd syn är igång."
+    }
+}
+
+private struct LuxuryScaleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.975 : 1.0)
+            .opacity(configuration.isPressed ? 0.92 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
@@ -255,16 +377,16 @@ private struct DiagnosticsSheetView: View {
         NavigationView {
             VStack(alignment: .leading, spacing: 14) {
                 Group {
-                    Text(String(format: "Kamera: %.1f bilder/s · YOLO: %.1f bilder/s (%.1f ms)", coordinator.stateMachine.cameraFps, coordinator.stateMachine.yoloFps, coordinator.stateMachine.yoloInferMs))
+                    Text(String(format: "Kamera: %.1f bilder/s · Sikte: %.1f bilder/s (%.1f ms)", coordinator.stateMachine.cameraFps, coordinator.stateMachine.yoloFps, coordinator.stateMachine.yoloInferMs))
                     Text("Modell: \(coordinator.stateMachine.yoloModelName)")
-                    Text("Närmaste hinder: \(coordinator.stateMachine.topObstacleLabel)")
-                    Text("Molnröst: \(coordinator.stateMachine.cloudLiveStatus)")
-                    Text(String(format: "Gång: %.2f m/s (%d steg) · Värme: %@", coordinator.stateMachine.walkingSpeedMps, coordinator.stateMachine.stepCount, coordinator.stateMachine.thermalLabelSv))
+                    Text("Närmaste objekt: \(coordinator.stateMachine.topObstacleLabel)")
+                    Text("Röstlänk: \(coordinator.stateMachine.cloudLiveStatus)")
+                    Text(String(format: "Rörelse: %.2f m/s (%d steg) · Temperatur: %@", coordinator.stateMachine.walkingSpeedMps, coordinator.stateMachine.stepCount, coordinator.stateMachine.thermalLabelSv))
                     Text("Ekosläckning: \(coordinator.stateMachine.voiceProcessingActive ? "Aktiv" : "Ej aktiv") · Ljud: \(coordinator.stateMachine.audioRouteLabel)")
-                    Text("Molnlogg: \(coordinator.stateMachine.cloudSyncStatus)")
+                    Text("Synkronisering: \(coordinator.stateMachine.cloudSyncStatus)")
                 }
-                .font(.system(size: 14, weight: .medium, design: .monospaced))
-                .foregroundColor(.white.opacity(0.9))
+                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                .foregroundColor(.white.opacity(0.88))
 
                 Spacer()
 
@@ -272,7 +394,7 @@ private struct DiagnosticsSheetView: View {
                     coordinator.copyMetricsToClipboard()
                 }) {
                     Text(coordinator.metricsCopiedRecently ? "Logg kopierad" : "Kopiera teknisk logg")
-                        .font(.system(size: 17, weight: .bold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(.black)
                         .frame(maxWidth: .infinity, minHeight: 54)
                         .background(Capsule().fill(Color.white))
@@ -280,8 +402,8 @@ private struct DiagnosticsSheetView: View {
             }
             .padding(22)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(Color(red: 0.05, green: 0.06, blue: 0.08).ignoresSafeArea())
-            .navigationTitle("Teknisk status v0.6.2")
+            .background(Color(red: 0.04, green: 0.05, blue: 0.07).ignoresSafeArea())
+            .navigationTitle("Teknisk status")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {

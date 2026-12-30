@@ -119,8 +119,11 @@ function GuideScreen() {
 
       <header className="w-full border-b border-white/10" aria-hidden={isStartupLocked}>
         <div className="max-w-6xl mx-auto px-5 h-14 flex items-center justify-between gap-8">
-          <span className="text-lg font-bold tracking-tight text-[#F8FAFC] whitespace-nowrap shrink-0">
-            Ledsagare 1.1
+          <span className="text-lg font-semibold tracking-tight text-[#F8FAFC] whitespace-nowrap shrink-0">
+            Ellen
+          </span>
+          <span className="text-xs font-medium text-slate-400 whitespace-nowrap shrink-0">
+            Din visuella ledsagare
           </span>
         </div>
       </header>
@@ -164,10 +167,10 @@ function GuideScreen() {
           {!isRunning && (
             <div className="absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
               <div className="w-16 h-16 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center mb-5">
-                <Camera className="w-8 h-8 text-amber-400" aria-hidden="true" />
+                <Camera className="w-8 h-8 text-emerald-400" aria-hidden="true" />
               </div>
-              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#F8FAFC] max-w-md [text-wrap:balance]">
-                Trygg röstledsagning i realtid
+              <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#F8FAFC] max-w-md [text-wrap:balance]">
+                Ellen — din visuella ledsagare
               </h1>
               <p className="mt-3 text-base text-slate-300 max-w-sm leading-relaxed">
                 Tyst när du står stilla. Beskriver omgivningen lugnt med höger och vänster och svarar direkt på dina frågor.
@@ -247,10 +250,10 @@ function GuideScreen() {
               <button
                 type="button"
                 onClick={() => void start()}
-                className="w-full min-h-[64px] px-6 py-4 rounded-2xl bg-amber-400 hover:bg-amber-300 active:scale-[0.99] text-[#090B0E] text-xl font-bold flex items-center justify-center gap-3 transition cursor-pointer whitespace-nowrap"
+                className="w-full min-h-[64px] px-6 py-4 rounded-full bg-gradient-to-b from-[#25E07A] to-[#16B85F] hover:from-[#32E885] hover:to-[#1AC467] active:scale-[0.99] text-[#04120A] text-xl font-semibold flex items-center justify-center gap-3 transition cursor-pointer whitespace-nowrap"
               >
-                <Play className="w-6 h-6 shrink-0 fill-current" aria-hidden="true" />
-                <span>Starta ledsagning</span>
+                <Play className="w-5 h-5 shrink-0 fill-current" aria-hidden="true" />
+                <span>Starta ledsagare</span>
               </button>
             ) : (
               <button

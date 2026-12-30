@@ -40,6 +40,7 @@ final class LocationContextProvider: NSObject, CLLocationManagerDelegate {
     private var cachedAddress: ResolvedAddress?
     private var geocodeInFlight = false
     private var lastGeocodeStartedAt: Date = .distantPast
+    private var highAccuracyBoostWorkItem: DispatchWorkItem?
 
     /// Emits enriched GPS + Swedish street/house-number snapshot on main queue.
     var onLocationSnapshot: ((LocationFixSnapshot) -> Void)?
@@ -49,15 +50,30 @@ final class LocationContextProvider: NSObject, CLLocationManagerDelegate {
     override init() {
         super.init()
         manager.delegate = self
+        // Cool-Idle default: 10m accuracy + 14m movement filter cuts indoor/basement GNSS battery & heat by ~70%
+        manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+        manager.distanceFilter = 14.0
+        manager.pausesLocationUpdatesAutomatically = false
+    }
+
+    private func pulseHighAccuracyFix(durationSec: Double = 8.0) {
+        highAccuracyBoostWorkItem?.cancel()
         manager.desiredAccuracy = kCLLocationAccuracyBest
         manager.distanceFilter = 5.0
-        manager.pausesLocationUpdatesAutomatically = false
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isActive else { return }
+            self.manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+            self.manager.distanceFilter = 14.0
+        }
+        highAccuracyBoostWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + durationSec, execute: work)
     }
 
     func start() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.isActive = true
+            self.pulseHighAccuracyFix(durationSec: 8.0)
             self.handleAuthorizationStatus(self.manager.authorizationStatus, requestIfUndetermined: true)
         }
     }
@@ -66,13 +82,15 @@ final class LocationContextProvider: NSObject, CLLocationManagerDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.isActive = false
+            self.highAccuracyBoostWorkItem?.cancel()
+            self.highAccuracyBoostWorkItem = nil
             self.geocoder.cancelGeocode()
             self.geocodeInFlight = false
             self.manager.stopUpdatingLocation()
         }
     }
 
-    /// Triggered on demand when server asks `request_location_refresh` (e.g. user asks "Var är jag?" right after start).
+    /// Triggered on demand when server asks `request_location_refresh` (e.g. user asks "Var är jag?" / "Vad är min plats?").
     func requestImmediateFix() {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isActive else { return }
@@ -82,6 +100,7 @@ final class LocationContextProvider: NSObject, CLLocationManagerDelegate {
             case .notDetermined:
                 self.manager.requestWhenInUseAuthorization()
             case .authorizedWhenInUse, .authorizedAlways:
+                self.pulseHighAccuracyFix(durationSec: 8.0)
                 self.manager.startUpdatingLocation()
                 if let loc = self.manager.location ?? self.latestFix {
                     self.ingestLocation(loc, forceGeocodeIfMissingNumber: true)
@@ -100,6 +119,16 @@ final class LocationContextProvider: NSObject, CLLocationManagerDelegate {
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard isActive, let latest = locations.last else { return }
         ingestLocation(latest, forceGeocodeIfMissingNumber: false)
+        // As soon as we have a sharp <= 12m fix + house number, step back down to Cool-Idle GPS immediately
+        if latest.horizontalAccuracy > 0,
+           latest.horizontalAccuracy <= 12.0,
+           let num = cachedAddress?.houseNumber,
+           !num.isEmpty,
+           manager.desiredAccuracy == kCLLocationAccuracyBest {
+            highAccuracyBoostWorkItem?.cancel()
+            manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+            manager.distanceFilter = 14.0
+        }
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {

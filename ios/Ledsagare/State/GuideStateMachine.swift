@@ -57,7 +57,6 @@ final class GuideStateMachine: ObservableObject {
     @Published var stepCount: Int = 0
     @Published var cloudLiveStatus: String = "Ej ansluten"
     @Published var lastCloudTranscript: String = ""
-    @Published var realtimeWatchLabelSv: String = ""
 
     private var lockUntil: Date = .distantPast
 

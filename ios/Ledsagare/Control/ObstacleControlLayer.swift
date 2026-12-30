@@ -5,6 +5,8 @@ import QuartzCore
 /// 50 Hz local motion sample from CoreMotion (signed vertical acceleration in m/s², tilt, gyro yaw, compass).
 struct MotionReading: Sendable {
     let pitchDeg: Double
+    /// Sideways portrait roll in degrees (+ = tilted right, - = tilted left, 0 = held level sideways).
+    let rollDeg: Double
     /// Signed vertical linear acceleration projected along gravity (in m/s²), for sinusoidal step detection.
     let signedVerticalAccelMps2: Double
     /// |gravity.z| / |gravity| (near 1.0 when phone lies flat on a table or points straight down/up).
@@ -31,6 +33,7 @@ struct MotionEstimate: Sendable {
     let yawRateDegPerSec: Double
     let headingDeg: Double
     let pitchDeg: Double
+    let rollDeg: Double
     let isCameraAimedForward: Bool
     /// Incremented whenever the user completes a significant >= 60° (90°/180°) turn so tracks reset cleanly.
     let turnResetCount: Int
@@ -170,6 +173,7 @@ final class ObstacleControlLayer {
     private var lastAimOrTurnTriggeredAt: Double = 0
     private var latestHeadingDeg: Double = -1
     private var latestPitchDeg: Double = 0
+    private var latestRollDeg: Double = 0
     private var prevPitchDeg: Double = -999
     private var smoothedPitchRateDegPerSec: Double = 0
     private var isCameraAimedForward = true
@@ -265,6 +269,7 @@ final class ObstacleControlLayer {
         lastAimOrTurnTriggeredAt = 0
         latestHeadingDeg = -1
         latestPitchDeg = 0
+        latestRollDeg = 0
         prevPitchDeg = -999
         smoothedPitchRateDegPerSec = 0
         isCameraAimedForward = true
@@ -449,6 +454,7 @@ final class ObstacleControlLayer {
         let absPitchRate = abs(smoothedPitchRateDegPerSec)
 
         latestPitchDeg = reading.pitchDeg
+        latestRollDeg = reading.rollDeg
         if reading.headingDeg >= 0 {
             latestHeadingDeg = reading.headingDeg
         }
@@ -1940,6 +1946,7 @@ final class ObstacleControlLayer {
             yawRateDegPerSec: smoothedYawRateDegPerSec.rounded(),
             headingDeg: latestHeadingDeg.rounded(),
             pitchDeg: latestPitchDeg.rounded(),
+            rollDeg: latestRollDeg.rounded(),
             isCameraAimedForward: isCameraAimedForward,
             turnResetCount: turnResetCount,
             lastCompletedTurnDeg: lastCompletedTurnDeg,

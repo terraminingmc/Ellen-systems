@@ -127,7 +127,7 @@ export function WalkLogExportPage() {
             className="inline-flex items-center gap-2 text-base font-semibold text-amber-400 hover:text-amber-300"
           >
             <ArrowLeft className="w-5 h-5" aria-hidden="true" />
-            <span>Tillbaka till Ledsagare</span>
+            <span>Tillbaka till Ellen</span>
           </a>
           <span className="text-sm font-semibold text-slate-300">Sparade testpromenader</span>
         </div>

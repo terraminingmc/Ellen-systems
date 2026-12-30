@@ -218,30 +218,30 @@ jobs:
 
           cat > apps.json <<EOF
           {
-            "name": "Ledsagare Native",
+            "name": "Ellen — Din visuella ledsagare",
             "identifier": "se.ledsagare.source",
-            "subtitle": "Lokal realtidsnavigering för synskadade",
-            "description": "Automatiskt uppdaterad källa för Ledsagare Native (iOS).",
+            "subtitle": "Din visuella ledsagare i realtid",
+            "description": "Automatiskt uppdaterad källa för Ellen — Din visuella ledsagare (iOS).",
             "iconURL": "${ICON_URL}",
-            "tintColor": "#22C55E",
+            "tintColor": "#1DD56E",
             "featuredApps": [
               "se.ledsagare.app"
             ],
             "apps": [
               {
-                "name": "Ledsagare",
+                "name": "Ellen",
                 "bundleIdentifier": "se.ledsagare.app",
-                "developerName": "Ledsagare",
-                "subtitle": "28-30 FPS Neural Engine reflexvakt + stillastående frizon + full AI-assistent med GPS-adress, väder, nyheter och internetsökning.",
-                "localizedDescription": "Inbyggd iOS-version av Ledsagare med 28-30 FPS YOLO11s reflexvakt på Neural Engine, 16-strålars 3D-käpp, stillastående frizon utan falska Stanna, tvåvägs gyro-lutning, ekospärr för högtalare och full AI-assistent med exakt GPS-adress och husnummer, väder, nyheter och internetsökning.",
+                "developerName": "Ellen Systems",
+                "subtitle": "Din visuella ledsagare — seende röst, 3D-gyro, lokal säkerhetsvakt och full AI-assistent.",
+                "localizedDescription": "Ellen är din visuella ledsagare för iPhone med 28–30 FPS lokal säkerhetsvakt på Neural Engine, 16-strålars 3D-käpp, 360° 3D-gyro, dov Apple Pay-startklang, automatisk mörkerlampa, OLED-skärmdämpning och full röstassistent med GPS-adress, väder och nyheter.",
                 "iconURL": "${ICON_URL}",
-                "tintColor": "#22C55E",
+                "tintColor": "#1DD56E",
                 "versions": [
                   {
                     "version": "${VERSION}",
                     "buildVersion": "${BUILD_VER}",
                     "date": "${RELEASE_DATE}",
-                    "localizedDescription": "Bygge ${VERSION} (${BUILD_VER}) — 0,6 s förbuffert som aldrig klipper första ordet, högtalarlås vid 85-100 % volym, 3,5x större samtalsminne, exakt GPS-gata och husnummer, realtidsräkning av fingrar och text på <0,5 s samt nytt mörkt gränssnitt med en enda startknapp.",
+                    "localizedDescription": "Ellen — Din visuella ledsagare (ny exklusiv skrivbordsikon, dov Apple Pay-startklang, sval dedikerad Neural Engine 28–30 FPS, 360° 3D-gyro med sidolutning, förstärkt källar-ekospärr vid 85–100 % volym, automatisk mörkerlampa och OLED-skärmdämpning).",
                     "downloadURL": "${IPA_URL}",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"
