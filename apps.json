@@ -19,21 +19,21 @@
       "tintColor": "#22C55E",
       "versions": [
         {
-          "version": "0.6.1",
-          "buildVersion": "24",
-          "date": "2026-12-29T22:22:31Z",
-          "localizedDescription": "Bygge 0.6.1 (24) — Stillastående frizon utan falska Stanna, tvåvägs gyro-lutning upp och ner, ekospärr för högtalare samt blixtsnabb AI-assistent för GPS-gata med husnummer, väder, nyheter, internetsökning och datum på förpackningar.",
-          "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.1.ipa",
-          "size": 78893496,
+          "version": "0.6.2",
+          "buildVersion": "25",
+          "date": "2026-12-30T00:18:42Z",
+          "localizedDescription": "Bygge 0.6.2 (25) — 0,6 s förbuffert som aldrig klipper första ordet, högtalarlås vid 85-100 % volym, 3,5x större samtalsminne, exakt GPS-gata och husnummer, realtidsräkning av fingrar och text på <0,5 s samt nytt mörkt gränssnitt med en enda startknapp.",
+          "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.2.ipa",
+          "size": 78928354,
           "minOSVersion": "16.0"
         },
         {
-          "version": "0.5.9",
-          "buildVersion": "22",
-          "date": "2026-12-29T18:44:47Z",
-          "localizedDescription": "Låst sparad återställningsversion Ledsagare 0.5.9 (Bygge 22).",
-          "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.5.9.ipa",
-          "size": 78875473,
+          "version": "0.6.1",
+          "buildVersion": "24",
+          "date": "2026-12-29T22:25:00Z",
+          "localizedDescription": "Låst sparad bästa version Ledsagare 0.6.1 (Bygge 24).",
+          "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.1.ipa",
+          "size": 78893496,
           "minOSVersion": "16.0"
         }
       ],
