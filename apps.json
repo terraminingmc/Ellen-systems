@@ -19,10 +19,19 @@
       "tintColor": "#1DD56E",
       "versions": [
         {
+          "version": "0.6.4",
+          "buildVersion": "29",
+          "date": "2026-12-30T11:07:35Z",
+          "localizedDescription": "Ellen 0.6.4 — Din visuella ledsagare (Bygge 29: smart lågbatteri- och värmeskydd för 28–30 FPS kameravakt + röstnotis vid 10 % och 5 % batteri, lugn bakgrundsförnyelse utan klippta ord, total tystning av fördröjda ekosvansar, tydligare diktion, ficklås och skärmlåsväckning).",
+          "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.4.ipa",
+          "size": 80923680,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "0.6.3",
           "buildVersion": "28",
           "date": "2026-12-30T10:02:34Z",
-          "localizedDescription": "Ellen — Din visuella ledsagare (Bygge 28: automatisk kameraväckning vid upplåsning, 20s OLED-ficklås mot feltryck, ärligt fickläge när skärmen är låst, frigjord 28–30 FPS lokal säkerhetsvakt utan GPU-kö samt förvärmd lokal varningsröst).",
+          "localizedDescription": "Låst sparad bästa guldversion: Ellen 0.6.3 (Bygge 28 — Din visuella ledsagare).",
           "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.3.ipa",
           "size": 80922180,
           "minOSVersion": "16.0"
@@ -31,7 +40,7 @@
           "version": "0.6.1",
           "buildVersion": "24",
           "date": "2026-12-29T22:25:00Z",
-          "localizedDescription": "Låst sparad bästa version Ledsagare 0.6.1 (Bygge 24).",
+          "localizedDescription": "Låst sparad reservversion Ledsagare 0.6.1 (Bygge 24).",
           "downloadURL": "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.1.ipa",
           "size": 78893496,
           "minOSVersion": "16.0"
