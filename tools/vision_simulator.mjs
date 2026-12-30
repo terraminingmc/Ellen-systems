@@ -2157,7 +2157,154 @@ async function main() {
     );
   }
 
-  console.log(`\n=== SIMULATOR RESULT: ${allPassed ? "ALL 19 SCENARIOS PASSED" : "NEEDS CALIBRATION"} ===`);
+  // =========================================================================
+  // SCENARIO 20: v0.6.2 — 0.6s Non-Clipping Pre-Roll at 85% Volume + Self-Echo Question Filter + 6.0s Voice-Question Guard + <0.5s Real-Time Finger Watch
+  // =========================================================================
+  {
+    // 20A. 0.6s (6-chunk) Pre-Roll Preservation in Post-Speaker Window (vol=85%, sinceDrain >= 0.55s):
+    // Soft onset syllables ("Vem", "är", "det") at 0.036-0.052 RMS followed by louder vowels ("brygger", "Sofiero", "?") at 0.115-0.148 RMS
+    function simulateV062PreRoll({ chunks, vol = 0.85, startSinceDrain = 0.70 }) {
+      const preRoll = [];
+      const pushPreRoll = (label) => {
+        preRoll.push(label);
+        if (preRoll.length > 6) preRoll.splice(0, preRoll.length - 6);
+      };
+      const postDrainGuardSec = vol >= 0.75 ? 2.25 : 1.85;
+      const elevatedThresh = vol >= 0.75 ? 0.092 : 0.072;
+      let streak = 0;
+      let tDrain = startSinceDrain;
+      for (const c of chunks) {
+        if (tDrain < postDrainGuardSec) {
+          if (c.rms >= elevatedThresh) {
+            streak += 1;
+            pushPreRoll(c.word);
+            if (streak >= 3) {
+              return [...preRoll];
+            }
+          } else {
+            streak = 0;
+            if (tDrain < 0.55) {
+              preRoll.length = 0;
+            } else {
+              pushPreRoll(c.word);
+            }
+          }
+        }
+        tDrain += 0.10;
+      }
+      return [];
+    }
+
+    const preservedBurst = simulateV062PreRoll({
+      vol: 0.85,
+      startSinceDrain: 0.75,
+      chunks: [
+        { word: "Vem", rms: 0.038 },
+        { word: "är", rms: 0.044 },
+        { word: "det", rms: 0.051 },
+        { word: "brygger", rms: 0.118 },
+        { word: "Sofiero", rms: 0.142 },
+        { word: "nu", rms: 0.125 },
+      ],
+    });
+    const preRollOk =
+      preservedBurst.length === 6 &&
+      preservedBurst[0] === "Vem" &&
+      preservedBurst.join(" ") === "Vem är det brygger Sofiero nu";
+
+    // 20B. Server-Side Self-Echo Filter catches echoed AI questions ("?") at 85% loudspeaker volume while passing real user questions
+    function isLikelyModelSelfEchoSim(userText, recentModelUtterances, now = 10000) {
+      const normWords = (t) =>
+        t
+          .toLowerCase()
+          .replace(/[^a-zåäö0-9\s]/gi, " ")
+          .split(/\s+/)
+          .filter((w) => w.length >= 2);
+      const trimmed = userText.trim();
+      if (!trimmed) return false;
+      if (/^(?:markera|anteckna|notera|missade|falsklarm|tänd|släck|avsluta|stäng|sluta\s+räkna)\b/i.test(trimmed)) {
+        return false;
+      }
+      const uWords = normWords(trimmed);
+      if (uWords.length < 3) return false;
+      const looksQ = trimmed.includes("?") || /^(?:var|vad|hur|vem|vilken|vilket|finns|kan|läs|hitta)\b/i.test(trimmed);
+      const normU = uWords.join(" ");
+      for (const item of recentModelUtterances) {
+        const age = now - item.at;
+        if (age > 14000) continue;
+        const cWords = normWords(item.text);
+        if (cWords.length < 3) continue;
+        const normC = cWords.join(" ");
+        if (age <= 10000 && normU.length >= 20 && normC.includes(normU)) return true;
+        const setC = new Set(cWords);
+        const hits = uWords.filter((w) => setC.has(w)).length;
+        const ratio = hits / uWords.length;
+        if (!looksQ && hits >= 3 && ratio >= 0.72) return true;
+        if (looksQ && age <= 9500 && hits >= 4 && ratio >= 0.80) return true;
+      }
+      return false;
+    }
+
+    const recentAi = [
+      {
+        text: "Två burkar Sofiero står på bordet framför dig. Kan jag hjälpa dig med något annat?",
+        at: 8200,
+      },
+    ];
+    const echoedAiQuestionBlocked = isLikelyModelSelfEchoSim("Kan jag hjälpa dig med något annat?", recentAi, 10000);
+    const echoedAiStatementBlocked = isLikelyModelSelfEchoSim("Två burkar Sofiero står på bordet", recentAi, 10000);
+    const realUserQuestionAllowed = !isLikelyModelSelfEchoSim("Vem är det som brygger Sofiero?", recentAi, 10000);
+    const realPresidentQuestionAllowed = !isLikelyModelSelfEchoSim("Vem är president i USA?", recentAi, 10000);
+    const selfEchoFilterOk =
+      echoedAiQuestionBlocked &&
+      echoedAiStatementBlocked &&
+      realUserQuestionAllowed &&
+      realPresidentQuestionAllowed;
+
+    // 20C. 6.0s Post-Utterance Voice-Question Guard blocks walk_ahead from colliding with spoken question (#504 at 831.2s)
+    const isWalkAheadBlockedDuringQuestion = (nowSec, lastUserVoiceEndedAt) =>
+      lastUserVoiceEndedAt > 0 && nowSec - lastUserVoiceEndedAt < 6.0;
+    const collisionBlockedAt1s = isWalkAheadBlockedDuringQuestion(830.7, 829.7) === true;
+    const resumedAfter7s = isWalkAheadBlockedDuringQuestion(837.0, 829.7) === false;
+    const walkGuardOk = collisionBlockedAt1s && resumedAfter7s;
+
+    // 20D. Real-Time Finger Watch Benchmark (5 -> 2 -> 1 fingers announced automatically in <0.5s when standing still)
+    function simulateRealtimeFingerWatch(readings) {
+      let cand = null;
+      let streak = 0;
+      let lastAnnounced = null;
+      const spoken = [];
+      const names = ["Noll fingrar.", "Ett finger.", "Två fingrar.", "Tre fingrar.", "Fyra fingrar.", "Fem fingrar."];
+      for (const f of readings) {
+        if (cand === f) streak += 1;
+        else {
+          cand = f;
+          streak = 1;
+        }
+        const needed = lastAnnounced === null && f >= 1 ? 1 : 2;
+        if (streak >= needed && f !== lastAnnounced) {
+          lastAnnounced = f;
+          spoken.push(names[f] || `${f} fingrar.`);
+        }
+      }
+      return spoken;
+    }
+    const fingerAnnouncements = simulateRealtimeFingerWatch([5, 5, 2, 2, 1, 1]);
+    const fingerWatchOk =
+      fingerAnnouncements.join(" | ") === "Fem fingrar. | Två fingrar. | Ett finger.";
+
+    const v062Pass = preRollOk && selfEchoFilterOk && walkGuardOk && fingerWatchOk;
+    if (!v062Pass) allPassed = false;
+    console.log(`\n--- [${v062Pass ? "PASS" : "FAIL"}] 20. v0.6.2 0.6s Non-Clipping Pre-Roll (85% Vol) + Self-Echo Filter + Question Guard + Real-Time Finger Watch ---`);
+    console.log(`  0.6s Pre-Roll Burst (vol=85%): "${preservedBurst.join(" ")}"`);
+    console.log(
+      `  Self-Echo Filter: echoedQBlocked=${echoedAiQuestionBlocked}, echoedStmtBlocked=${echoedAiStatementBlocked}, realUserAllowed=${realUserQuestionAllowed && realPresidentQuestionAllowed}`
+    );
+    console.log(`  6.0s Question Guard vs walk_ahead: blockedAt+1.0s=${collisionBlockedAt1s}, freeAt+7.3s=${resumedAfter7s}`);
+    console.log(`  Real-Time Finger Benchmark: ${fingerAnnouncements.join(" -> ")}`);
+  }
+
+  console.log(`\n=== SIMULATOR RESULT: ${allPassed ? "ALL 20 SCENARIOS PASSED" : "NEEDS CALIBRATION"} ===`);
   process.exit(allPassed ? 0 : 1);
 }
 

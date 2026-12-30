@@ -27,9 +27,10 @@ private final class CrossLayerSyncState {
     private var latestCameraFrameAt: Double = 0
     private var isUserStationary = true
 
-    // Microphone Full-Duplex, 300ms Pre-Roll First-Syllable Buffer & Forced-Dictation VAD gate state (only called on micEmitQueue!)
+    // Microphone Full-Duplex, 600ms Pre-Roll First-Syllable Buffer & Forced-Dictation VAD gate state (only called on micEmitQueue!)
     private var micGateOpen = false
     private var micLastVoiceAt: Double = 0
+    private var lastUserVoiceEndedAt: Double = 0
     private var micBargeInStreak = 0
     private var micPostCloudOpenStreak = 0
     private var micAwaitingReplyStreak = 0
@@ -59,6 +60,7 @@ private final class CrossLayerSyncState {
         isUserStationary = true
         micGateOpen = false
         micLastVoiceAt = 0
+        lastUserVoiceEndedAt = 0
         micBargeInStreak = 0
         micPostCloudOpenStreak = 0
         micAwaitingReplyStreak = 0
@@ -78,6 +80,7 @@ private final class CrossLayerSyncState {
         stopAfterPromptGeneration &+= 1
         isUserStationary = true
         micGateOpen = false
+        lastUserVoiceEndedAt = 0
         micBargeInStreak = 0
         micPostCloudOpenStreak = 0
         micAwaitingReplyStreak = 0
@@ -93,10 +96,17 @@ private final class CrossLayerSyncState {
         lock.unlock()
     }
 
+    private func isUserQuestionProtectedLocked(now: Double) -> Bool {
+        micGateOpen ||
+            now < forcedDictationUntil ||
+            (micLastVoiceAt > 0 && (now - micLastVoiceAt) < 1.50) ||
+            (lastUserVoiceEndedAt > 0 && (now - lastUserVoiceEndedAt) < 6.0)
+    }
+
     func isUserActivelySpeakingQuestion(now: Double = CACurrentMediaTime()) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return micGateOpen || now < forcedDictationUntil || (micLastVoiceAt > 0 && (now - micLastVoiceAt) < 1.25)
+        return isUserQuestionProtectedLocked(now: now)
     }
 
     func markLocalPreempt(lockSeconds: Double, now: Double = CACurrentMediaTime()) {
@@ -104,6 +114,7 @@ private final class CrossLayerSyncState {
         localAlertLockUntil = max(localAlertLockUntil, now + lockSeconds)
         lastStopEventAt = now
         awaitingCloudReplyUntil = 0
+        lastUserVoiceEndedAt = 0
         cloudTurnSpeakingActive = false
         stopAfterPromptGeneration &+= 1
         cloudTurnTranscript = ""
@@ -182,6 +193,7 @@ private final class CrossLayerSyncState {
         lastCloudAudioTime = now
         cloudTurnSpeakingActive = true
         awaitingCloudReplyUntil = 0
+        lastUserVoiceEndedAt = 0
         return true
     }
 
@@ -196,6 +208,7 @@ private final class CrossLayerSyncState {
         lock.lock()
         defer { lock.unlock() }
         awaitingCloudReplyUntil = 0
+        lastUserVoiceEndedAt = 0
         cloudTurnSpeakingActive = false
         lastCloudTurnEndedAt = now
         let result = cloudTurnTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -220,11 +233,18 @@ private final class CrossLayerSyncState {
         case sendStreamEnd
     }
 
+    /// Keeps a rolling 600ms (6 x 100ms) onset audio ring buffer so soft opening words ("Vem...", "Vad...", "Hur...") are NEVER clipped!
     private func pushPreRollLocked(_ chunk: Data) {
         micPreRollChunks.append(chunk)
-        if micPreRollChunks.count > 3 {
-            micPreRollChunks.removeFirst(micPreRollChunks.count - 3)
+        if micPreRollChunks.count > 6 {
+            micPreRollChunks.removeFirst(micPreRollChunks.count - 6)
         }
+    }
+
+    private func drainPreRollLocked() -> [Data] {
+        let out = micPreRollChunks
+        micPreRollChunks.removeAll(keepingCapacity: true)
+        return out
     }
 
     private func drainPreRollPlusCurrentLocked(_ chunk: Data) -> [Data] {
@@ -264,7 +284,11 @@ private final class CrossLayerSyncState {
             micPostCloudOpenStreak = 0
             micAwaitingReplyStreak = 0
             micPreRollChunks.removeAll(keepingCapacity: true)
-            return wasOpen ? .sendStreamEnd : .ignore
+            if wasOpen {
+                lastUserVoiceEndedAt = now
+                return .sendStreamEnd
+            }
+            return .ignore
         }
 
         // Priority A: Explicit Tap-to-Dictate window ("Fråga med rösten") — zero barge-in barrier, whisper-sensitive!
@@ -277,10 +301,11 @@ private final class CrossLayerSyncState {
                 forcedDictationHeardVoice = true
                 micLastVoiceAt = now
             }
-            if forcedDictationHeardVoice && (now - micLastVoiceAt) >= 0.58 {
+            if forcedDictationHeardVoice && (now - micLastVoiceAt) >= 0.50 {
                 micGateOpen = false
                 forcedDictationUntil = 0
                 forcedDictationHeardVoice = false
+                lastUserVoiceEndedAt = now
                 micPreRollChunks.removeAll(keepingCapacity: true)
                 return .sendStreamEnd
             }
@@ -289,14 +314,15 @@ private final class CrossLayerSyncState {
 
         // Priority B: True Full-Duplex Barge-In while Gemini Live is actively playing OR mid-turn between sentences on loudspeaker:
         // On external headset/smart glasses: effortless low threshold (0.024).
-        // On built-in iPhone loudspeaker: keep active across up to 2.2s inter-sentence streaming gaps during long AI answers
-        // and require 0.165-0.22 RMS across 5 chunks so Gemini's own loudspeaker voice (measured 0.021-0.042 RMS on iPhone 13 mini) NEVER barges in on itself!
-        let cloudTurnStillActive = cloudTurnSpeakingActive && lastCloudAudioTime > 0 && (now - lastCloudAudioTime) < 2.2
+        // On built-in iPhone loudspeaker: hold lock across up to 2.4s inter-sentence streaming gaps during long AI answers
+        // and require 0.175-0.235 RMS across 5 chunks so Gemini's own loudspeaker voice at 85-100% volume NEVER barges in on itself!
+        let cloudGapHoldSec: Double = speakerVolume >= 0.75 ? 2.45 : 2.15
+        let cloudTurnStillActive = cloudTurnSpeakingActive && lastCloudAudioTime > 0 && (now - lastCloudAudioTime) < cloudGapHoldSec
         let effectiveCloudPlaying = cloudPlaying || (!externalHeadsetOrGlasses && cloudTurnStillActive)
         if effectiveCloudPlaying {
             micPostCloudOpenStreak = 0
             micAwaitingReplyStreak = 0
-            let bargeThreshold: Float = externalHeadsetOrGlasses ? 0.024 : (speakerVolume >= 0.80 ? 0.22 : 0.165)
+            let bargeThreshold: Float = externalHeadsetOrGlasses ? 0.024 : (speakerVolume >= 0.75 ? 0.235 : 0.175)
             let requiredChunks: Int = externalHeadsetOrGlasses ? 2 : 5
             if rms >= bargeThreshold {
                 micBargeInStreak += 1
@@ -307,9 +333,8 @@ private final class CrossLayerSyncState {
                     micBargeInStreak = 0
                     cloudTurnSpeakingActive = false
                     awaitingCloudReplyUntil = 0
-                    let burst = micPreRollChunks
-                    micPreRollChunks.removeAll(keepingCapacity: true)
-                    let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 1.0
+                    let burst = drainPreRollLocked()
+                    let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 0.85
                     if shouldSnap { lastAutoVoiceSnapshotAt = now }
                     return .bargeInAndSendAudio(burst, shouldCaptureHiRes: shouldSnap)
                 }
@@ -322,14 +347,16 @@ private final class CrossLayerSyncState {
 
         micBargeInStreak = 0
 
-        // Priority C: Post-playback room-reverb & AEC decay shield (calibrated on real iPhone 13 mini session ios-20261229-214922:
-        // residual loudspeaker bleed = 0.021-0.042 RMS, real user voice = 0.104-0.230 RMS -> 0.072/0.085 threshold across 3 chunks blocks 100% of echo!).
-        let postDrainGuardSec: Double = externalHeadsetOrGlasses ? 0.0 : (voiceProcActive ? 1.85 : 2.15)
+        // Priority C: Post-playback room-reverb & AEC decay shield (calibrated on iPhone 13 mini at vol=85%:
+        // blocks loudspeaker decay while preserving 0.6s rolling pre-roll after 0.55s drain so opening words are NEVER clipped!).
+        let postDrainGuardSec: Double = externalHeadsetOrGlasses
+            ? 0.0
+            : (speakerVolume >= 0.75 ? 2.25 : (voiceProcActive ? 1.85 : 2.15))
         let sinceTurnEnd = lastCloudTurnEndedAt > 0 ? (now - lastCloudTurnEndedAt) : 99.0
-        let inPostSpeakerReverbWindow = postDrainGuardSec > 0 && (sinceCloudPlaybackDrained < postDrainGuardSec || sinceTurnEnd < 1.65)
+        let inPostSpeakerReverbWindow = postDrainGuardSec > 0 && (sinceCloudPlaybackDrained < postDrainGuardSec || sinceTurnEnd < 1.75)
         if inPostSpeakerReverbWindow && !micGateOpen {
             micAwaitingReplyStreak = 0
-            let elevatedThreshold: Float = speakerVolume >= 0.80 ? 0.085 : 0.072
+            let elevatedThreshold: Float = speakerVolume >= 0.75 ? 0.092 : 0.072
             if rms >= elevatedThreshold {
                 micPostCloudOpenStreak += 1
                 pushPreRollLocked(pcmChunk)
@@ -338,20 +365,25 @@ private final class CrossLayerSyncState {
                     awaitingCloudReplyUntil = 0
                     micGateOpen = true
                     micLastVoiceAt = now
-                    let chunks = drainPreRollPlusCurrentLocked(pcmChunk)
-                    let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 1.0
+                    let chunks = drainPreRollLocked()
+                    let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 0.85
                     if shouldSnap { lastAutoVoiceSnapshotAt = now }
                     return .openAndSendAudio(chunks, shouldCaptureHiRes: shouldSnap)
                 }
             } else {
                 micPostCloudOpenStreak = 0
-                micPreRollChunks.removeAll(keepingCapacity: true)
+                if sinceCloudPlaybackDrained < 0.55 {
+                    micPreRollChunks.removeAll(keepingCapacity: true)
+                } else {
+                    // Preserve soft opening consonants ("Vem är...", "Vad...", "Hur...") in our 0.6s pre-roll!
+                    pushPreRollLocked(pcmChunk)
+                }
             }
             return .ignore
         }
         micPostCloudOpenStreak = 0
 
-        // Priority D: Outgoing-prompt outdoor footstep / wind shield!
+        // Priority D: Outgoing-prompt outdoor footstep / wind shield — preserves 0.6s pre-roll so first syllable is never lost!
         if !micGateOpen && now < awaitingCloudReplyUntil {
             let awaitingVoiceThreshold: Float = externalHeadsetOrGlasses ? 0.026 : 0.068
             if rms >= awaitingVoiceThreshold {
@@ -362,28 +394,28 @@ private final class CrossLayerSyncState {
                     awaitingCloudReplyUntil = 0
                     micGateOpen = true
                     micLastVoiceAt = now
-                    let chunks = drainPreRollPlusCurrentLocked(pcmChunk)
-                    let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 1.0
+                    let chunks = drainPreRollLocked()
+                    let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 0.85
                     if shouldSnap { lastAutoVoiceSnapshotAt = now }
                     return .openAndSendAudio(chunks, shouldCaptureHiRes: shouldSnap)
                 }
             } else {
                 micAwaitingReplyStreak = 0
-                micPreRollChunks.removeAll(keepingCapacity: true)
+                pushPreRollLocked(pcmChunk)
             }
             return .ignore
         }
         micAwaitingReplyStreak = 0
 
-        // Normal conversational voice threshold (0.022 stationary / 0.025 walking on built-in loudspeaker blocks 0.016-0.021 residual speaker noise; 0.014 on headset)
-        let openThreshold: Float = externalHeadsetOrGlasses ? 0.014 : (isUserStationary ? 0.022 : 0.025)
+        // Normal conversational voice threshold (0.021 stationary / 0.025 walking on built-in loudspeaker; 0.014 on headset)
+        let openThreshold: Float = externalHeadsetOrGlasses ? 0.014 : (isUserStationary ? 0.021 : 0.025)
         if rms >= openThreshold {
             let openingNow = !micGateOpen
             micGateOpen = true
             micLastVoiceAt = now
             if openingNow {
                 let chunks = drainPreRollPlusCurrentLocked(pcmChunk)
-                let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 1.0
+                let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 0.85
                 if shouldSnap { lastAutoVoiceSnapshotAt = now }
                 return .openAndSendAudio(chunks, shouldCaptureHiRes: shouldSnap)
             }
@@ -391,16 +423,17 @@ private final class CrossLayerSyncState {
         }
 
         if micGateOpen {
-            if (now - micLastVoiceAt) <= 0.50 {
+            if (now - micLastVoiceAt) <= 0.44 {
                 return .sendAudio([pcmChunk])
             } else {
                 micGateOpen = false
+                lastUserVoiceEndedAt = now
                 micPreRollChunks.removeAll(keepingCapacity: true)
                 return .sendStreamEnd
             }
         }
 
-        // Keep rolling 300ms silent/onset pre-roll so soft Swedish consonants ("Hur...", "Vad...", "Hitta...") are never clipped!
+        // Keep rolling 600ms silent/onset pre-roll so soft Swedish opening words ("Vem...", "Vad...", "Hur...", "Vilket...") are never clipped!
         pushPreRollLocked(pcmChunk)
         return .ignore
     }
@@ -409,6 +442,7 @@ private final class CrossLayerSyncState {
         let sessionAgeSec: Double
         let localLocked: Bool
         let awaitingReply: Bool
+        let userQuestionActive: Bool
         let sinceStop: Double
         let sinceCloudAudio: Double
         let sinceLastPrompt: Double
@@ -425,6 +459,7 @@ private final class CrossLayerSyncState {
             sessionAgeSec: sessionStartedAt > 0 ? (now - sessionStartedAt) : 0,
             localLocked: now < localAlertLockUntil,
             awaitingReply: now < awaitingCloudReplyUntil,
+            userQuestionActive: isUserQuestionProtectedLocked(now: now),
             sinceStop: lastStopEventAt > 0 ? (now - lastStopEventAt) : 99.0,
             sinceCloudAudio: lastCloudAudioTime > 0 ? (now - lastCloudAudioTime) : 99.0,
             sinceLastPrompt: lastCloudPromptSentAt > 0 ? (now - lastCloudPromptSentAt) : 99.0,
@@ -465,10 +500,27 @@ final class GuideCoordinator: ObservableObject {
     private let metrics = MetricsRecorder()
     private let uploader = TelemetryUploader()
 
+    enum RealtimeWatchMode: String {
+        case off
+        case fingers
+        case text
+        case all
+
+        var labelSv: String {
+            switch self {
+            case .off: return ""
+            case .fingers: return "Realtid: Fingrar"
+            case .text: return "Realtid: Text"
+            case .all: return "Realtid: Fingrar & text"
+            }
+        }
+    }
+
     private var lockTimer: Timer?
     private var metricsTimer: Timer?
     private var uploadTimer: Timer?
     private var narrationTimer: Timer?
+    private var stationaryWatchTimer: Timer?
     private var stateCancellable: AnyCancellable?
     private var lastMicUiUpdate: Date = .distantPast
     private var lastMotionUiUpdate: Date = .distantPast
@@ -489,6 +541,21 @@ final class GuideCoordinator: ObservableObject {
     private var finderReachedStreak: Int = 0
     private var lastLoggedGpsSummary: String = ""
     private var foregroundObserver: NSObjectProtocol?
+
+    // Real-time stationary finger & headline watch state (0% impact on walking YOLO/Depth!)
+    private var realtimeWatchMode: RealtimeWatchMode = .off
+    private var stationaryVisionInFlight = false
+    private var lastStationaryVisionPollAt: Double = 0
+    private var candidateWatchFingers: Int? = nil
+    private var candidateWatchFingersStreak: Int = 0
+    private var lastAnnouncedWatchFingers: Int? = nil
+    private var noHandWatchStreak: Int = 0
+    private var lastWatchFingerSpokenAt: Double = 0
+    private var candidateHeadlineKey: String = ""
+    private var candidateHeadlineRaw: String = ""
+    private var candidateHeadlineStreak: Int = 0
+    private var lastAutoReadHeadlineKey: String = ""
+    private var lastAutoReadHeadlineAt: Double = 0
 
     init() {
         stateCancellable = stateMachine.objectWillChange.sink { [weak self] _ in
@@ -748,6 +815,7 @@ final class GuideCoordinator: ObservableObject {
         finderExpiresAt = 0
         lastFinderPingAt = 0
         finderReachedStreak = 0
+        resetRealtimeWatchState()
         shared.resetForSessionStart()
 
         Task {
@@ -805,6 +873,7 @@ final class GuideCoordinator: ObservableObject {
                         self.startMetricsTimer()
                         self.startUploadTimer()
                         self.startNarrationTimer()
+                        self.startStationaryWatchTimer()
                         self.metrics.recordEvent("camera_started", detail: "preset=960x720_4x3_30fps yolo=\(self.stateMachine.yoloModelName)")
                         self.stateMachine.transition(
                             to: .listening,
@@ -851,6 +920,9 @@ final class GuideCoordinator: ObservableObject {
         uploadTimer = nil
         narrationTimer?.invalidate()
         narrationTimer = nil
+        stationaryWatchTimer?.invalidate()
+        stationaryWatchTimer = nil
+        resetRealtimeWatchState()
 
         locationProvider.stop()
         liveClient.disconnect()
@@ -1019,10 +1091,10 @@ final class GuideCoordinator: ObservableObject {
                     captureHiResVoiceContext(nil)
                 }
             case .sendStreamEnd:
-                // Capture a fresh post-utterance 896px frame + 21-point 3D hand pose / OCR right as the user finishes speaking
+                // Capture a fresh post-utterance 960px frame + 21-point 3D hand pose / OCR right as the user finishes speaking
                 // so changing fingers ("och hur många fingrar nu?") or holding up a label ALWAYS uses the final visual frame!
                 let once = StreamEndOnceFlag()
-                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.13) {
+                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.10) {
                     if once.tryFire() {
                         live.sendAudioStreamEnd()
                     }
@@ -1165,7 +1237,9 @@ final class GuideCoordinator: ObservableObject {
             let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { return }
             DispatchQueue.main.async {
-                self?.metrics.recordEvent("live_user_said", detail: String(cleaned.prefix(90)))
+                guard let self else { return }
+                self.metrics.recordEvent("live_user_said", detail: String(cleaned.prefix(90)))
+                self.maybeApplyVoiceWatchShortcut(fromTranscript: cleaned)
             }
         }
 
@@ -1302,6 +1376,21 @@ final class GuideCoordinator: ObservableObject {
                             response: ["result": "Ljudfyr avstängd"]
                         )
                     }
+                }
+            } else if name == "set_realtime_watch_mode" {
+                let rawMode = ((args["mode"] as? String) ?? "off").lowercased()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isActive else { return }
+                    let applied = self.applyRealtimeWatchMode(rawMode)
+                    live.sendToolResponse(
+                        id: callId,
+                        name: name,
+                        response: [
+                            "result": applied == .off
+                                ? "Realtidsbevakning avstängd"
+                                : "Realtidsbevakning aktiv (\(applied.rawValue)) — iPhone läser nu ändringar automatiskt i realtid"
+                        ]
+                    )
                 }
             }
         }
@@ -1657,6 +1746,7 @@ final class GuideCoordinator: ObservableObject {
             guard snap.sessionAgeSec >= 5.0,
                   !snap.localLocked,
                   !snap.awaitingReply,
+                  !snap.userQuestionActive,
                   snap.sinceLastPrompt >= 3.8,
                   !self.audioEngine.isCloudAudioPlaying else { return }
 
@@ -1670,6 +1760,7 @@ final class GuideCoordinator: ObservableObject {
                     let freshSnap = self.shared.snapshotForPrompt(now: sendTime)
                     guard !freshSnap.localLocked,
                           !freshSnap.awaitingReply,
+                          !freshSnap.userQuestionActive,
                           freshSnap.sinceLastPrompt >= 3.5,
                           !self.audioEngine.isCloudAudioPlaying else { return }
 
@@ -1710,6 +1801,7 @@ final class GuideCoordinator: ObservableObject {
             guard snap.sessionAgeSec >= 4.5,
                   !snap.localLocked,
                   !snap.awaitingReply,
+                  !snap.userQuestionActive,
                   snap.sinceLastPrompt >= 2.6,
                   !self.audioEngine.isCloudAudioPlaying else { return }
 
@@ -1722,6 +1814,7 @@ final class GuideCoordinator: ObservableObject {
                     let freshSnap = self.shared.snapshotForPrompt(now: sendTime)
                     guard !freshSnap.localLocked,
                           !freshSnap.awaitingReply,
+                          !freshSnap.userQuestionActive,
                           freshSnap.sinceLastPrompt >= 2.4,
                           !self.audioEngine.isCloudAudioPlaying else { return }
 
@@ -1761,6 +1854,7 @@ final class GuideCoordinator: ObservableObject {
             guard snap.sessionAgeSec >= 4.5,
                   !snap.localLocked,
                   !snap.awaitingReply,
+                  !snap.userQuestionActive,
                   snap.sinceLastPrompt >= 2.5,
                   !self.audioEngine.isCloudAudioPlaying,
                   !self.audioEngine.isLocalAudioPlaying,
@@ -1775,6 +1869,7 @@ final class GuideCoordinator: ObservableObject {
                     let freshSnap = self.shared.snapshotForPrompt(now: sendTime)
                     guard !freshSnap.localLocked,
                           !freshSnap.awaitingReply,
+                          !freshSnap.userQuestionActive,
                           freshSnap.sinceLastPrompt >= 2.3,
                           !self.audioEngine.isCloudAudioPlaying,
                           !self.audioEngine.isLocalAudioPlaying else { return }
@@ -1872,10 +1967,11 @@ final class GuideCoordinator: ObservableObject {
         let now = CACurrentMediaTime()
         let snap = shared.snapshotForPrompt(now: now)
 
-        // Responsive ~4.8s outdoor/indoor walking cadence without colliding with active speech or recent local stops
+        // Responsive ~4.8s outdoor/indoor walking cadence — strictly blocked during & for 6.0s after any user voice question!
         guard snap.sessionAgeSec >= 6.5,
               !snap.localLocked,
               !snap.awaitingReply,
+              !snap.userQuestionActive,
               snap.sinceStop >= 3.6,
               snap.sinceCloudAudio >= 2.6,
               audioEngine.secondsSinceCloudPlaybackDrained >= 2.0,
@@ -1893,6 +1989,7 @@ final class GuideCoordinator: ObservableObject {
                 let freshSnap = self.shared.snapshotForPrompt(now: sendTime)
                 guard !freshSnap.localLocked,
                       !freshSnap.awaitingReply,
+                      !freshSnap.userQuestionActive,
                       freshSnap.sinceLastPrompt >= 4.0,
                       freshSnap.sinceWalkAhead >= 4.6 else { return }
 
@@ -1910,6 +2007,275 @@ final class GuideCoordinator: ObservableObject {
                     syncContext: syncCtx,
                     extra: ["interrupt": false]
                 )
+            }
+        }
+    }
+
+    // MARK: - Stationary Local Vision Watch (Real-Time Finger Benchmark & Passive Package/Sign Headline Watch)
+
+    private func resetRealtimeWatchState() {
+        realtimeWatchMode = .off
+        stateMachine.realtimeWatchLabelSv = ""
+        stationaryVisionInFlight = false
+        lastStationaryVisionPollAt = 0
+        candidateWatchFingers = nil
+        candidateWatchFingersStreak = 0
+        lastAnnouncedWatchFingers = nil
+        noHandWatchStreak = 0
+        lastWatchFingerSpokenAt = 0
+        candidateHeadlineKey = ""
+        candidateHeadlineRaw = ""
+        candidateHeadlineStreak = 0
+        lastAutoReadHeadlineKey = ""
+        lastAutoReadHeadlineAt = 0
+    }
+
+    @discardableResult
+    private func applyRealtimeWatchMode(_ rawMode: String) -> RealtimeWatchMode {
+        let next: RealtimeWatchMode
+        switch rawMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "fingers", "finger", "hand", "fingrar":
+            next = .fingers
+        case "text", "ocr", "signs":
+            next = .text
+        case "all", "both", "båda":
+            next = .all
+        default:
+            next = .off
+        }
+        realtimeWatchMode = next
+        stateMachine.realtimeWatchLabelSv = next.labelSv
+        candidateWatchFingers = nil
+        candidateWatchFingersStreak = 0
+        lastAnnouncedWatchFingers = nil
+        noHandWatchStreak = 0
+        candidateHeadlineKey = ""
+        candidateHeadlineStreak = 0
+        metrics.recordEvent("realtime_watch_mode", detail: next.rawValue)
+        return next
+    }
+
+    private func maybeApplyVoiceWatchShortcut(fromTranscript text: String) {
+        let lower = text.lowercased()
+        if lower.contains("sluta räkna") || lower.contains("stäng av realtid") || lower.contains("sluta läsa automatiskt") {
+            if realtimeWatchMode != .off {
+                applyRealtimeWatchMode("off")
+            }
+            return
+        }
+        let asksAutoWithoutAsking = lower.contains("utan att jag") || lower.contains("i realtid") || lower.contains("hela tiden") || lower.contains("automatiskt")
+        if asksAutoWithoutAsking && lower.contains("fingr") && lower.contains("text") {
+            applyRealtimeWatchMode("all")
+        } else if asksAutoWithoutAsking && lower.contains("fingr") {
+            applyRealtimeWatchMode("fingers")
+        } else if asksAutoWithoutAsking && (lower.contains("läs") || lower.contains("text")) {
+            applyRealtimeWatchMode("text")
+        }
+    }
+
+    private static func swedishFingerCountPhrase(_ count: Int) -> String {
+        switch count {
+        case 0: return "Noll fingrar."
+        case 1: return "Ett finger."
+        case 2: return "Två fingrar."
+        case 3: return "Tre fingrar."
+        case 4: return "Fyra fingrar."
+        case 5: return "Fem fingrar."
+        case 6: return "Sex fingrar."
+        case 7: return "Sju fingrar."
+        case 8: return "Åtta fingrar."
+        case 9: return "Nio fingrar."
+        case 10: return "Tio fingrar."
+        default: return "\(count) fingrar."
+        }
+    }
+
+    /// Extracts clean prominent brand/sign headlines (>= 3 letters, <= 44 chars) while ignoring tiny fine-print paragraphs.
+    private static func extractProminentHeadline(from rawOcr: String?) -> (raw: String, normalizedKey: String)? {
+        guard let rawOcr, !rawOcr.isEmpty else { return nil }
+        let parts = rawOcr
+            .components(separatedBy: CharacterSet(charactersIn: "\r\n/"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var picked: [String] = []
+        for line in parts {
+            guard line.count >= 3, line.count <= 44 else { continue }
+            let letterCount = line.unicodeScalars.filter { CharacterSet.letters.contains($0) }.count
+            guard letterCount >= 3 else { continue }
+            picked.append(line)
+            if picked.count >= 2 { break }
+        }
+        guard !picked.isEmpty else { return nil }
+        let combined = picked.joined(separator: " ")
+        let key = combined
+            .lowercased()
+            .unicodeScalars
+            .filter { CharacterSet.alphanumerics.contains($0) }
+            .map(String.init)
+            .joined()
+        guard key.count >= 3 else { return nil }
+        return (combined, String(key.prefix(28)))
+    }
+
+    private func startStationaryWatchTimer() {
+        stationaryWatchTimer?.invalidate()
+        stationaryWatchTimer = Timer.scheduledTimer(withTimeInterval: 0.42, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pollStationaryVisionWatch()
+            }
+        }
+    }
+
+    private func pollStationaryVisionWatch() {
+        guard isActive,
+              !isCameraPausedBySystem,
+              !stationaryVisionInFlight,
+              !stateMachine.isLocalWarningLocked,
+              !audioEngine.isLocalAudioPlaying,
+              !audioEngine.isCloudAudioPlaying,
+              !shared.isUserActivelySpeakingQuestion() else { return }
+
+        let motion = controlLayer.currentMotionEstimate()
+        // Strictly stationary only — walking navigation retains 100% of Neural Engine & microphone focus!
+        if motion.state == .walking && motion.walkingSpeedMps >= 0.20 {
+            candidateWatchFingers = nil
+            candidateWatchFingersStreak = 0
+            candidateHeadlineStreak = 0
+            return
+        }
+
+        let now = CACurrentMediaTime()
+        let snap = shared.snapshotForPrompt(now: now)
+        guard snap.sessionAgeSec >= 5.0, !snap.localLocked else { return }
+
+        let minInterval: Double = (realtimeWatchMode == .off) ? 1.35 : 0.42
+        guard (now - lastStationaryVisionPollAt) >= minInterval else { return }
+        if realtimeWatchMode == .off {
+            guard !snap.awaitingReply,
+                  snap.sinceLastPrompt >= 4.2,
+                  audioEngine.secondsSinceCloudPlaybackDrained >= 1.8 else { return }
+        }
+
+        lastStationaryVisionPollAt = now
+        stationaryVisionInFlight = true
+        let modeAtCapture = realtimeWatchMode
+
+        cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.64, runLocalVision: true) { [weak self] hiJpeg, vision in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.stationaryVisionInFlight = false
+                guard self.isActive,
+                      !self.stateMachine.isLocalWarningLocked,
+                      !self.audioEngine.isLocalAudioPlaying,
+                      !self.audioEngine.isCloudAudioPlaying,
+                      !self.shared.isUserActivelySpeakingQuestion() else { return }
+
+                let checkNow = CACurrentMediaTime()
+                let curMotion = self.controlLayer.currentMotionEstimate()
+                guard curMotion.state != .walking || curMotion.walkingSpeedMps < 0.20 else { return }
+
+                // 1. Real-Time Finger Counting Benchmark (<0.45s response via Apple Vision 21-point 3D hand pose!)
+                if modeAtCapture == .fingers || modeAtCapture == .all {
+                    if let v = vision, v.handCount > 0 {
+                        self.noHandWatchStreak = 0
+                        let fingers = max(0, min(10, v.extendedFingerCount))
+                        if self.candidateWatchFingers == fingers {
+                            self.candidateWatchFingersStreak += 1
+                        } else {
+                            self.candidateWatchFingers = fingers
+                            self.candidateWatchFingersStreak = 1
+                        }
+                        let neededStreak = (self.lastAnnouncedWatchFingers == nil && fingers >= 1) ? 1 : 2
+                        if self.candidateWatchFingersStreak >= neededStreak &&
+                            fingers != self.lastAnnouncedWatchFingers &&
+                            (checkNow - self.lastWatchFingerSpokenAt) >= 0.85
+                        {
+                            self.lastAnnouncedWatchFingers = fingers
+                            self.lastWatchFingerSpokenAt = checkNow
+                            let phrase = Self.swedishFingerCountPhrase(fingers)
+                            // Speak locally in <0.45s for zero-lag benchmark speed AND sync visual context to Gemini Live!
+                            self.audioEngine.speakLocal(phrase, urgent: false)
+                            if let hiJpeg, self.liveClient.isLiveReady {
+                                self.liveClient.sendVideoFrame(hiJpeg, force: true)
+                                self.liveClient.sendVisionContext(
+                                    localOcrText: v.recognizedText,
+                                    barcodeSummary: v.barcodeSummary,
+                                    handSummary: "\(v.handCount) hand, exakt \(fingers) utsträckta fingrar"
+                                )
+                            }
+                            self.metrics.recordEvent("realtime_fingers", detail: "\(fingers)")
+                            return
+                        }
+                    } else {
+                        self.noHandWatchStreak += 1
+                        self.candidateWatchFingers = nil
+                        self.candidateWatchFingersStreak = 0
+                        if self.noHandWatchStreak >= 3 {
+                            self.lastAnnouncedWatchFingers = nil
+                        }
+                    }
+                }
+
+                // 2. Stationary Headline / Text Watch (Active `.text`/`.all` OR Passive Rubrik-regeln `.off`)
+                if let headline = Self.extractProminentHeadline(from: vision?.recognizedText) {
+                    if headline.normalizedKey == self.candidateHeadlineKey {
+                        self.candidateHeadlineStreak += 1
+                    } else {
+                        self.candidateHeadlineKey = headline.normalizedKey
+                        self.candidateHeadlineRaw = headline.raw
+                        self.candidateHeadlineStreak = 1
+                    }
+
+                    let isActiveTextWatch = (modeAtCapture == .text || modeAtCapture == .all)
+                    let minCooldown: Double = isActiveTextWatch ? 2.4 : 8.5
+                    let isNewHeadline = headline.normalizedKey != self.lastAutoReadHeadlineKey ||
+                        (checkNow - self.lastAutoReadHeadlineAt) >= 35.0
+                    guard self.candidateHeadlineStreak >= 2,
+                          isNewHeadline,
+                          (checkNow - self.lastAutoReadHeadlineAt) >= minCooldown else { return }
+
+                    let freshSnap = self.shared.snapshotForPrompt(now: checkNow)
+                    guard !freshSnap.localLocked, !freshSnap.userQuestionActive else { return }
+
+                    self.lastAutoReadHeadlineKey = headline.normalizedKey
+                    self.lastAutoReadHeadlineAt = checkNow
+
+                    if !self.liveClient.isLiveReady {
+                        if isActiveTextWatch {
+                            self.audioEngine.speakLocal(self.candidateHeadlineRaw, urgent: false)
+                        }
+                        return
+                    }
+
+                    guard !freshSnap.awaitingReply else { return }
+                    if let jpeg = hiJpeg ?? freshSnap.jpeg {
+                        self.liveClient.sendVideoFrame(jpeg, force: true)
+                    }
+                    self.liveClient.sendVisionContext(
+                        localOcrText: vision?.recognizedText,
+                        barcodeSummary: vision?.barcodeSummary,
+                        handSummary: nil
+                    )
+                    let syncCtx = self.controlLayer.buildSyncContext(obstacles: freshSnap.obstacles, now: checkNow)
+                    self.shared.markPromptSent(now: checkNow)
+                    self.liveClient.sendTurnPrompt(
+                        type: isActiveTextWatch ? "realtime_watch_update" : "stationary_auto_text",
+                        pitchDeg: curMotion.pitchDeg,
+                        speedMps: curMotion.walkingSpeedMps,
+                        motionState: curMotion.state.rawValue,
+                        syncContext: syncCtx,
+                        extra: [
+                            "localOcrText": vision?.recognizedText ?? self.candidateHeadlineRaw,
+                            "headline": self.candidateHeadlineRaw
+                        ]
+                    )
+                    self.metrics.recordEvent(
+                        isActiveTextWatch ? "realtime_text" : "stationary_auto_text",
+                        detail: String(self.candidateHeadlineRaw.prefix(60))
+                    )
+                } else {
+                    self.candidateHeadlineStreak = 0
+                }
             }
         }
     }

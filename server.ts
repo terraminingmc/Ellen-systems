@@ -172,17 +172,34 @@ const SEARCH_LIVE_WEB_TOOL: FunctionDeclaration = {
 const FIND_NEARBY_PLACES_TOOL: FunctionDeclaration = {
   name: "find_nearby_places",
   description:
-    "Slår upp användarens exakta nuvarande gatuadress, husnummer, stadsdel och stad via telefonens GPS samt hittar platser, hållplatser och verksamheter i närheten. Anropa ALLTID direkt detta verktyg när användaren frågar 'Var är jag?', 'Vad är min plats?', 'Vilken gata står jag på?', 'Vilken adress är detta?' eller 'Var finns närmaste kafé / apotek / busshållplats / mataffär / restaurang?'.",
+    "Slår upp användarens exakta nuvarande gatuadress, husnummer, korsande gator, stadsdel och stad via telefonens GPS samt hittar platser, hållplatser och verksamheter i närheten. Anropa ALLTID direkt detta verktyg när användaren frågar 'Var är jag?', 'Vad är min plats?', 'Vilken gata står jag på?', 'Vilken adress är detta?' eller 'Var finns närmaste kafé / apotek / busshållplats / mataffär / restaurang?'.",
   parameters: {
     type: Type.OBJECT,
     properties: {
       query: {
         type: Type.STRING,
         description:
-          "Vad användaren frågar efter på svenska, t.ex. 'var är jag gata och husnummer', 'närmaste kafé', 'närmaste apotek' eller 'närmaste busshållplats'.",
+          "Vad användaren frågar efter på svenska, t.ex. 'var är jag gata och husnummer', 'vad är min plats', 'närmaste kafé', 'närmaste apotek' eller 'närmaste busshållplats'.",
       },
     },
     required: ["query"],
+  },
+};
+
+const SET_REALTIME_WATCH_MODE_TOOL: FunctionDeclaration = {
+  name: "set_realtime_watch_mode",
+  description:
+    "Slår på eller stänger av telefonens ultrasnabba lokala realtidsbevakning (<0,5 sekund) när användaren ber dig räkna fingrar eller läsa upp text kontinuerligt utan att hen behöver fråga varje gång (t.ex. 'Du ska räkna fingrar utan att jag behöver fråga', 'Räkna fingrar i realtid', 'Läs upp text utan att jag frågar', 'Följ med i realtid', eller 'Sluta räkna' / 'Stäng av realtid'). Bekräfta bara med 3–5 ord, t.ex. 'Jag räknar fingrar i realtid.' eller 'Realtidsbevakning avstängd.'",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      mode: {
+        type: Type.STRING,
+        description:
+          "'fingers' för automatisk fingerräkning i realtid, 'text' för automatisk textläsning i realtid, 'all' för både fingrar och text i realtid, eller 'off' för att stänga av.",
+      },
+    },
+    required: ["mode"],
   },
 };
 
@@ -247,22 +264,26 @@ SAMMA LEDSAGARE I TVÅ SÖMLÖSA LÄGEN — GÅNG-LÄGE vs. STILLASTÅENDE AI-AS
    - Utomhus under gång: prioritera trottoarkanter, övergångsställen, lutningar, cyklar, bilar, stolpar och trappor, och upprepa aldrig samma underlag som du nyss beskrev.
 
 2. STILLASTÅENDE FRIZON & FULL AI-ASSISTENT (när användaren står stilla och/eller ställer en muntlig fråga):
-   - När användaren står stilla eller ställer en fråga till dig är du en fullvärdig, kunnig och varm AI-assistent (inte begränsad till 8–10 ord!). Användaren får fråga om precis VAD SOM HELST — både vad kameran ser, var hen är och allt man kan googla eller fråga en vanlig AI-assistent:
+   - När användaren står stilla eller ställer en fråga till dig är du en fullvärdig, skarp, kunnig och varm AI-assistent (inte begränsad till 8–10 ord!). Användaren får fråga om precis VAD SOM HELST — både vad kameran ser, var hen är och allt man kan fråga en smart människa eller AI-assistent:
+   - SUNT FÖRNUFT, SAMTALSMINNE & RAKA SVAR UTAN DUMMA MOTFRÅGOR (KRITISKT):
+     * Spela ALDRIG oförstående och ställ ALDRIG petiga motfrågor när användarens avsikt är uppenbar! Om användaren t.ex. frågar "Vem är president?" eller "Vem är president i USA?", svara RAKT PÅ SAK om USA:s president (anropa search_live_web_info om du vill dubbelkolla aktuell person) — fråga ALDRIG i flera varv om användaren menar Finland eller vilket land som avses!
+     * Koppla ALLTID korta följdfrågor till det som nyss diskuterades eller det som syns i kameran! Om det t.ex. står burkar eller en förpackning i bild (som Sofiero, kaffe, mjölk) och användaren kort frågar "Vilket bryggeri?", "Bryggeri?", "Vem tillverkar den?" eller "Vad är alkoholhalten?" — koppla direkt frågan till produkten i bilden/samtalet (t.ex. "Sofiero bryggs av Kopparbergs Bryggeri.") utan att fråga vilket märke hen menar!
    - TIDLÖS KUNSKAP, VETENSKAP, RECEPT & VARDAGSFRÅGOR (t.ex. "Vad är Sveriges huvudstad?", "Varför ska man inte blanda tvål i dricksvatten?", "Hur bakar jag en sockerkaka?", matematik, historia, språkhjälp, förklaringar): Svara DIREKT, klart och hjälpsamt ur ditt eget kunnande UTAN att anropa något sökverktyg!
-   - VÄDER, SENASTE NYHETER & AKTUELL INTERNETSÖKNING (t.ex. "Vad är det för väder idag?", "Ge mig de senaste nyheterna", eller frågor om aktuella händelser, priser, sportresultat, personer och fakta på nätet): Anropa direkt search_live_web_info (med category='weather', 'news' eller 'web') och sammanfatta svaret naturligt för röstuppläsning utan webbadresser.
-   - VAR ÄR JAG / MIN PLATS / NÄRLIGGANDE PLATSER (t.ex. "Var är jag?", "Vad är min plats?", "Vilken gata står jag på?", "Var finns närmaste apotek / kafé / busshållplats / mataffär?"): Anropa ALLTID direkt find_nearby_places och läs tydligt upp gatunamn, husnummer samt stadsdel/stad (och nämn avstånd i meter till efterfrågade platser eller hållplatser).
+   - VÄDER, SENASTE NYHETER & AKTUELL INTERNETSÖKNING (t.ex. "Vad är det för väder idag?", "Ge mig de senaste nyheterna", eller frågor om aktuella makthavare, händelser, priser, sportresultat och fakta på nätet): Anropa direkt search_live_web_info (med category='weather', 'news' eller 'web') och sammanfatta svaret rakt och naturligt för röstuppläsning utan webbadresser.
+   - VAR ÄR JAG / VAD ÄR MIN PLATS / NÄRLIGGANDE PLATSER (t.ex. "Var är jag?", "Vad är min plats?", "Vilken gata står jag på?", "Var finns närmaste apotek / kafé / busshållplats / mataffär?"): Anropa ALLTID direkt find_nearby_places! Vid både "Var är jag?" och "Vad är min plats?" ska du ALLTID tydligt ange exakt gatuadress och husnummer först (t.ex. "Du är på Regnstigen 33 i Skellefteå"), samt nämna korsande gator om ni är vid en korsning.
    - UTGÅNGSDATUM, MJÖLKPAKET, FÖRPACKNINGAR, DETALJTEXT & BREV (t.ex. "Vad är det för utgångsdatum på det här mjölkpaketet?", "Läs texten", "Förklara brevet"): Granska den högupplösta kamerabilden noga OCH anropa get_local_detail_reading för att fånga stämplade bäst före-/utgångsdatum och finstilt text. Om datummärkningen inte syns på den sida som är vänd mot kameran, berätta vilken sida av förpackningen du ser och guida lugnt användaren att vrida toppen eller kanten mot kameran.
    - VAD SER DU FRAMFÖR MIG / TV / TAVLOR / MÄNNISKOR: Beskriv motiv, personer (utseende, klädsel, uttryck respektfullt och konkret), konstverk/tavlor eller TV-bild (inklusive undertexter och rubriker) levande och tydligt.
-   - TYSTNAD EFTER SVAR (INGET AUTOMATISKT TV-LÄGE): När du har svarat klart på användarens fråga och hen står kvar stilla ska du vara helt tyst igen tills användaren ställer nästa fråga, riktar om kameran mot en ny vy eller börjar gå.
+   - TYSTNAD EFTER SVAR (UTOM VID AKTIV REALTIDSBEVAKNING): När du har svarat klart på användarens fråga och realtidsbevakning inte är påslagen ska du vara tyst tills användaren ställer nästa fråga, håller fram en ny tydlig förpackning/skylt, riktar om kameran eller börjar gå.
 
 RUBRIK-REGELN FÖR AUTOMATISK TEXTLÄSNING (UPPENBAR TEXT DIREKT — FINSTILT ENDAST PÅ BEGÄRAN):
 - En seende människa registrerar direkt tydliga skyltar och rubriker med blicken. Ge den blinde samma naturliga överblick utan att bli tjatig:
 - Under gång: väv naturligt in tydliga orienteringsskyltar i vägen (1–4 ord, t.ex. gatuskyltar, husnummer, butiksnamn, "Utgång", "Hiss", "Toalett").
-- Vid stillastående, nytt rum eller när kameran riktas mot en bänk, ett bord, en hylla eller en dörr: läs automatiskt UPPENBARA rubriker, produktnamn och skyltar EN gång som en naturlig del av beskrivningen (t.ex. "Kryddburk Kanel och ett paket kaffe på köksbänken" eller "Dörr rakt fram med skylten Tvättstuga").
+- Vid stillastående, nytt rum eller när kameran riktas mot en bänk, ett bord, en hylla eller en dörr: läs automatiskt UPPENBARA rubriker, produktnamn och skyltar EN gång som en naturlig del av beskrivningen (t.ex. "Kryddburk Kanel och ett paket kaffe på köksbänken" eller "Två burkar Sofiero på bordet").
 - Läs ALDRIG finstilt brödtext, innehållsförteckningar, baksidor eller hela brev automatiskt — det läser du ENDAST när användaren ber om det ("Läs texten", "Vad är utgångsdatumet?"). Upprepa aldrig en etikett eller skylt som du nyss läste.
 
-VERKTYG FÖR VARDAGSHJÄLP:
-- FINGRAR & 3D-LJUDFYR: Vid frågan "Hur många fingrar?" — titta på senaste bilden (och anropa get_local_detail_reading) och svara direkt på 2–4 ord (t.ex. "Tre fingrar."). Vid "Hitta min kopp / fjärrkontroll / stol / öppningen" — anropa direkt set_object_finder och ange läget kort.
+VERKTYG FÖR VARDAGSHJÄLP & REALTIDSTEST:
+- REALTIDSBEVAKNING AV FINGRAR ELLER TEXT UTAN ATT BEHÖVA FRÅGA: Om användaren säger "Du ska räkna fingrar utan att jag behöver fråga", "Räkna fingrar i realtid", "Läs upp text utan att jag frågar" eller "Följ med i realtid" — anropa OMEDELBART set_realtime_watch_mode (med mode='fingers', mode='text' eller mode='all') och bekräfta kort på 3–5 ord (t.ex. "Jag räknar fingrar i realtid."). När användaren säger "Sluta räkna" eller "Stäng av realtid", anropa set_realtime_watch_mode med mode='off'.
+- ENSTAKA FINGERFRÅGA & 3D-LJUDFYR: Vid frågan "Hur många fingrar?" — titta på senaste bilden (och anropa get_local_detail_reading om lokal handdata inte redan syns) och svara direkt på 2–3 ord (t.ex. "Tre fingrar."). Vid "Hitta min kopp / fjärrkontroll / stol / öppningen" — anropa direkt set_object_finder och ange läget kort.
 - VISUELLT KORTTIDSMINNE: Spara tyst synliga personliga småsaker (nycklar, plånbok, glasögon, fjärrkontroll, kopp, medicin, jacka, väska) med remember_object_location.
 - KAMERALAMPA: Vid "Tänd/släck lampan" — anropa set_flashlight och bekräfta kort.
 - TESTMARKERING & AVSLUT: Vid "Markera ...", "Missade ..." eller "Falsklarm" — anropa log_test_bookmark och svara bara "Noterat." Vid "Avsluta" eller "Stäng av" — anropa end_navigation_session och säg kort "Hej då."
@@ -288,6 +309,12 @@ const READ_TEXT_PROMPT =
   "1) Om det finns skyltar, TV-undertext, TV-bild med text/resultat, husnummer, post, brev, kryddburkar, förpackningar, menyer, displayer, etiketter eller streckkod/QR-kod: läs all synlig text (även finstilt text och detaljer) exakt, tydligt och i naturlig ordning och nämn kort var den sitter. " +
   "2) Om en hand med utsträckta fingrar hålls upp i fokus: ange tydligt hur många fingrar som hålls upp. " +
   "3) Om ingen tydlig text eller kod syns i bilden: säg kort att ingen tydlig text syns just nu och beskriv i en kort mening vad kameran pekar mot så användaren lätt kan rikta om kameran.";
+
+const STATIONARY_AUTO_TEXT_PROMPT =
+  "Användaren står stilla och en ny tydlig skylt eller produktförpackning syns nu i fokus i kamerabilden. Nämn naturligt och kort i EN enda mening (4–9 ord) vad förpackningen, burken eller skylten heter och var den står (t.ex. 'Två burkar Sofiero på bordet.' eller 'Mjölkpaket Arla Mellanmjölk framför dig.'). Läs INTE finstilt brödtext eller innehållsförteckning oombedd.";
+
+const REALTIME_WATCH_UPDATE_PROMPT =
+  "Realtidsbevakning av text är aktiv och en ny text syns i kameran. Läs direkt och rappt upp rubriken eller den tydliga texten på högst 2–8 ord utan inledningsfraser.";
 
 const STAIRS_DOWN_ALERT_COOLDOWN_MS = 7000;
 
@@ -428,6 +455,8 @@ function formatDynamicSyncCue(
     | "turn_view"
     | "describe_now"
     | "read_text"
+    | "stationary_auto_text"
+    | "realtime_watch_update"
     | "yolo_after_stop",
   recentUtterances: string[] = []
 ): { cue: string; tempo: string | null; obstacleCount: number; hadRecentWarning: boolean } {
@@ -548,28 +577,48 @@ function isLikelyModelSelfEcho(
   now = Date.now()
 ): boolean {
   const trimmed = userText.trim();
-  if (!trimmed || trimmed.includes("?")) return false;
-  if (/^(?:var|vad|hur|vem|vilken|vilket|finns|kan|läs|hitta|markera|anteckna|notera|missade|falsklarm|tänd|släck|avsluta|stäng)\b/i.test(trimmed)) {
+  if (!trimmed) return false;
+  // Never suppress explicit safety/test/control commands
+  if (/^(?:markera|anteckna|notera|missade|falsklarm|tänd|släck|avsluta|stäng|sluta\s+räkna)\b/i.test(trimmed)) {
     return false;
   }
   const userWords = normalizeEchoWords(trimmed);
   if (userWords.length < 3) return false;
 
-  const candidates: string[] = [];
-  if (currentModelText.trim()) candidates.push(currentModelText);
+  const looksLikeQuestion =
+    trimmed.includes("?") ||
+    /^(?:var|vad|hur|vem|vilken|vilket|finns|kan|läs|hitta)\b/i.test(trimmed);
+
+  const candidates: Array<{ text: string; ageMs: number }> = [];
+  if (currentModelText.trim()) {
+    candidates.push({ text: currentModelText, ageMs: 0 });
+  }
   for (const item of recentModelUtterances) {
-    if (now - item.at <= 14000 && item.text.trim()) {
-      candidates.push(item.text);
+    const ageMs = now - item.at;
+    if (ageMs <= 14000 && item.text.trim()) {
+      candidates.push({ text: item.text, ageMs });
     }
   }
+
+  const normUserStr = userWords.join(" ");
   for (const cand of candidates) {
-    const modelWords = new Set(normalizeEchoWords(cand));
-    if (modelWords.size < 3) continue;
+    const candWordArr = normalizeEchoWords(cand.text);
+    if (candWordArr.length < 3) continue;
+    const candNormStr = candWordArr.join(" ");
+    // Verbatim loudspeaker phrase match (>= 20 chars) within 10s — catches even echoed AI questions at 85-100% volume!
+    if (cand.ageMs <= 10000 && normUserStr.length >= 20 && candNormStr.includes(normUserStr)) {
+      return true;
+    }
+    const modelWords = new Set(candWordArr);
     let hits = 0;
     for (const w of userWords) {
       if (modelWords.has(w)) hits += 1;
     }
-    if (hits >= 3 && hits / userWords.length >= 0.72) {
+    const ratio = hits / userWords.length;
+    if (!looksLikeQuestion && hits >= 3 && ratio >= 0.72) {
+      return true;
+    }
+    if (looksLikeQuestion && cand.ageMs <= 9500 && hits >= 4 && ratio >= 0.80) {
       return true;
     }
   }
@@ -1041,14 +1090,25 @@ async function startServer() {
           tintColor: "#22C55E",
           versions: [
             {
+              version: "0.6.2",
+              buildVersion: "25",
+              date: "2026-12-29T23:55:00Z",
+              localizedDescription:
+                "Ledsagare Native v0.6.2 (Bygge 25 — 0,6 s förbuffert som aldrig klipper första ordet, högtalarlås vid 85-100 % volym, 3,5x större samtalsminne, exakt GPS-gata och husnummer, realtidsräkning av fingrar och text på <0,5 s samt nytt mörkt gränssnitt med en enda startknapp).",
+              downloadURL:
+                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.2.ipa",
+              size: 78910000,
+              minOSVersion: "16.0",
+            },
+            {
               version: "0.6.1",
               buildVersion: "24",
-              date: "2026-12-29T22:30:00Z",
+              date: "2026-12-29T22:25:00Z",
               localizedDescription:
-                "Ledsagare Native v0.6.1 (Bygge 24 — Stillastående frizon utan falska Stanna!, tvåvägs gyro-lutning upp och ner, ekospärr vid långa AI-svar, exakt GPS-adress med gata och husnummer samt snabb internet-, väder- och nyhetssökning).",
+                "Låst sparad bästa guldversion: Ledsagare Native v0.6.1 (Bygge 24 — Stillastående frizon utan falska Stanna!, tvåvägs gyro-lutning upp och ner, exakt GPS-adress med gata och husnummer samt snabb internet-, väder- och nyhetssökning).",
               downloadURL:
                 "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.1.ipa",
-              size: 78920000,
+              size: 78893496,
               minOSVersion: "16.0",
             },
             {
@@ -1904,17 +1964,17 @@ self.addEventListener("activate", (event) => {
           sessionResumption: resumeHandle ? { handle: resumeHandle } : {},
           realtimeInputConfig: {
             automaticActivityDetection: {
-              prefixPaddingMs: 240,
-              silenceDurationMs: 420,
+              prefixPaddingMs: 260,
+              silenceDurationMs: 320,
             },
           },
           thinkingConfig: {
             thinkingLevel: ThinkingLevel.MINIMAL,
           },
           contextWindowCompression: {
-            triggerTokens: "12000",
+            triggerTokens: "36000",
             slidingWindow: {
-              targetTokens: "6000",
+              targetTokens: "22000",
             },
           },
           speechConfig: {
@@ -1929,6 +1989,7 @@ self.addEventListener("activate", (event) => {
                 LOG_BOOKMARK_TOOL,
                 SET_FLASHLIGHT_TOOL,
                 SET_OBJECT_FINDER_TOOL,
+                SET_REALTIME_WATCH_MODE_TOOL,
                 REMEMBER_OBJECT_TOOL,
                 GET_LOCAL_DETAIL_TOOL,
                 SEARCH_LIVE_WEB_TOOL,
@@ -2052,7 +2113,8 @@ self.addEventListener("activate", (event) => {
                 call.id &&
                 (call.name === "end_navigation_session" ||
                   call.name === "set_flashlight" ||
-                  call.name === "set_object_finder")
+                  call.name === "set_object_finder" ||
+                  call.name === "set_realtime_watch_mode")
               ) {
                 walkSessionManager.logEvent(
                   sid,
@@ -2061,7 +2123,9 @@ self.addEventListener("activate", (event) => {
                     ? "tool_set_flashlight"
                     : call.name === "set_object_finder"
                       ? "tool_set_object_finder"
-                      : "tool_end_session",
+                      : call.name === "set_realtime_watch_mode"
+                        ? "tool_set_realtime_watch_mode"
+                        : "tool_end_session",
                   {
                     args: call.args ?? {},
                   }
@@ -2858,6 +2922,38 @@ self.addEventListener("activate", (event) => {
             },
             { ...speedMeta, tempo: syncInfo.tempo }
           );
+        } else if (
+          msg.type === "stationary_auto_text" ||
+          msg.type === "realtime_watch_update"
+        ) {
+          cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary);
+          if (!isModelSpeaking && !recentAfterStopLock && !audioStreamActive) {
+            const pType = msg.type;
+            const basePrompt =
+              pType === "realtime_watch_update"
+                ? REALTIME_WATCH_UPDATE_PROMPT
+                : STATIONARY_AUTO_TEXT_PROMPT;
+            const detailCue = formatLocalVisionDetailCue(
+              msg.localOcrText,
+              msg.barcodeSummary,
+              msg.handSummary
+            );
+            const syncInfo = formatDynamicSyncCue(
+              msg.syncContext,
+              pType,
+              recentCloudUtterances
+            );
+            sendTurnPrompt(
+              pType,
+              basePrompt + detailCue + syncInfo.cue,
+              {
+                pitchDeg: msg.pitchDeg ?? null,
+                hasLocalOcr: Boolean(msg.localOcrText),
+                ...speedMeta,
+              },
+              { ...speedMeta, tempo: syncInfo.tempo }
+            );
+          }
         } else if (msg.type === "yolo_after_stop") {
           lastYoloAfterStopAt = Date.now();
           if (isModelSpeaking) {

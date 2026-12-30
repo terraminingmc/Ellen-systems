@@ -26,7 +26,7 @@ export interface LiveLocationSnapshot {
 }
 
 const HTTP_HEADERS_SV = {
-  "User-Agent": "LedsagareAccessibilityAssistant/0.6.1 (+https://remix-ledsagare-1-1-2361.ai.studio)",
+  "User-Agent": "LedsagareAccessibilityAssistant/0.6.2 (+https://remix-ledsagare-1-1-2361.ai.studio)",
   "Accept-Language": "sv-SE,sv;q=0.95,en;q=0.7",
 };
 
@@ -696,6 +696,7 @@ function buildOverpassPoiSelector(query: string): {
       radiusMeters: 260,
       selectorBody: (lat, lon, r) => `
         nwr["addr:housenumber"]["addr:street"]${around(lat, lon, 70)};
+        way["highway"~"^(primary|secondary|tertiary|residential|living_street|pedestrian|unclassified)$"]["name"]${around(lat, lon, 38)};
         nwr["highway"="bus_stop"]${around(lat, lon, r)};
         nwr["public_transport"="platform"]${around(lat, lon, r)};
         nwr["railway"~"^(tram_stop|station|subway_entrance)$"]${around(lat, lon, r)};
@@ -869,6 +870,7 @@ export async function findAddressAndNearbyPlaces(params: {
   }
 
   const nearbyPois: NearbyItem[] = [];
+  const nearbyHighwayStreets: string[] = [];
   let closestAddressedBuilding: {
     street: string;
     houseNumber: string;
@@ -883,6 +885,7 @@ export async function findAddressAndNearbyPlaces(params: {
     const elements = (
       overpassRes.value as {
         elements?: Array<{
+          type?: string;
           lat?: number;
           lon?: number;
           center?: { lat?: number; lon?: number };
@@ -893,12 +896,30 @@ export async function findAddressAndNearbyPlaces(params: {
 
     if (Array.isArray(elements)) {
       const seenNames = new Set<string>();
+      const seenStreets = new Set<string>();
       for (const el of elements) {
+        const tags = el.tags ?? {};
+        if (
+          el.type === "way" &&
+          tags.highway &&
+          tags.highway !== "bus_stop" &&
+          tags.name &&
+          !tags.amenity &&
+          !tags.shop
+        ) {
+          const hwName = tags.name.trim();
+          const hwLower = hwName.toLowerCase();
+          if (hwName && !seenStreets.has(hwLower)) {
+            seenStreets.add(hwLower);
+            nearbyHighwayStreets.push(hwName);
+          }
+          continue;
+        }
+
         const eLat = typeof el.lat === "number" ? el.lat : el.center?.lat;
         const eLon = typeof el.lon === "number" ? el.lon : el.center?.lon;
         if (typeof eLat !== "number" || typeof eLon !== "number") continue;
         const dist = Math.round(haversineMeters(lat, lon, eLat, eLon));
-        const tags = el.tags ?? {};
         const addrStreet = (tags["addr:street"] || "").trim();
         const addrNum = (tags["addr:housenumber"] || "").trim();
 
@@ -985,6 +1006,10 @@ export async function findAddressAndNearbyPlaces(params: {
     })),
   ];
 
+  const intersectingStreets = nearbyHighwayStreets
+    .filter((s) => !street || s.toLowerCase() !== street.toLowerCase())
+    .slice(0, 2);
+
   return {
     sources,
     payload: {
@@ -993,6 +1018,7 @@ export async function findAddressAndNearbyPlaces(params: {
         formattedAddressSv,
         street: street || null,
         houseNumber: houseNumber || null,
+        intersectingStreets,
         houseNumberNote: !houseNumber
           ? "Inget husnummer finns registrerat precis på denna punkt"
           : houseNumberApproximate || location.accuracyMeters > 30
@@ -1010,8 +1036,8 @@ export async function findAddressAndNearbyPlaces(params: {
         distanceMeters: p.distanceMeters,
       })),
       instructionSv: poiSpec.isPureWhereAmI
-        ? "Läs tydligt upp gata, husnummer (om tillgängligt, säg 'cirka' om GPS-noggrannheten är över 25 meter) samt stadsdel/ort, och nämn gärna ett par nära hållplatser eller riktmärken med avstånd i meter. Läs aldrig upp koordinater."
-        : "Berätta var användaren befinner sig (gata och husnummer) och lista de närmaste matchande platserna med namn, eventuell gatuadress och avstånd i meter.",
+        ? "Läs ALLTID tydligt upp exakt gatunamn och husnummer först (t.ex. 'Du är på Regnstigen 33 i Skellefteå'), nämn korsande gator om intersectingStreets inte är tom, och nämn kort närmaste hållplats eller riktmärke om det hjälper. Läs aldrig upp koordinater."
+        : "Berätta var användaren befinner sig (exakt gatuadress och husnummer) och lista de närmaste matchande platserna med namn, gatuadress och avstånd i meter.",
     },
   };
 }
