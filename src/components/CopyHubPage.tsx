@@ -2,10 +2,13 @@ import { Check, Copy, Layers, RotateCcw } from "lucide-react";
 import { useEffect, useState } from "react";
 
 const DEFAULT_LATEST_IPA_URL =
-  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.5.ipa";
+  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.6.ipa";
 
 const ALTLOAD_SOURCE_URL =
   "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/apps.json";
+
+const ROLLBACK_065_IPA_URL =
+  "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.5.ipa";
 
 const ROLLBACK_064_IPA_URL =
   "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.4.ipa";
@@ -59,7 +62,9 @@ function speakStatus(message: string) {
 
 export function CopyHubPage() {
   const [latestIpaUrl, setLatestIpaUrl] = useState<string>(DEFAULT_LATEST_IPA_URL);
-  const [copiedSlot, setCopiedSlot] = useState<"latest" | "source" | "rollback064" | "rollback063" | null>(null);
+  const [copiedSlot, setCopiedSlot] = useState<
+    "latest" | "source" | "rollback065" | "rollback064" | "rollback063" | null
+  >(null);
   const [confirmingRollback, setConfirmingRollback] = useState(false);
   const [iconFailed, setIconFailed] = useState(false);
 
@@ -103,7 +108,7 @@ export function CopyHubPage() {
   const handleAskRollbackConfirmation = () => {
     setConfirmingRollback(true);
     speakStatus(
-      "Säkerhetskontroll. Välj vilken låst sparad reservversion du vill kopiera: 0.6.4 eller 0.6.3, eller välj Avbryt."
+      "Säkerhetskontroll. Välj vilken låst sparad reservversion du vill kopiera: 0.6.5, 0.6.4 eller 0.6.3, eller välj Avbryt."
     );
   };
 
@@ -112,12 +117,23 @@ export function CopyHubPage() {
     speakStatus("Återställning avbruten. Ingen reservlänk kopierades.");
   };
 
-  const handleConfirmCopyRollbackIpa = async (version: "0.6.4" | "0.6.3") => {
-    const url = version === "0.6.4" ? ROLLBACK_064_IPA_URL : ROLLBACK_063_IPA_URL;
+  const handleConfirmCopyRollbackIpa = async (version: "0.6.5" | "0.6.4" | "0.6.3") => {
+    const url =
+      version === "0.6.5"
+        ? ROLLBACK_065_IPA_URL
+        : version === "0.6.4"
+          ? ROLLBACK_064_IPA_URL
+          : ROLLBACK_063_IPA_URL;
     const ok = await copyTextReliably(url);
     setConfirmingRollback(false);
     if (ok) {
-      setCopiedSlot(version === "0.6.4" ? "rollback064" : "rollback063");
+      setCopiedSlot(
+        version === "0.6.5"
+          ? "rollback065"
+          : version === "0.6.4"
+            ? "rollback064"
+            : "rollback063"
+      );
       speakStatus(
         `Bekräftat! Återställningslänken till sparade reservversionen ${version} är nu kopierad till urklipp.`
       );
@@ -125,16 +141,18 @@ export function CopyHubPage() {
   };
 
   const statusText = confirmingRollback
-    ? "Säkerhetskontroll: ingen länk har kopierats än. Välj sparad reservversion 0.6.4 eller 0.6.3 nedan, eller välj Avbryt."
+    ? "Säkerhetskontroll: ingen länk har kopierats än. Välj sparad reservversion 0.6.5, 0.6.4 eller 0.6.3 nedan, eller välj Avbryt."
     : copiedSlot === "latest"
       ? "IPA-länken till Ellen ligger nu i ditt urklipp — öppna AltLoad och klistra in."
       : copiedSlot === "source"
         ? "Source-länken till Ellen ligger nu i ditt urklipp — klistra in den under Sources i AltLoad."
-        : copiedSlot === "rollback064"
-          ? "Återställningslänken till sparade reservversionen 0.6.4 ligger nu i ditt urklipp."
-          : copiedSlot === "rollback063"
-            ? "Återställningslänken till sparade reservversionen 0.6.3 ligger nu i ditt urklipp."
-            : "Välj nedan för att kopiera direkt IPA-länk eller Source-länk till AltLoad.";
+        : copiedSlot === "rollback065"
+          ? "Återställningslänken till sparade reservversionen 0.6.5 ligger nu i ditt urklipp."
+          : copiedSlot === "rollback064"
+            ? "Återställningslänken till sparade reservversionen 0.6.4 ligger nu i ditt urklipp."
+            : copiedSlot === "rollback063"
+              ? "Återställningslänken till sparade reservversionen 0.6.3 ligger nu i ditt urklipp."
+              : "Välj nedan för att kopiera direkt IPA-länk eller Source-länk till AltLoad.";
 
   return (
     <div className="min-h-dvh bg-[#07090D] text-[#F8FAFC] font-['Plus_Jakarta_Sans',sans-serif] flex flex-col relative overflow-hidden">
@@ -276,11 +294,13 @@ export function CopyHubPage() {
                 >
                   <RotateCcw className="w-4 h-4 shrink-0 text-slate-400" aria-hidden="true" />
                   <span>
-                    {copiedSlot === "rollback064"
-                      ? "Reservlänk 0.6.4 kopierad"
-                      : copiedSlot === "rollback063"
-                        ? "Reservlänk 0.6.3 kopierad"
-                        : "Återställ sparad reservversion"}
+                    {copiedSlot === "rollback065"
+                      ? "Reservlänk 0.6.5 kopierad"
+                      : copiedSlot === "rollback064"
+                        ? "Reservlänk 0.6.4 kopierad"
+                        : copiedSlot === "rollback063"
+                          ? "Reservlänk 0.6.3 kopierad"
+                          : "Återställ sparad reservversion"}
                   </span>
                 </button>
               ) : (
@@ -303,8 +323,16 @@ export function CopyHubPage() {
 
                   <button
                     type="button"
+                    onClick={() => void handleConfirmCopyRollbackIpa("0.6.5")}
+                    className="w-full min-h-[54px] px-5 py-3.5 rounded-2xl bg-white/[0.10] hover:bg-white/[0.15] border border-emerald-400/40 text-white text-base font-semibold active:scale-[0.99] transition cursor-pointer"
+                  >
+                    Kopiera sparad version 0.6.5 (Senaste guldversion)
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => void handleConfirmCopyRollbackIpa("0.6.4")}
-                    className="w-full min-h-[54px] px-5 py-3.5 rounded-2xl bg-white/[0.08] hover:bg-white/[0.13] border border-emerald-400/30 text-white text-base font-medium active:scale-[0.99] transition cursor-pointer"
+                    className="w-full min-h-[54px] px-5 py-3.5 rounded-2xl bg-white/[0.07] hover:bg-white/[0.12] border border-emerald-400/25 text-white text-base font-medium active:scale-[0.99] transition cursor-pointer"
                   >
                     Kopiera sparad version 0.6.4
                   </button>

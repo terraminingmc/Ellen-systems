@@ -15,6 +15,7 @@ final class TelemetryUploader {
         config.timeoutIntervalForRequest = 8.0
         config.timeoutIntervalForResource = 12.0
         config.waitsForConnectivity = false
+        config.networkServiceType = .background
         self.session = URLSession(configuration: config)
 
         let savedBase = UserDefaults.standard.string(forKey: "ledsagare_server_base")?.trimmingCharacters(in: .whitespacesAndNewlines)

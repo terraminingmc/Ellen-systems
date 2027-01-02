@@ -280,6 +280,7 @@ final class YoloCoreMLDetector {
     private var lastDepthDispatchTime: Double = 0
     private var lastDepthCompleteTime: Double = 0
     private var isUserActivelyMoving = false
+    private var stationarySinceTime: Double = 0
     private var isLowBatteryPowerSaver = false
     private var pendingDepthResult: DepthFrameMetrics?
     private var droppedFramesCount = 0
@@ -427,6 +428,7 @@ final class YoloCoreMLDetector {
         lastDepthDispatchTime = 0
         lastDepthCompleteTime = 0
         isUserActivelyMoving = false
+        stationarySinceTime = 0
         depthInferEmaMs = 0
         busyLock.unlock()
 
@@ -447,15 +449,20 @@ final class YoloCoreMLDetector {
         }
     }
 
-    /// Updates locomotion state so the iPhone 13 mini thermal governor throttles heavy ViT GPU depth
-    /// while standing still (saving ~78% idle GPU heat) and jumps back to 3 Hz immediately on step onset.
+    /// Updates locomotion state so the iPhone 13 mini thermal governor puts heavy ViT GPU depth into 0 Hz sleep
+    /// after 4.0s standing still (saving 100% idle GPU power) and wakes in <33 ms immediately on motion/step onset.
     func setUserMoving(_ moving: Bool) {
+        let now = CACurrentMediaTime()
         busyLock.lock()
         let becameMoving = moving && !isUserActivelyMoving
+        let becameStationary = !moving && isUserActivelyMoving
         isUserActivelyMoving = moving
         if becameMoving {
+            stationarySinceTime = 0
             // Wake GPU 3D-depth on the very next camera frame (<33 ms) across all thermal states (.nominal/.fair/.serious)
             lastDepthDispatchTime = 0
+        } else if becameStationary || (!moving && stationarySinceTime == 0) {
+            stationarySinceTime = now
         }
         busyLock.unlock()
     }
@@ -486,86 +493,100 @@ final class YoloCoreMLDetector {
         if let dModel = depthModel {
             var shouldDispatchDepth = false
             busyLock.lock()
+            if !isUserActivelyMoving && stationarySinceTime == 0 {
+                stationarySinceTime = timestamp
+            }
             let openPathFinderActive = (activeFinderSpec?.key == "open_path")
-            let lowPower = isLowBatteryPowerSaver || ProcessInfo.processInfo.isLowPowerModeEnabled
-            let thermalStressed = (thermal == .serious || thermal == .critical)
-            let baseInterval: Double
-            if openPathFinderActive {
-                baseInterval = (thermalStressed || lowPower) ? 0.56 : 0.34
-            } else if !isUserActivelyMoving {
-                baseInterval = lowPower ? 2.40 : (thermalStressed ? 2.00 : 1.50)
-            } else {
-                switch thermal {
-                case .nominal:
-                    baseInterval = lowPower ? 0.52 : 0.32
-                case .fair:
-                    baseInterval = lowPower ? 0.58 : 0.42
-                case .serious, .critical:
-                    baseInterval = lowPower ? 0.72 : 0.56
-                @unknown default:
-                    baseInterval = lowPower ? 0.58 : 0.40
-                }
-            }
-            let dutyCappedInterval: Double
-            if depthInferEmaMs > 15.0 {
-                if isUserActivelyMoving || openPathFinderActive {
-                    let maxWalkCap: Double = (lowPower && thermalStressed) ? 0.95 : ((thermalStressed || lowPower) ? 0.78 : 0.46)
-                    dutyCappedInterval = min(maxWalkCap, (depthInferEmaMs / 1000.0) * 2.4)
+            let hasInitialDepth = (lastDepthCompleteTime > 0 || latestDepthSnapshotForFinder != nil)
+            let sleepingStationaryGpu = !isUserActivelyMoving
+                && !openPathFinderActive
+                && hasInitialDepth
+                && stationarySinceTime > 0
+                && (timestamp - stationarySinceTime) >= 4.0
+
+            if !sleepingStationaryGpu {
+                let lowPower = isLowBatteryPowerSaver || ProcessInfo.processInfo.isLowPowerModeEnabled
+                let thermalStressed = (thermal == .serious || thermal == .critical)
+                let baseInterval: Double
+                if openPathFinderActive {
+                    baseInterval = (thermalStressed || lowPower) ? 0.56 : 0.34
+                } else if !isUserActivelyMoving {
+                    baseInterval = lowPower ? 2.40 : (thermalStressed ? 2.00 : 1.65)
                 } else {
-                    dutyCappedInterval = min(lowPower ? 2.20 : 1.50, (depthInferEmaMs / 1000.0) * 4.2)
+                    switch thermal {
+                    case .nominal:
+                        baseInterval = lowPower ? 0.52 : 0.32
+                    case .fair:
+                        baseInterval = lowPower ? 0.58 : 0.42
+                    case .serious, .critical:
+                        baseInterval = lowPower ? 0.72 : 0.56
+                    @unknown default:
+                        baseInterval = lowPower ? 0.58 : 0.40
+                    }
                 }
-            } else {
-                dutyCappedInterval = 0.0
-            }
-            // Guarantee a real post-completion Metal GPU cooldown gap under low battery or thermal stress
-            // so 500–900 ms throttled GPU passes NEVER chain with 0 ms rest and starve unified memory!
-            let minGpuRestAfterComplete: Double
-            if lowPower && thermalStressed {
-                minGpuRestAfterComplete = 0.42
-            } else if lowPower || thermalStressed || depthInferEmaMs >= 340.0 {
-                minGpuRestAfterComplete = 0.30
-            } else {
-                minGpuRestAfterComplete = 0.06
-            }
-            let minDepthInterval = max(baseInterval, dutyCappedInterval)
-            let gpuRestSatisfied = (lastDepthCompleteTime == 0) || ((timestamp - lastDepthCompleteTime) >= minGpuRestAfterComplete)
-            if !isDepthInferring && (timestamp - lastDepthDispatchTime) >= minDepthInterval && gpuRestSatisfied {
-                isDepthInferring = true
-                lastDepthDispatchTime = timestamp
-                shouldDispatchDepth = true
+                let dutyCappedInterval: Double
+                if depthInferEmaMs > 15.0 {
+                    if isUserActivelyMoving || openPathFinderActive {
+                        let maxWalkCap: Double = (lowPower && thermalStressed) ? 0.95 : ((thermalStressed || lowPower) ? 0.78 : 0.46)
+                        dutyCappedInterval = min(maxWalkCap, (depthInferEmaMs / 1000.0) * 2.4)
+                    } else {
+                        dutyCappedInterval = min(lowPower ? 2.20 : 1.65, (depthInferEmaMs / 1000.0) * 4.2)
+                    }
+                } else {
+                    dutyCappedInterval = 0.0
+                }
+                // Guarantee a real post-completion Metal GPU cooldown gap under low battery or thermal stress
+                // so 500–900 ms throttled GPU passes NEVER chain with 0 ms rest and starve unified memory!
+                let minGpuRestAfterComplete: Double
+                if lowPower && thermalStressed {
+                    minGpuRestAfterComplete = 0.42
+                } else if lowPower || thermalStressed || depthInferEmaMs >= 340.0 {
+                    minGpuRestAfterComplete = 0.30
+                } else {
+                    minGpuRestAfterComplete = 0.06
+                }
+                let minDepthInterval = max(baseInterval, dutyCappedInterval)
+                let gpuRestSatisfied = (lastDepthCompleteTime == 0) || ((timestamp - lastDepthCompleteTime) >= minGpuRestAfterComplete)
+                if !isDepthInferring && (timestamp - lastDepthDispatchTime) >= minDepthInterval && gpuRestSatisfied {
+                    isDepthInferring = true
+                    lastDepthDispatchTime = timestamp
+                    shouldDispatchDepth = true
+                }
             }
             busyLock.unlock()
 
             if shouldDispatchDepth {
                 if let copiedBuf = copyCameraBufferForDepth(pixelBuffer) {
                     depthQueue.async { [weak self] in
-                        guard let self else { return }
-                        defer {
-                            self.busyLock.lock()
-                            self.isDepthInferring = false
-                            self.lastDepthCompleteTime = CACurrentMediaTime()
-                            self.busyLock.unlock()
-                        }
-                        let rawOriented = CIImage(cvPixelBuffer: copiedBuf).oriented(.right)
-                        let extent = rawOriented.extent
-                        guard extent.width > 0, extent.height > 0 else { return }
-                        let upright = (extent.origin.x != 0 || extent.origin.y != 0)
-                            ? rawOriented.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
-                            : rawOriented
+                        autoreleasepool {
+                            guard let self else { return }
+                            defer {
+                                self.busyLock.lock()
+                                self.isDepthInferring = false
+                                self.lastDepthCompleteTime = CACurrentMediaTime()
+                                self.busyLock.unlock()
+                            }
+                            let rawOriented = CIImage(cvPixelBuffer: copiedBuf).oriented(.right)
+                            let extent = rawOriented.extent
+                            guard extent.width > 0, extent.height > 0 else { return }
+                            let upright = (extent.origin.x != 0 || extent.origin.y != 0)
+                                ? rawOriented.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+                                : rawOriented
 
-                        if let dm = self.runDepthInference(
-                            model: dModel,
-                            upright: upright,
-                            srcW: extent.width,
-                            srcH: extent.height,
-                            timestamp: timestamp
-                        ) {
-                            self.busyLock.lock()
-                            self.depthInferEmaMs = self.depthInferEmaMs > 0
-                                ? (0.35 * dm.depthInferMs + 0.65 * self.depthInferEmaMs)
-                                : dm.depthInferMs
-                            self.pendingDepthResult = dm
-                            self.busyLock.unlock()
+                            if let dm = self.runDepthInference(
+                                model: dModel,
+                                upright: upright,
+                                srcW: extent.width,
+                                srcH: extent.height,
+                                timestamp: timestamp
+                            ) {
+                                self.busyLock.lock()
+                                self.depthInferEmaMs = self.depthInferEmaMs > 0
+                                    ? (0.35 * dm.depthInferMs + 0.65 * self.depthInferEmaMs)
+                                    : dm.depthInferMs
+                                self.pendingDepthResult = dm
+                                self.busyLock.unlock()
+                            }
                         }
                     }
                 } else {
@@ -597,126 +618,128 @@ final class YoloCoreMLDetector {
         busyLock.unlock()
 
         yoloQueue.async { [weak self] in
-            guard let self else { return }
-            defer {
-                self.busyLock.lock()
-                self.isYoloInferring = false
-                self.busyLock.unlock()
-            }
-
-            guard let yModel = self.yoloModel else { return }
-
-            self.frameCounter += 1
-            self.ensureLetterboxBuffer()
-            guard let targetBuf = self.letterboxBuffer else { return }
-
-            let t0 = CACurrentMediaTime()
-            let shouldSampleVisual = (self.frameCounter % 6 == 0)
-
-            let padXNorm: Double
-            let padYNorm: Double
-            let drawWNorm: Double
-            let drawHNorm: Double
-
-            if let cpuGeom = self.renderUprightLetterboxCpu(
-                srcPixelBuffer: pixelBuffer,
-                dstLetterboxBuffer: targetBuf,
-                sampleVisualGrid: shouldSampleVisual
-            ) {
-                padXNorm = cpuGeom.padXNorm
-                padYNorm = cpuGeom.padYNorm
-                drawWNorm = cpuGeom.drawWNorm
-                drawHNorm = cpuGeom.drawHNorm
-            } else {
-                // Fallback for planar or non-32BGRA external camera buffers
-                let rawOriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
-                let extent = rawOriented.extent
-                guard extent.width > 0, extent.height > 0 else { return }
-                let upright = (extent.origin.x != 0 || extent.origin.y != 0)
-                    ? rawOriented.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
-                    : rawOriented
-
-                let canvasDim = CGFloat(Self.yoloInputSize)
-                let scale = min(canvasDim / extent.width, canvasDim / extent.height)
-                let drawW = extent.width * scale
-                let drawH = extent.height * scale
-                let padX = ((canvasDim - drawW) * 0.5).rounded(.down)
-                let padY = ((canvasDim - drawH) * 0.5).rounded(.down)
-
-                let scaledImg = upright.transformed(
-                    by: CGAffineTransform(scaleX: scale, y: scale)
-                        .concatenating(CGAffineTransform(translationX: padX, y: padY))
-                )
-                let composited = scaledImg.composited(over: Self.letterboxGray)
-                self.yoloCiContext.render(
-                    composited,
-                    to: targetBuf,
-                    bounds: CGRect(x: 0, y: 0, width: canvasDim, height: canvasDim),
-                    colorSpace: Self.deviceRgbSpace
-                )
-                if shouldSampleVisual {
-                    self.renderVisualGridFallbackCi(upright: upright, srcW: extent.width, srcH: extent.height)
+            autoreleasepool {
+                guard let self else { return }
+                defer {
+                    self.busyLock.lock()
+                    self.isYoloInferring = false
+                    self.busyLock.unlock()
                 }
 
-                padXNorm = Double(padX / canvasDim)
-                padYNorm = Double(padY / canvasDim)
-                drawWNorm = max(0.05, Double(drawW / canvasDim))
-                drawHNorm = max(0.05, Double(drawH / canvasDim))
-            }
+                guard let yModel = self.yoloModel else { return }
 
-            let (rawDetections, finderMatch) = self.predictAndDecodeYolo(
-                model: yModel,
-                pixelBuffer: targetBuf,
-                padXNorm: padXNorm,
-                padYNorm: padYNorm,
-                drawWNorm: drawWNorm,
-                drawHNorm: drawHNorm,
-                timestamp: timestamp
-            )
+                self.frameCounter += 1
+                self.ensureLetterboxBuffer()
+                guard let targetBuf = self.letterboxBuffer else { return }
 
-            let inferMs = (CACurrentMediaTime() - t0) * 1000.0
-            self.updatePerfWindow(inferMs: inferMs)
+                let t0 = CACurrentMediaTime()
+                let shouldSampleVisual = (self.frameCounter % 6 == 0)
 
-            if rawDetections.isEmpty {
-                self.latestRawTopSummary = "inga"
-            } else {
-                self.latestRawTopSummary = rawDetections.prefix(5).map { det in
-                    let dist = Self.estimateDistanceMeters(box: det.box, profile: det.profile)
-                    return String(format: "%@(%.2f,%.1fm)", det.profile.labelSv, det.confidence, dist)
-                }.joined(separator: ",")
-            }
+                let padXNorm: Double
+                let padYNorm: Double
+                let drawWNorm: Double
+                let drawHNorm: Double
 
-            let obstacles = self.updateAndEmitTracks(detections: rawDetections, timestamp: timestamp)
-
-            // Lightweight 48x36 motion + finger-on-lens guard every 6th frame (<0.1 ms on CPU)
-            let visualMetrics: VisualFrameMetrics? = shouldSampleVisual
-                ? self.computeVisualFrameMetricsFromScratch(timestamp: timestamp)
-                : nil
-
-            // Pick up any newly completed async 3D-Depth frame from GPU queue
-            var freshDepth: DepthFrameMetrics?
-            var finderSpecNow: FinderSpec?
-            var depthForFinder: DepthFrameMetrics?
-            self.busyLock.lock()
-            if let readyDepth = self.pendingDepthResult {
-                freshDepth = readyDepth
-                self.latestDepthSnapshotForFinder = readyDepth
-                self.pendingDepthResult = nil
-            }
-            finderSpecNow = self.activeFinderSpec
-            depthForFinder = self.latestDepthSnapshotForFinder
-            self.busyLock.unlock()
-
-            if let spec = finderSpecNow {
-                if spec.key == "open_path" {
-                    let openMatch = Self.computeOpenPathFinderMatch(depth: depthForFinder, timestamp: timestamp)
-                    self.onFinderMatch?(openMatch)
+                if let cpuGeom = self.renderUprightLetterboxCpu(
+                    srcPixelBuffer: pixelBuffer,
+                    dstLetterboxBuffer: targetBuf,
+                    sampleVisualGrid: shouldSampleVisual
+                ) {
+                    padXNorm = cpuGeom.padXNorm
+                    padYNorm = cpuGeom.padYNorm
+                    drawWNorm = cpuGeom.drawWNorm
+                    drawHNorm = cpuGeom.drawHNorm
                 } else {
-                    self.onFinderMatch?(finderMatch)
-                }
-            }
+                    // Fallback for planar or non-32BGRA external camera buffers
+                    let rawOriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
+                    let extent = rawOriented.extent
+                    guard extent.width > 0, extent.height > 0 else { return }
+                    let upright = (extent.origin.x != 0 || extent.origin.y != 0)
+                        ? rawOriented.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+                        : rawOriented
 
-            self.onDetections?(obstacles, visualMetrics, freshDepth, self.snapshotStats())
+                    let canvasDim = CGFloat(Self.yoloInputSize)
+                    let scale = min(canvasDim / extent.width, canvasDim / extent.height)
+                    let drawW = extent.width * scale
+                    let drawH = extent.height * scale
+                    let padX = ((canvasDim - drawW) * 0.5).rounded(.down)
+                    let padY = ((canvasDim - drawH) * 0.5).rounded(.down)
+
+                    let scaledImg = upright.transformed(
+                        by: CGAffineTransform(scaleX: scale, y: scale)
+                            .concatenating(CGAffineTransform(translationX: padX, y: padY))
+                    )
+                    let composited = scaledImg.composited(over: Self.letterboxGray)
+                    self.yoloCiContext.render(
+                        composited,
+                        to: targetBuf,
+                        bounds: CGRect(x: 0, y: 0, width: canvasDim, height: canvasDim),
+                        colorSpace: Self.deviceRgbSpace
+                    )
+                    if shouldSampleVisual {
+                        self.renderVisualGridFallbackCi(upright: upright, srcW: extent.width, srcH: extent.height)
+                    }
+
+                    padXNorm = Double(padX / canvasDim)
+                    padYNorm = Double(padY / canvasDim)
+                    drawWNorm = max(0.05, Double(drawW / canvasDim))
+                    drawHNorm = max(0.05, Double(drawH / canvasDim))
+                }
+
+                let (rawDetections, finderMatch) = self.predictAndDecodeYolo(
+                    model: yModel,
+                    pixelBuffer: targetBuf,
+                    padXNorm: padXNorm,
+                    padYNorm: padYNorm,
+                    drawWNorm: drawWNorm,
+                    drawHNorm: drawHNorm,
+                    timestamp: timestamp
+                )
+
+                let inferMs = (CACurrentMediaTime() - t0) * 1000.0
+                self.updatePerfWindow(inferMs: inferMs)
+
+                if rawDetections.isEmpty {
+                    self.latestRawTopSummary = "inga"
+                } else {
+                    self.latestRawTopSummary = rawDetections.prefix(5).map { det in
+                        let dist = Self.estimateDistanceMeters(box: det.box, profile: det.profile)
+                        return String(format: "%@(%.2f,%.1fm)", det.profile.labelSv, det.confidence, dist)
+                    }.joined(separator: ",")
+                }
+
+                let obstacles = self.updateAndEmitTracks(detections: rawDetections, timestamp: timestamp)
+
+                // Lightweight 48x36 motion + finger-on-lens guard every 6th frame (<0.1 ms on CPU)
+                let visualMetrics: VisualFrameMetrics? = shouldSampleVisual
+                    ? self.computeVisualFrameMetricsFromScratch(timestamp: timestamp)
+                    : nil
+
+                // Pick up any newly completed async 3D-Depth frame from GPU queue
+                var freshDepth: DepthFrameMetrics?
+                var finderSpecNow: FinderSpec?
+                var depthForFinder: DepthFrameMetrics?
+                self.busyLock.lock()
+                if let readyDepth = self.pendingDepthResult {
+                    freshDepth = readyDepth
+                    self.latestDepthSnapshotForFinder = readyDepth
+                    self.pendingDepthResult = nil
+                }
+                finderSpecNow = self.activeFinderSpec
+                depthForFinder = self.latestDepthSnapshotForFinder
+                self.busyLock.unlock()
+
+                if let spec = finderSpecNow {
+                    if spec.key == "open_path" {
+                        let openMatch = Self.computeOpenPathFinderMatch(depth: depthForFinder, timestamp: timestamp)
+                        self.onFinderMatch?(openMatch)
+                    } else {
+                        self.onFinderMatch?(finderMatch)
+                    }
+                }
+
+                self.onDetections?(obstacles, visualMetrics, freshDepth, self.snapshotStats())
+            }
         }
     }
 

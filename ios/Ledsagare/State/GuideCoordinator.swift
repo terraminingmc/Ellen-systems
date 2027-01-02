@@ -145,6 +145,7 @@ private final class CrossLayerSyncState {
     func activateForcedDictationWindow(durationSec: Double = 7.5, now: Double = CACurrentMediaTime()) {
         lock.lock()
         awaitingCloudReplyUntil = 0
+        stopAfterPromptGeneration &+= 1
         lastCloudAudioTime = 0
         cloudTurnSpeakingActive = false
         cloudTurnTranscript = ""
@@ -317,14 +318,18 @@ private final class CrossLayerSyncState {
             micNormalOpenStreak = 0
             if !micGateOpen {
                 micGateOpen = true
+                stopAfterPromptGeneration &+= 1
+                awaitingCloudReplyUntil = 0
                 micLastVoiceAt = now
             }
             if rms >= 0.011 {
                 forcedDictationHeardVoice = true
                 activeTurnIsUserReply = true
+                stopAfterPromptGeneration &+= 1
+                awaitingCloudReplyUntil = 0
                 micLastVoiceAt = now
             }
-            if forcedDictationHeardVoice && (now - micLastVoiceAt) >= 0.34 {
+            if forcedDictationHeardVoice && (now - micLastVoiceAt) >= 0.48 {
                 micGateOpen = false
                 forcedDictationUntil = 0
                 forcedDictationHeardVoice = false
@@ -336,18 +341,23 @@ private final class CrossLayerSyncState {
             return .sendAudio([pcmChunk])
         }
 
+        let isHighSpeakerVol = speakerVolume >= 0.82
+        let isMidSpeakerVol = speakerVolume >= 0.60 && speakerVolume < 0.82
+
         // Priority B: True Full-Duplex Barge-In while Gemini Live is actively playing OR mid-turn between sentences on loudspeaker:
         // On external headset/smart glasses: effortless low threshold (0.024).
-        // On built-in iPhone loudspeaker: hold lock across up to 2.65s inter-sentence streaming gaps during long AI answers
-        // and require 0.180-0.240 RMS across 5 chunks so Gemini's own loudspeaker voice at 85-100% volume NEVER barges in on itself!
-        let cloudGapHoldSec: Double = speakerVolume >= 0.70 ? 2.65 : 2.25
+        // On built-in iPhone loudspeaker: hold lock across inter-sentence streaming gaps during long AI answers
+        // and require 0.175-0.240 RMS across 5 chunks so Ellen's own loudspeaker voice NEVER barges in on itself!
+        let cloudGapHoldSec: Double = isHighSpeakerVol ? 2.65 : (isMidSpeakerVol ? 2.35 : 2.15)
         let cloudTurnStillActive = cloudTurnSpeakingActive && lastCloudAudioTime > 0 && (now - lastCloudAudioTime) < cloudGapHoldSec
         let effectiveCloudPlaying = cloudPlaying || (!externalHeadsetOrGlasses && cloudTurnStillActive)
         if effectiveCloudPlaying {
             micPostCloudOpenStreak = 0
             micAwaitingReplyStreak = 0
             micNormalOpenStreak = 0
-            let bargeThreshold: Float = externalHeadsetOrGlasses ? 0.024 : (speakerVolume >= 0.70 ? 0.240 : 0.180)
+            let bargeThreshold: Float = externalHeadsetOrGlasses
+                ? 0.024
+                : (isHighSpeakerVol ? 0.240 : (isMidSpeakerVol ? 0.195 : 0.175))
             let requiredChunks: Int = externalHeadsetOrGlasses ? 2 : 5
             if rms >= bargeThreshold {
                 micBargeInStreak += 1
@@ -359,6 +369,7 @@ private final class CrossLayerSyncState {
                     micBargeInStreak = 0
                     cloudTurnSpeakingActive = false
                     awaitingCloudReplyUntil = 0
+                    stopAfterPromptGeneration &+= 1
                     let burst = drainPreRollLocked()
                     let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 0.85
                     if shouldSnap { lastAutoVoiceSnapshotAt = now }
@@ -373,24 +384,32 @@ private final class CrossLayerSyncState {
 
         micBargeInStreak = 0
 
-        // Priority C: Post-playback room-reverb & AEC decay shield (hardened for reverberant concrete basements at vol=85-100%:
-        // blocks loudspeaker decay & purges reverb from pre-roll for 1.15s while preserving 0.6s rolling pre-roll afterwards!).
+        // Priority C: Post-playback room-reverb & AEC decay shield:
+        // - High volume (82-100%): full 2.75s concrete-basement reverb guard (0.102 RMS, 3 chunks, 1.10s pre-roll purge).
+        // - Medium-high volume (60-81%, e.g. 70%): blocks early 0.75s speaker tail (0.085 RMS, 3 chunks), then softens to 0.064 RMS (2 chunks) up to 1.65s while preserving full 0.6s pre-roll!
+        // - Normal/low volume (<60%): blocks early 0.60s tail (0.075 RMS, 3 chunks), then softens to 0.062 RMS (2 chunks) up to 1.45s.
         let postDrainGuardSec: Double = externalHeadsetOrGlasses
             ? 0.0
-            : (speakerVolume >= 0.70 ? 2.85 : (voiceProcActive ? 1.95 : 2.25))
+            : (isHighSpeakerVol ? 2.75 : (isMidSpeakerVol ? (voiceProcActive ? 1.65 : 1.95) : (voiceProcActive ? 1.45 : 1.80)))
         let sinceTurnEnd = lastCloudTurnEndedAt > 0 ? (now - lastCloudTurnEndedAt) : 99.0
-        let postTurnHoldSec: Double = speakerVolume >= 0.70 ? 2.40 : 1.85
+        let postTurnHoldSec: Double = isHighSpeakerVol ? 2.30 : (isMidSpeakerVol ? 1.45 : 1.30)
         let inPostSpeakerReverbWindow = postDrainGuardSec > 0 && (sinceCloudPlaybackDrained < postDrainGuardSec || sinceTurnEnd < postTurnHoldSec)
         if inPostSpeakerReverbWindow && !micGateOpen {
             micAwaitingReplyStreak = 0
             micNormalOpenStreak = 0
-            let elevatedThreshold: Float = speakerVolume >= 0.70 ? 0.105 : 0.075
+            let preRollSilenceSec: Double = isHighSpeakerVol ? 1.10 : (isMidSpeakerVol ? 0.75 : 0.60)
+            let inEarlyReverbTail = sinceCloudPlaybackDrained < preRollSilenceSec
+            let elevatedThreshold: Float = isHighSpeakerVol
+                ? 0.102
+                : (isMidSpeakerVol ? (inEarlyReverbTail ? 0.085 : 0.064) : (inEarlyReverbTail ? 0.075 : 0.062))
+            let requiredPostChunks: Int = (isHighSpeakerVol || inEarlyReverbTail) ? 3 : 2
             if rms >= elevatedThreshold {
                 micPostCloudOpenStreak += 1
                 pushPreRollLocked(pcmChunk)
-                if micPostCloudOpenStreak >= 3 {
+                if micPostCloudOpenStreak >= requiredPostChunks {
                     micPostCloudOpenStreak = 0
                     awaitingCloudReplyUntil = 0
+                    stopAfterPromptGeneration &+= 1
                     micGateOpen = true
                     activeTurnIsUserReply = true
                     micLastVoiceAt = now
@@ -401,11 +420,10 @@ private final class CrossLayerSyncState {
                 }
             } else {
                 micPostCloudOpenStreak = 0
-                let preRollSilenceSec = speakerVolume >= 0.70 ? 1.15 : 0.65
-                if sinceCloudPlaybackDrained < preRollSilenceSec {
+                if inEarlyReverbTail {
                     micPreRollChunks.removeAll(keepingCapacity: true)
                 } else {
-                    // Preserve soft opening consonants ("Vem är...", "Vad...", "Hur...") in our 0.6s pre-roll!
+                    // Preserve soft opening consonants ("Vem är...", "Vad...", "Hur...", "Jag...") in our 0.6s pre-roll!
                     pushPreRollLocked(pcmChunk)
                 }
             }
@@ -416,13 +434,14 @@ private final class CrossLayerSyncState {
         // Priority D: Outgoing-prompt outdoor footstep / wind shield — preserves 0.6s pre-roll so first syllable is never lost!
         if !micGateOpen && now < awaitingCloudReplyUntil {
             micNormalOpenStreak = 0
-            let awaitingVoiceThreshold: Float = externalHeadsetOrGlasses ? 0.026 : 0.068
+            let awaitingVoiceThreshold: Float = externalHeadsetOrGlasses ? 0.026 : 0.066
             if rms >= awaitingVoiceThreshold {
                 micAwaitingReplyStreak += 1
                 pushPreRollLocked(pcmChunk)
                 if micAwaitingReplyStreak >= 2 {
                     micAwaitingReplyStreak = 0
                     awaitingCloudReplyUntil = 0
+                    stopAfterPromptGeneration &+= 1
                     micGateOpen = true
                     activeTurnIsUserReply = true
                     micLastVoiceAt = now
@@ -441,7 +460,7 @@ private final class CrossLayerSyncState {
 
         // Normal conversational voice threshold:
         // - External headset/smart glasses: instant 1-chunk open at 0.014 RMS.
-        // - Built-in loudspeaker: 2-chunk (200 ms) sustained onset (0.028 at vol>=70%, 0.023 below, +0.003 walking)
+        // - Built-in loudspeaker: 2-chunk (200 ms) sustained onset (0.024-0.028, +0.003 walking)
         //   with chunk 1 pushed into `micPreRollChunks` so 100% of the first syllable is preserved while rejecting single-chunk room-echo/thuds!
         if externalHeadsetOrGlasses {
             if rms >= 0.014 {
@@ -451,6 +470,8 @@ private final class CrossLayerSyncState {
                 micNormalOpenStreak = 0
                 micLastVoiceAt = now
                 if openingNow {
+                    awaitingCloudReplyUntil = 0
+                    stopAfterPromptGeneration &+= 1
                     let chunks = drainPreRollPlusCurrentLocked(pcmChunk)
                     let shouldSnap = (now - lastAutoVoiceSnapshotAt) >= 0.85
                     if shouldSnap { lastAutoVoiceSnapshotAt = now }
@@ -459,10 +480,10 @@ private final class CrossLayerSyncState {
                 return .sendAudio([pcmChunk])
             }
         } else {
-            let baseOpen: Float = speakerVolume >= 0.70 ? 0.028 : 0.023
+            let baseOpen: Float = isHighSpeakerVol ? 0.028 : (isMidSpeakerVol ? 0.026 : 0.024)
             let openThreshold: Float = isUserStationary ? baseOpen : (baseOpen + 0.003)
             if micGateOpen {
-                if rms >= max(0.018, openThreshold - 0.005) {
+                if rms >= max(0.017, openThreshold - 0.006) {
                     micLastVoiceAt = now
                     return .sendAudio([pcmChunk])
                 }
@@ -471,6 +492,8 @@ private final class CrossLayerSyncState {
                 pushPreRollLocked(pcmChunk)
                 if micNormalOpenStreak >= 2 {
                     micNormalOpenStreak = 0
+                    awaitingCloudReplyUntil = 0
+                    stopAfterPromptGeneration &+= 1
                     micGateOpen = true
                     activeTurnIsUserReply = true
                     micLastVoiceAt = now
@@ -486,7 +509,8 @@ private final class CrossLayerSyncState {
         }
 
         if micGateOpen {
-            if (now - micLastVoiceAt) <= 0.30 {
+            // Hold mic gate open across natural 0.35-0.45s Swedish breathing pauses so multi-clause questions are NEVER chopped in two!
+            if (now - micLastVoiceAt) <= 0.50 {
                 return .sendAudio([pcmChunk])
             } else {
                 micGateOpen = false
@@ -548,6 +572,12 @@ private final class CrossLayerSyncState {
         }
         lock.unlock()
     }
+
+    func releaseLocalLockAfterHandover() {
+        lock.lock()
+        localAlertLockUntil = 0
+        lock.unlock()
+    }
 }
 
 @MainActor
@@ -585,6 +615,7 @@ final class GuideCoordinator: ObservableObject {
     private var pendingGoAwayRotation = false
     private var manualTorchOverride: Bool? = nil
     private var autoTorchActive = false
+    private var torchAutoOffWorkItem: DispatchWorkItem?
     private var hwDarkSecondsStreak: Int = 0
     private var hwBrightSecondsStreak: Int = 0
     private var lastProactiveRotateAt: Double = 0
@@ -596,6 +627,8 @@ final class GuideCoordinator: ObservableObject {
     private var lastFinderHapticAt: Double = 0
     private var finderReachedStreak: Int = 0
     private var lastLoggedGpsSummary: String = ""
+    private var uiPocketLocked = false
+    private var diagnosticsSheetVisible = false
     private var foregroundObserver: NSObjectProtocol?
     private var willEnterForegroundObserver: NSObjectProtocol?
 
@@ -655,6 +688,18 @@ final class GuideCoordinator: ObservableObject {
 
     var isActive: Bool {
         stateMachine.state != .idle
+    }
+
+    func setUiPocketLocked(_ locked: Bool) {
+        uiPocketLocked = locked
+    }
+
+    func setDiagnosticsVisible(_ visible: Bool) {
+        diagnosticsSheetVisible = visible
+    }
+
+    private var shouldSuppressCosmeticUiUpdates: Bool {
+        uiPocketLocked && !diagnosticsSheetVisible
     }
 
     func toggleSession() {
@@ -844,6 +889,8 @@ final class GuideCoordinator: ObservableObject {
         lastCameraPauseWarnedAt = 0
         lastAutoCameraHealAt = 0
         pendingGoAwayRotation = false
+        torchAutoOffWorkItem?.cancel()
+        torchAutoOffWorkItem = nil
         manualTorchOverride = nil
         autoTorchActive = false
         hwDarkSecondsStreak = 0
@@ -953,6 +1000,7 @@ final class GuideCoordinator: ObservableObject {
         let stopGen = sessionGeneration
         shared.markSessionStopped()
         isCameraPausedBySystem = false
+        uiPocketLocked = false
         pendingGoAwayRotation = false
         hwDarkSecondsStreak = 0
         hwBrightSecondsStreak = 0
@@ -965,6 +1013,8 @@ final class GuideCoordinator: ObservableObject {
         uploadTimer = nil
         narrationTimer?.invalidate()
         narrationTimer = nil
+        torchAutoOffWorkItem?.cancel()
+        torchAutoOffWorkItem = nil
 
         locationProvider.stop()
         liveClient.disconnect()
@@ -1057,6 +1107,7 @@ final class GuideCoordinator: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.latestMicRms = rms
+                guard !self.shouldSuppressCosmeticUiUpdates else { return }
                 let now = Date()
                 guard now.timeIntervalSince(self.lastMicUiUpdate) >= 0.25 else { return }
                 self.lastMicUiUpdate = now
@@ -1373,18 +1424,67 @@ final class GuideCoordinator: ObservableObject {
                 }
             } else if name == "set_flashlight" {
                 let wantOn = (args["enabled"] as? Bool) ?? true
+                let rawDuration: Double? = {
+                    if let n = args["duration_seconds"] as? NSNumber {
+                        return n.doubleValue
+                    }
+                    if let d = args["duration_seconds"] as? Double {
+                        return d
+                    }
+                    if let i = args["duration_seconds"] as? Int {
+                        return Double(i)
+                    }
+                    if let s = args["duration_seconds"] as? String,
+                       let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+                    {
+                        return d
+                    }
+                    return nil
+                }()
+                let clampedDurationSec: Double? = {
+                    guard wantOn, let d = rawDuration, d.isFinite, d >= 1.0 else { return nil }
+                    return min(600.0, d)
+                }()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.isActive else { return }
+                    self.torchAutoOffWorkItem?.cancel()
+                    self.torchAutoOffWorkItem = nil
                     self.manualTorchOverride = wantOn
                     self.autoTorchActive = wantOn
-                    self.cameraSession.setTorch(enabled: wantOn, level: 0.45) { actual in
-                        live.sendToolResponse(
-                            id: callId,
-                            name: name,
-                            response: ["result": actual ? "Lampan är tänd" : "Lampan är släckt"]
-                        )
+                    self.cameraSession.setTorch(enabled: wantOn, level: 0.45) { [weak self] actual in
+                        DispatchQueue.main.async {
+                            if actual, let self, self.isActive, let dur = clampedDurationSec {
+                                let secsInt = Int(dur.rounded())
+                                let work = DispatchWorkItem { [weak self] in
+                                    guard let self else { return }
+                                    self.torchAutoOffWorkItem = nil
+                                    guard self.isActive else { return }
+                                    self.manualTorchOverride = false
+                                    self.autoTorchActive = false
+                                    self.cameraSession.setTorch(enabled: false, level: 0.45)
+                                    self.metrics.recordEvent("voice_torch", detail: "auto_off_\(secsInt)s")
+                                }
+                                self.torchAutoOffWorkItem = work
+                                DispatchQueue.main.asyncAfter(deadline: .now() + dur, execute: work)
+                                live.sendToolResponse(
+                                    id: callId,
+                                    name: name,
+                                    response: ["result": "Lampan är tänd i \(secsInt) sekunder och släcks automatiskt"]
+                                )
+                            } else {
+                                live.sendToolResponse(
+                                    id: callId,
+                                    name: name,
+                                    response: ["result": actual ? "Lampan är tänd" : "Lampan är släckt"]
+                                )
+                            }
+                        }
                     }
-                    self.metrics.recordEvent("voice_torch", detail: wantOn ? "on" : "off")
+                    if let dur = clampedDurationSec {
+                        self.metrics.recordEvent("voice_torch", detail: "on_\(Int(dur.rounded()))s")
+                    } else {
+                        self.metrics.recordEvent("voice_torch", detail: wantOn ? "on" : "off")
+                    }
                 }
             } else if name == "set_object_finder" {
                 let rawTarget = (args["target"] as? String) ?? "off"
@@ -1493,11 +1593,13 @@ final class GuideCoordinator: ObservableObject {
                 guard let self else { return }
                 self.stateMachine.cameraFps = fps
                 self.stateMachine.worstFrameMs = worstMs
-                self.stateMachine.thermalLabelSv = MetricsRecorder.thermalLabelSv(ProcessInfo.processInfo.thermalState)
+                if !self.shouldSuppressCosmeticUiUpdates {
+                    self.stateMachine.thermalLabelSv = MetricsRecorder.thermalLabelSv(ProcessInfo.processInfo.thermalState)
+                }
             }
         }
 
-        // Background ~1.2 Hz JPEG stream -> Layer 1 (Gemini Live)
+        // Background ~1.0–2.0s JPEG stream -> Layer 1 (Gemini Live)
         cameraSession.onLiveJpegFrame = { jpegData in
             if shared.storeLiveJpeg(jpegData) {
                 live.sendVideoFrame(jpegData)
@@ -1507,9 +1609,12 @@ final class GuideCoordinator: ObservableObject {
         // Layer 3: 50 Hz CoreMotion step detection + gyro/compass heading + 90°/180° turn reset + 28°+ aim-pan detection
         cameraSession.onMotionReading = { [weak self] reading in
             let estimate = control.ingestMotion(reading)
-            let movingNow = (estimate.state == .walking && estimate.walkingSpeedMps >= 0.20)
-            yolo.setUserMoving(movingNow)
-            shared.setUserStationary(!movingNow)
+            let activelyWalking = (estimate.state == .walking && estimate.walkingSpeedMps >= 0.20)
+            // Wake 3D-Depth GPU immediately (<33 ms) at earliest movement/turn onset (>= 0.08 m/s or non-stationary)
+            // so a fresh depth map is ready BEFORE walking speed reaches 0.22 m/s, while sleeping at 0 Hz when genuinely still!
+            let depthMotionAwake = (estimate.state != .stationary || estimate.walkingSpeedMps >= 0.08)
+            yolo.setUserMoving(depthMotionAwake)
+            shared.setUserStationary(!activelyWalking)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.latestPitchDeg = estimate.pitchDeg
@@ -1536,6 +1641,7 @@ final class GuideCoordinator: ObservableObject {
                         self.scheduleAimExplorePrompt()
                     }
                 }
+                guard !self.shouldSuppressCosmeticUiUpdates else { return }
                 let now = Date()
                 guard now.timeIntervalSince(self.lastMotionUiUpdate) >= 0.25 else { return }
                 self.lastMotionUiUpdate = now
@@ -1735,6 +1841,7 @@ final class GuideCoordinator: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.metrics.updateYoloStats(stats, topObstacle: topSummary, depthSummary: depthSummary)
+                guard !self.shouldSuppressCosmeticUiUpdates else { return }
                 let now = Date()
                 guard now.timeIntervalSince(self.lastYoloUiUpdate) >= 0.35 else { return }
                 self.lastYoloUiUpdate = now
@@ -1893,6 +2000,13 @@ final class GuideCoordinator: ObservableObject {
             let now = CACurrentMediaTime()
             let snap = self.shared.snapshotForPrompt(now: now)
             guard snap.stopGen == gen else { return }
+            // Never collide with user speech if the user is already speaking or asking a question!
+            if snap.userQuestionActive {
+                if !self.audioEngine.isLocalAudioPlaying {
+                    self.shared.releaseLocalLockAfterHandover()
+                }
+                return
+            }
 
             self.cameraSession.captureSnapshot(maxDim: 768.0, quality: 0.66, runLocalVision: false) { [weak self] hiJpeg, _ in
                 DispatchQueue.main.async {
@@ -1900,6 +2014,12 @@ final class GuideCoordinator: ObservableObject {
                     let sendNow = CACurrentMediaTime()
                     let freshSnap = self.shared.snapshotForPrompt(now: sendNow)
                     guard freshSnap.stopGen == gen else { return }
+                    if freshSnap.userQuestionActive {
+                        if !self.audioEngine.isLocalAudioPlaying {
+                            self.shared.releaseLocalLockAfterHandover()
+                        }
+                        return
+                    }
 
                     if let jpeg = hiJpeg ?? freshSnap.jpeg {
                         self.liveClient.sendVideoFrame(jpeg, force: true)
@@ -2090,9 +2210,12 @@ final class GuideCoordinator: ObservableObject {
                         self.audioEngine.secondsSinceCloudPlaybackDrained < 10.0
                     let isStationary = (motion.state != .walking || motion.walkingSpeedMps < 0.20)
 
-                    // 1. Cool-Idle adaptive Live JPEG cadence (saves CPU/radio/battery at rest without touching 30 FPS local YOLO!)
+                    // 1. Cool-Idle adaptive Live JPEG cadence (never starves Ellen: always keeps <= 2.0s fresh live sight even at rest!)
                     self.cameraSession.highDetailLiveStream = questionOrSpeechActive
-                    self.cameraSession.liveStreamIntervalSec = (isStationary && !questionOrSpeechActive) ? 1.75 : 1.05
+                    self.cameraSession.liveStreamIntervalSec = (isStationary && !questionOrSpeechActive) ? 2.00 : 1.05
+
+                    // 1b. Rest GNSS satellite tracking indoors/stationary once street address is resolved; wake immediately on walking!
+                    self.locationProvider.updateWalkingState(!isStationary)
 
                     // 2. Keep live 3D gyro/compass orientation fresh (<1s old) in `/live` bridge for `get_phone_orientation`
                     if self.liveClient.isLiveReady {
@@ -2179,10 +2302,14 @@ final class GuideCoordinator: ObservableObject {
 
     private func startUploadTimer() {
         uploadTimer?.invalidate()
-        uploadTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+        // Coalesce routine developer telemetry heartbeats to 45s (3x fewer cellular radio wakeups & debug JPEG encodes),
+        // while `ios_start`, `ios_stop`, `ios_caution`, and `ios_session_end` continue uploading immediately!
+        uploadTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isActive else { return }
-                self.flushTelemetry(eventTag: "ios_heartbeat", includeSnapshot: true)
+                let motion = self.controlLayer.currentMotionEstimate()
+                let includeSnap = (motion.state == .walking && motion.walkingSpeedMps >= 0.20)
+                self.flushTelemetry(eventTag: "ios_heartbeat", includeSnapshot: includeSnap)
             }
         }
     }

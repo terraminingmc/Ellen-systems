@@ -549,102 +549,108 @@ final class CameraSensorSession: NSObject, AVCaptureVideoDataOutputSampleBufferD
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        let now = CACurrentMediaTime()
-        if lastFrameTime > 0 {
-            let deltaMs = (now - lastFrameTime) * 1000.0
-            if deltaMs > worstFrameMsWindow {
-                worstFrameMsWindow = deltaMs
-            }
-        }
-        lastFrameTime = now
-
-        frameCountWindow += 1
-        let elapsed = now - lastFpsReportTime
-        if frameCountWindow == 1 || elapsed >= 1.0 {
-            if let dev = videoDevice {
-                let isoVal = dev.iso
-                let expVal = CMTimeGetSeconds(dev.exposureDuration)
-                stateLock.lock()
-                _latestCameraIso = isoVal
-                if expVal.isFinite && expVal > 0 {
-                    _latestExposureSec = expVal
+        autoreleasepool {
+            let now = CACurrentMediaTime()
+            if lastFrameTime > 0 {
+                let deltaMs = (now - lastFrameTime) * 1000.0
+                if deltaMs > worstFrameMsWindow {
+                    worstFrameMsWindow = deltaMs
                 }
-                stateLock.unlock()
             }
-        }
-        if elapsed >= 1.0 {
-            let fps = Double(frameCountWindow) / elapsed
-            let worstMs = worstFrameMsWindow
-            frameCountWindow = 0
-            worstFrameMsWindow = 0
-            lastFpsReportTime = now
-            onFpsUpdate?(fps, worstMs)
-        }
+            lastFrameTime = now
 
-        if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
-            onFrame?(pixelBuffer, now)
-
-            // Non-blocking adaptive JPEG stream for Layer 1 (Gemini 4.0 Live):
-            // 1.75s @ 608px in quiet Cool-Idle, ~1.05s during active walking or conversation (768px when talking).
-            if liveStreamingEnabled,
-               onLiveJpegFrame != nil,
-               (now - lastLiveJpegDispatchTime) >= self.liveStreamIntervalSec {
-                var shouldDispatch = false
-                liveJpegBusyLock.lock()
-                if !isEncodingLiveJpeg {
-                    isEncodingLiveJpeg = true
-                    shouldDispatch = true
+            frameCountWindow += 1
+            let elapsed = now - lastFpsReportTime
+            if frameCountWindow == 1 || elapsed >= 1.0 {
+                if let dev = videoDevice {
+                    let isoVal = dev.iso
+                    let expVal = CMTimeGetSeconds(dev.exposureDuration)
+                    stateLock.lock()
+                    _latestCameraIso = isoVal
+                    if expVal.isFinite && expVal > 0 {
+                        _latestExposureSec = expVal
+                    }
+                    stateLock.unlock()
                 }
-                liveJpegBusyLock.unlock()
+            }
+            if elapsed >= 1.0 {
+                let fps = Double(frameCountWindow) / elapsed
+                let worstMs = worstFrameMsWindow
+                frameCountWindow = 0
+                worstFrameMsWindow = 0
+                lastFpsReportTime = now
+                onFpsUpdate?(fps, worstMs)
+            }
 
-                if shouldDispatch {
-                    lastLiveJpegDispatchTime = now
-                    let useHiDetail = self.highDetailLiveStream
-                    let liveDim: CGFloat = useHiDetail ? 768.0 : 608.0
-                    let liveQual: CGFloat = useHiDetail ? 0.62 : 0.56
-                    if let cgImage = renderUprightCGImage(from: pixelBuffer, maxDim: liveDim) {
-                        jpegQueue.async { [weak self] in
-                            defer {
-                                self?.liveJpegBusyLock.lock()
-                                self?.isEncodingLiveJpeg = false
-                                self?.liveJpegBusyLock.unlock()
+            if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+                onFrame?(pixelBuffer, now)
+
+                // Non-blocking adaptive JPEG stream for Layer 1 (Gemini 4.0 Live):
+                // ~2.0s @ 608px in quiet stationary Cool-Idle, ~1.05s during active walking or conversation (768px when talking).
+                if liveStreamingEnabled,
+                   onLiveJpegFrame != nil,
+                   (now - lastLiveJpegDispatchTime) >= self.liveStreamIntervalSec {
+                    var shouldDispatch = false
+                    liveJpegBusyLock.lock()
+                    if !isEncodingLiveJpeg {
+                        isEncodingLiveJpeg = true
+                        shouldDispatch = true
+                    }
+                    liveJpegBusyLock.unlock()
+
+                    if shouldDispatch {
+                        lastLiveJpegDispatchTime = now
+                        let useHiDetail = self.highDetailLiveStream
+                        let liveDim: CGFloat = useHiDetail ? 768.0 : 608.0
+                        let liveQual: CGFloat = useHiDetail ? 0.62 : 0.56
+                        if let cgImage = renderUprightCGImage(from: pixelBuffer, maxDim: liveDim) {
+                            jpegQueue.async { [weak self] in
+                                autoreleasepool {
+                                    defer {
+                                        self?.liveJpegBusyLock.lock()
+                                        self?.isEncodingLiveJpeg = false
+                                        self?.liveJpegBusyLock.unlock()
+                                    }
+                                    guard let self, self.liveStreamingEnabled else { return }
+                                    if let data = UIImage(cgImage: cgImage).jpegData(compressionQuality: liveQual) {
+                                        self.onLiveJpegFrame?(data)
+                                    }
+                                }
                             }
-                            guard let self, self.liveStreamingEnabled else { return }
-                            if let data = UIImage(cgImage: cgImage).jpegData(compressionQuality: liveQual) {
-                                self.onLiveJpegFrame?(data)
+                        } else {
+                            liveJpegBusyLock.lock()
+                            isEncodingLiveJpeg = false
+                            liveJpegBusyLock.unlock()
+                        }
+                    }
+                }
+
+                if !pendingSnapshotRequests.isEmpty {
+                    let requests = pendingSnapshotRequests
+                    pendingSnapshotRequests.removeAll(keepingCapacity: true)
+                    let maxRequestedDim = requests.map(\.maxDim).max() ?? 768.0
+                    let renderedCg = renderUprightCGImage(from: pixelBuffer, maxDim: maxRequestedDim)
+                    // Release CVPixelBuffer immediately; run JPEG compression & on-demand Apple Vision OCR/barcode off videoQueue!
+                    visionDetailQueue.async {
+                        autoreleasepool {
+                            guard let cg = renderedCg else {
+                                for req in requests { req.completion(nil, nil) }
+                                return
+                            }
+                            let needsVision = requests.contains(where: \.runLocalVision)
+                            let visionResult: LocalVisionDetailResult? = needsVision ? Self.analyzeTextAndBarcodesSynchronously(in: cg) : nil
+                            for req in requests {
+                                let jpegData = UIImage(cgImage: cg).jpegData(compressionQuality: req.quality)
+                                req.completion(jpegData, req.runLocalVision ? visionResult : nil)
                             }
                         }
-                    } else {
-                        liveJpegBusyLock.lock()
-                        isEncodingLiveJpeg = false
-                        liveJpegBusyLock.unlock()
                     }
                 }
-            }
-
-            if !pendingSnapshotRequests.isEmpty {
+            } else if !pendingSnapshotRequests.isEmpty {
                 let requests = pendingSnapshotRequests
                 pendingSnapshotRequests.removeAll(keepingCapacity: true)
-                let maxRequestedDim = requests.map(\.maxDim).max() ?? 768.0
-                let renderedCg = renderUprightCGImage(from: pixelBuffer, maxDim: maxRequestedDim)
-                // Release CVPixelBuffer immediately; run JPEG compression & on-demand Apple Vision OCR/barcode off videoQueue!
-                visionDetailQueue.async {
-                    guard let cg = renderedCg else {
-                        for req in requests { req.completion(nil, nil) }
-                        return
-                    }
-                    let needsVision = requests.contains(where: \.runLocalVision)
-                    let visionResult: LocalVisionDetailResult? = needsVision ? Self.analyzeTextAndBarcodesSynchronously(in: cg) : nil
-                    for req in requests {
-                        let jpegData = UIImage(cgImage: cg).jpegData(compressionQuality: req.quality)
-                        req.completion(jpegData, req.runLocalVision ? visionResult : nil)
-                    }
-                }
+                for req in requests { req.completion(nil, nil) }
             }
-        } else if !pendingSnapshotRequests.isEmpty {
-            let requests = pendingSnapshotRequests
-            pendingSnapshotRequests.removeAll(keepingCapacity: true)
-            for req in requests { req.completion(nil, nil) }
         }
     }
 

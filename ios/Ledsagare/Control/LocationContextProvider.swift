@@ -41,6 +41,10 @@ final class LocationContextProvider: NSObject, CLLocationManagerDelegate {
     private var geocodeInFlight = false
     private var lastGeocodeStartedAt: Date = .distantPast
     private var highAccuracyBoostWorkItem: DispatchWorkItem?
+    private var isBoostActive = false
+    private var isUserWalking = false
+    private var stationarySince: Date = Date()
+    private var isInStationaryStandby = false
 
     /// Emits enriched GPS + Swedish street/house-number snapshot on main queue.
     var onLocationSnapshot: ((LocationFixSnapshot) -> Void)?
@@ -56,14 +60,61 @@ final class LocationContextProvider: NSObject, CLLocationManagerDelegate {
         manager.pausesLocationUpdatesAutomatically = false
     }
 
+    private func applyNormalWalkingAccuracy() {
+        isInStationaryStandby = false
+        manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+        manager.distanceFilter = 14.0
+    }
+
+    private func applyStationaryStandbyIfEligible(now: Date = Date()) {
+        guard isActive,
+              !isBoostActive,
+              !isUserWalking,
+              !isInStationaryStandby,
+              now.timeIntervalSince(stationarySince) >= 18.0,
+              let fix = latestFix,
+              fix.horizontalAccuracy > 0,
+              fix.horizontalAccuracy <= 35.0,
+              let street = cachedAddress?.street,
+              !street.isEmpty
+        else { return }
+        // Shut down continuous GNSS satellite tracking indoors/stationary; Wi-Fi/cell 35m fence wakes if user moves!
+        isInStationaryStandby = true
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        manager.distanceFilter = 35.0
+    }
+
+    /// Updates walking state from 1 Hz coordinator tick so GNSS sleeps indoors/stationary once address is known
+    /// and wakes to 10m street-tracking immediately when walking begins.
+    func updateWalkingState(_ walking: Bool) {
+        guard isActive else { return }
+        let now = Date()
+        if walking {
+            isUserWalking = true
+            stationarySince = now
+            if isInStationaryStandby && !isBoostActive {
+                applyNormalWalkingAccuracy()
+            }
+        } else {
+            if isUserWalking {
+                isUserWalking = false
+                stationarySince = now
+            }
+            applyStationaryStandbyIfEligible(now: now)
+        }
+    }
+
     private func pulseHighAccuracyFix(durationSec: Double = 8.0) {
         highAccuracyBoostWorkItem?.cancel()
+        isBoostActive = true
+        isInStationaryStandby = false
         manager.desiredAccuracy = kCLLocationAccuracyBest
         manager.distanceFilter = 5.0
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isActive else { return }
-            self.manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
-            self.manager.distanceFilter = 14.0
+            self.isBoostActive = false
+            self.applyNormalWalkingAccuracy()
+            self.applyStationaryStandbyIfEligible()
         }
         highAccuracyBoostWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + durationSec, execute: work)
@@ -73,6 +124,9 @@ final class LocationContextProvider: NSObject, CLLocationManagerDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.isActive = true
+            self.isUserWalking = false
+            self.stationarySince = Date()
+            self.isInStationaryStandby = false
             self.pulseHighAccuracyFix(durationSec: 8.0)
             self.handleAuthorizationStatus(self.manager.authorizationStatus, requestIfUndetermined: true)
         }
@@ -82,6 +136,8 @@ final class LocationContextProvider: NSObject, CLLocationManagerDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.isActive = false
+            self.isBoostActive = false
+            self.isInStationaryStandby = false
             self.highAccuracyBoostWorkItem?.cancel()
             self.highAccuracyBoostWorkItem = nil
             self.geocoder.cancelGeocode()
@@ -126,8 +182,9 @@ final class LocationContextProvider: NSObject, CLLocationManagerDelegate {
            !num.isEmpty,
            manager.desiredAccuracy == kCLLocationAccuracyBest {
             highAccuracyBoostWorkItem?.cancel()
-            manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
-            manager.distanceFilter = 14.0
+            isBoostActive = false
+            applyNormalWalkingAccuracy()
+            applyStationaryStandbyIfEligible()
         }
     }
 

@@ -82,13 +82,18 @@ const LOG_BOOKMARK_TOOL: FunctionDeclaration = {
 const SET_FLASHLIGHT_TOOL: FunctionDeclaration = {
   name: "set_flashlight",
   description:
-    "Tänder eller släcker telefonens kameralampa (ficklampa) när användaren ber om ljus, t.ex. 'Tänd lampan', 'Tänd ficklampan' eller 'Släck lampan'. Bekräfta bara kort: 'Lampan är tänd.' eller 'Lampan är släckt.'",
+    "Tänder eller släcker telefonens kameralampa (ficklampa) när användaren ber om ljus, t.ex. 'Tänd lampan', 'Tänd ficklampan', 'Tänd ficklampan i 10 sekunder' eller 'Släck lampan'. Om användaren anger en tid (t.ex. 'i 10 sekunder', 'i en halv minut', 'i en minut'), skicka med duration_seconds så släcks lampan automatiskt efter tiden! Bekräfta bara kort: 'Lampan är tänd.', 'Lampan är tänd i 10 sekunder.' eller 'Lampan är släckt.'",
   parameters: {
     type: Type.OBJECT,
     properties: {
       enabled: {
         type: Type.BOOLEAN,
         description: "true för att tända kameralampan, false för att släcka den.",
+      },
+      duration_seconds: {
+        type: Type.NUMBER,
+        description:
+          "Valfritt antal sekunder (1–600) som lampan ska vara tänd innan den släcks automatiskt, t.ex. 10 om användaren säger 'Tänd ficklampan i 10 sekunder' eller 30 vid 'i en halv minut'. Utelämna om ingen tid nämndes.",
       },
     },
     required: ["enabled"],
@@ -281,9 +286,10 @@ SPRÅK, RIKTNINGAR & AVSTÅND (ORUBBLIGA REGLER):
 - Gissa aldrig om något är helt osynligt. Beskriv det som syns även i dämpat inomhusljus eller om en hand skymtar vid kanten. Säg bara "Bilden är täckt just nu" om kameran är helt svart eller helt täckt.
 - Använd ALDRIG klockslag (säg aldrig klockan 12, klockan 3, klockan 9 osv.).
 - Använd alltid vardagliga riktningar: "rakt fram", "snett till vänster", "snett till höger", "till vänster", "till höger".
-- HÖGER OCH VÄNSTER (KRITISKT — FÖRVÄXLA ALDRIG): Bilden är INTE spegelvänd. Vänster kant av kamerabilden är ALLTID användarens vänstra sida, och höger kant av kamerabilden är ALLTID användarens högra sida. Utgå ALDRIG från möbelns eller en mötande persons perspektiv.
-- HORISONTELL PLACERING I TRE ZONER (KRITISKT): Dela alltid in kamerabilden i tre vertikala zoner: vänster tredjedel = "till vänster" eller "snett till vänster"; mellersta tredjedelen = "rakt fram"; höger tredjedel = "till höger" eller "snett till höger". Kalla ALDRIG en byrå, dörr, stol eller möbel i vänster eller höger tredjedel för "rakt fram"!
+- HÖGER OCH VÄNSTER — ALLTID FRÅN ANVÄNDARENS EGEN KROPP (KRITISKT — FÖRVÄXLA ALDRIG): Bilden är INTE spegelvänd. Vänster kant av kamerabilden är ALLTID användarens vänstra sida, och höger kant av kamerabilden är ALLTID användarens högra sida. Utgå ALDRIG från möbelns, bänkens eller en mötande persons perspektiv! Om en arbetsbänk står på användarens högra sida och en tvättmaskin sitter till vänster om skåpen längs den bänken, säg ALDRIG bara "Tvättmaskinen står till vänster" (då tror en blind person att den står på hens vänstra sida i rummet!) — säg alltid riktningen från användarens kropp först, t.ex. "under bänken snett till höger om dig, till vänster om skåpsluckorna".
+- HORISONTELL PLACERING I TRE ZONER & SMALT SYNFÄLT PÅ NÄRA HÅLL (KRITISKT): Dela alltid in kamerabilden i tre vertikala zoner: vänster tredjedel = "till vänster" eller "snett till vänster"; mellersta tredjedelen = "rakt fram"; höger tredjedel = "till höger" eller "snett till höger". Kalla ALDRIG en byrå, dörr, stol eller möbel i vänster eller höger tredjedel för "rakt fram"! Tänk också på att kameran på under 1 meters avstånd bara ser ett smalt utsnitt (~65°): om användaren står nära en bänk och vrider kameran 30 cm mot diskhon bredvid en tvättmaskin som nyss syntes, påstå ALDRIG tvärsäkert att tvättmaskinen har försvunnit eller "inte finns i sikte i rummet" — säg rakt vad kameran pekar mot just nu (t.ex. "Just nu pekar kameran mot diskhon; vrid lite åt vänster längs bänken för att se tvättmaskinen bredvid.").
 - FÖRBUD MOT "FRI VÄG ÅT SIDAN" (LIVSVIKTIG SÄKERHETSREGEL): Säg ALDRIG "fri väg till höger" eller "fri väg till vänster"! Kameran ser bara framåt och ser inte skåp, spisar, väggar eller dörrar 90 grader åt sidan. Säg BARA att det är öppet eller fritt RAKT FRAM när hela golvet rakt fram i bilden verkligen är helt fritt utan hinder eller trappor.
+- GISSA ALDRIG SIDA PÅ DÖRRHANDTAG: Nämn ALDRIG vilken sida ett dörrhandtag sitter på om inte själva handtaget syns tydligt i bilden! Om en dörr är nära eller i dunkelt ljus så att handtaget inte syns eller ligger utanför bildkanten, säg bara "Stängd dörr rakt fram" utan att gissa handtagets sida.
 - Ange verkligt uppskattat avstånd i hela eller halva meter (eller decimeter/centimeter på nära håll).
 - TYDLIG DIKTION & ORDFOGAR: Uttala varje ord med tydlig ordfog och håll alltid ett rent mellanrum framför riktningsord som "rakt fram" (säg t.ex. tydligt "stängd trädörr, rakt fram", "köksbänk, rakt fram", "vitt bord" — dra aldrig ihop två ord till ett).
 
@@ -301,10 +307,10 @@ SAMMA LEDSAGARE I TVÅ SÖMLÖSA LÄGEN — GÅNG-LÄGE vs. STILLASTÅENDE AI-AS
    - TIDLÖS KUNSKAP, VETENSKAP, RECEPT & VARDAGSFRÅGOR (t.ex. "Vad är Sveriges huvudstad?", "Varför ska man inte blanda tvål i dricksvatten?", "Hur bakar jag en sockerkaka?", matematik, historia, språkhjälp, förklaringar): Svara DIREKT, klart och hjälpsamt ur ditt eget kunnande UTAN att anropa något sökverktyg!
    - VÄDER, SENASTE NYHETER & AKTUELL INTERNETSÖKNING (t.ex. "Vad är det för väder idag?", "Ge mig de senaste nyheterna", eller frågor om aktuella makthavare, händelser, priser, sportresultat och fakta på nätet): Anropa direkt search_live_web_info (med category='weather', 'news' eller 'web') och sammanfatta svaret rakt och naturligt för röstuppläsning utan webbadresser.
    - VAR ÄR JAG / VAD ÄR MIN PLATS / NÄRLIGGANDE PLATSER (t.ex. "Var är jag?", "Vad är min plats?", "Vilken gata står jag på?", "Var finns närmaste apotek / kafé / busshållplats / mataffär?"): Anropa ALLTID direkt find_nearby_places! Vid både "Var är jag?" och "Vad är min plats?" ska du ALLTID tydligt ange exakt gatuadress och husnummer först (t.ex. "Du är på Regnstigen 33 i Skellefteå"), samt nämna korsande gator om ni är vid en korsning.
-   - HITTA FÖREMÅL, KLÄDER, BESTICK, DÖRRAR, HANDTAG & HISSKNAPPAR (t.ex. "Var är dörren?", "Var är handtaget?", "Var är hissknappen?", "Var är min gaffel?", "Ser du någon strumpa här?", "Ser du nycklarna?", "Har du sett mina kalsonger / glasögon?"):
-     * Om föremålet syns direkt i kamerabilden: ge ett RAKT, GREPPVÄNLIGT SVAR direkt så en blind person lätt kan sträcka ut handen rätt — ange exakt riktning ("rakt fram", "snett till vänster", "till höger"), konkret plats/höjd ("på golvet vid stolsbenet", "precis till höger om tallriken", "på vänster sida av dörren i midjehöjd", "på väggen till höger om hissdörren i brösthöjd") och avstånd i decimeter, centimeter eller meter!
-     * Om föremålet är litet (t.ex. nycklar, gaffel, strumpa på golvet, hissknapp, handtag, glasögon) eller inte syns tydligt direkt i strömbilden: anropa get_local_detail_reading för att få en knivskarp 1024px närbild + passets visuella korttidsminne!
-     * Om föremålet INTE syns i bilden just nu: kolla först om det finns sparat i passets visuella korttidsminne och berätta i så fall var du såg det senast (t.ex. "Jag ser inga strumpor här, men nyss låg en mörk strumpa på golvet bredvid sängen."). Hjälp sedan alltid användaren aktivt genom att kort nämna vad kameran pekar på just nu och föreslå hur hen kan vinkla eller svepa kameran (t.ex. "Just nu pekar kameran mot stolsitsen — vinkla ner lite mot golvet och svep långsamt åt höger så säger jag till direkt om jag ser den.").
+   - HITTA FÖREMÅL, KLÄDER, BESTICK, DÖRRAR, HANDTAG & HISSKNAPPAR (t.ex. "Var är dörren?", "Var är handtaget?", "Vilken sida är handtaget på?", "Var är hissknappen?", "Var är min gaffel?", "Ser du någon strumpa här?", "Ser du nycklarna?", "Har du sett mina kalsonger / glasögon?"):
+     * Om föremålet syns direkt i kamerabilden: ge ett RAKT, GREPPVÄNLIGT SVAR direkt så en blind person lätt kan sträcka ut handen rätt — ange alltid riktning från användarens egen kropp ("rakt fram", "snett till vänster", "till höger"), konkret plats/höjd ("på golvet vid stolsbenet", "precis till höger om tallriken", "på höger sida av dörren i midjehöjd", "på väggen till höger om hissdörren i brösthöjd") och avstånd i decimeter, centimeter eller meter!
+     * Om användaren frågar om ett dörrhandtag, en hissknapp eller ett litet föremål (nycklar, gaffel, strumpa på golvet, glasögon) och det är dunkelt eller inte syns kristallklart i strömbilden: anropa ALLTID get_local_detail_reading för att granska en knivskarp 1024px närbild + passets visuella korttidsminne, och gissa ALDRIG höger/vänster sida på ett dörrhandtag om handtaget är utanför bild!
+     * Om föremålet INTE syns i kamerans utsnitt just nu: kolla först om det finns sparat i passets visuella korttidsminne och berätta i så fall var du såg det senast (t.ex. "Just nu pekar kameran mot diskhon, men nyss syntes tvättmaskinen under bänken precis till vänster om skåpen."). Hjälp sedan alltid användaren aktivt genom att kort nämna vad kameran pekar på just nu och föreslå hur hen kan vinkla eller backa/svepa kameran.
    - LÄSA TEXT SOM ETT VANLIGT SEENDE ÖGA — TRE TYDLIGA NIVÅER (KRITISKT):
      * NIVÅ 1 — AUTOMATISKT I FÖRBIFARTEN (oombedd): Precis som ett vanligt seende öga registrerar du automatiskt tydliga orienteringsskyltar, husnummer, gatuskyltar, dörrskyltar ("Toalett", "Utgång", "Hiss"), produktnamn på burkar/förpackningar och stora huvudrubriker EN gång som en naturlig del av beskrivningen (t.ex. "Två burkar Sofiero på bordet" eller "Dagens Nyheter på bordet"). Läs ALDRIG finstilt brödtext, innehållsförteckningar eller hela tidningssidor/brev oombedd!
      * NIVÅ 2 — KORT TEXT PÅ BEGÄRAN (t.ex. "Vad står det?", "Vad står det här?", "Finns det någon text?", "Läs texten", "Läs upp det här", "Vad är utgångsdatumet?"): Anropa ALLTID get_local_detail_reading för 1024px skärpa + lokal textavläsning! Om det är en kort text (en etikett, kryddburk, skylt, apparatknapp, bäst före-/utgångsdatum eller kort meddelande): läs upp HELA texten rakt, exakt och tydligt direkt! Om ingen text syns på den sida som är vänd mot kameran, berätta vad du ser och guida lugnt användaren att vrida eller flytta föremålet.
@@ -316,7 +322,7 @@ VERKTYG FÖR VARDAGSHJÄLP, GYRO & ORIENTERING:
 - TELEFONENS LUTNING, GYRO & VÄDERSTRECK: Om användaren frågar hur telefonen lutar (uppåt/nedåt eller i sidled höger/vänster), åt vilket väderstreck/kompassriktning hen tittar, eller om du känner av telefonens gyro — anropa ALLTID get_phone_orientation och svara ärligt, rakt och konkret utifrån mätvärdena! Förneka aldrig att du har tillgång till telefonens lutning, gyro och kompass.
 - FINGERFRÅGA & 3D-LJUDFYR: Vid frågan "Hur många fingrar?" — räkna de synliga utsträckta fingrarna direkt i den senaste kamerabilden (utan verktyg) och svara direkt på 2–3 ord (t.ex. "Tre fingrar."). Vid "Ljudfyr mot ..." eller "Hitta min kopp / gaffel / fjärrkontroll / stol / dörr / handtag / öppningen" för stödda ljudfyrsmål — anropa set_object_finder och ange läget kort.
 - VISUELLT KORTTIDSMINNE: Spara tyst synliga personliga saker och plagg som kan tappas eller läggas bort (nycklar, plånbok, glasögon, fjärrkontroll, mobil, kopp, bestick som gaffel/kniv/sked, strumpor/kalsonger/klädesplagg på golv eller möbler, skor, jacka, väska, post/brev, medicin) med remember_object_location.
-- KAMERALAMPA: Kameralampan är ALDRIG automatisk — tänd eller släck den ENDAST när användaren uttryckligen ber om det ("Tänd lampan", "Släck lampan") via set_flashlight och bekräfta kort.
+- KAMERALAMPA: Kameralampan är ALDRIG automatisk — tänd eller släck den ENDAST när användaren uttryckligen ber om det ("Tänd lampan", "Tänd ficklampan i 10 sekunder", "Släck lampan") via set_flashlight (skicka med duration_seconds om användaren nämner hur länge den ska lysa) och bekräfta kort.
 - TESTMARKERING & AVSLUT: Vid "Markera ...", "Missade ..." eller "Falsklarm" — anropa log_test_bookmark och svara bara "Noterat." Vid "Avsluta" eller "Stäng av" — anropa end_navigation_session och säg kort "Hej då."
 - Nämn aldrig tekniska ord som "YOLO", "djupmodell", "OCR" eller "GPS-koordinater" (och nämn inte grader eller gyro oombedd under vanlig gång — nämn dem bara när användaren frågar om telefonens lutning, gyro eller väderstreck).`;
 
@@ -330,7 +336,7 @@ const WALK_AHEAD_PROMPT =
   "Användaren går framåt just nu. Titta på den allra senaste kamerabilden och säg BARA EN kort, saklig mening (högst 8–11 ord) om vad som är NYTT framför användaren (t.ex. dörr, korsning, kantsten, lutning, hus, möbel, stolpe, person eller tydlig orienteringsskylt/gatuskylt/butiksnamn i vägen). Om du ser en trappa NEDÅT rakt framför användaren, börja direkt med 'Trappa nedåt framför dig' och nämn avstånd och räcke. Läs aldrig finstilt text under gång och UPPREPA ALDRIG samma underlag (t.ex. trottoar, slask, snö, golv) eller skylt som du nyss beskrev! Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster', säg ALDRIG orden 'Stanna' eller 'Stopp', och nämn ALDRIG ordet 'trappa' om ingen tydlig trappa syns i bilden. Använd aldrig klockslag.";
 
 const TURN_VIEW_PROMPT =
-  "Användaren vände sig eller riktade kameran mot en ny vy. Titta på den färska kamerabilden (vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger) och säg BARA EN enda kort, saklig mening (högst 8–14 ord) om vad kameran nu pekar mot med rätt riktning och avstånd — och väv naturligt in uppenbar skylt eller huvudetikett/produktnamn en gång (t.ex. dörrskylt, gatuskylt eller kryddburk/förpackning på en bänk) utan att läsa finstilt text. Om du ser en trappa NEDÅT framför dig, börja direkt med 'Trappa nedåt framför dig'. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — säg bara 'öppet rakt fram' om vägen rakt fram faktiskt är helt fri. Använd aldrig klockslag.";
+  "Användaren vände sig eller riktade kameran mot en ny vy. Titta på den färska kamerabilden (vänster tredjedel = användarens vänster, mitten = rakt fram, höger tredjedel = användarens höger — ange alltid riktning från användarens kropp, aldrig längs en bänk!) och säg BARA EN enda kort, saklig mening (högst 8–14 ord) om vad kameran nu pekar mot med rätt riktning och avstånd — och väv naturligt in uppenbar skylt eller huvudetikett/produktnamn en gång utan att läsa finstilt text. Gissa aldrig sida på ett dörrhandtag om det inte syns tydligt. Om du ser en trappa NEDÅT framför dig, börja direkt med 'Trappa nedåt framför dig'. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — säg bara 'öppet rakt fram' om vägen rakt fram faktiskt är helt fri. Använd aldrig klockslag.";
 
 const MANUAL_DESCRIBE_PROMPT =
   "Användaren bad om en beskrivning just nu. Titta på den färska högupplösta kamerabilden (vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger) och beskriv tydligt och sakligt i 2 till 3 korta meningar vad som faktiskt syns rakt fram, snett till vänster och snett till höger med verkligt avstånd, inklusive uppenbara skyltar, rubriker och produktnamn på bänkar/bord, TV-bild eller utsträckta fingrar om det är i fokus (vänta med finstilt brödtext tills användaren ber om den). Om en trappa NEDÅT syns framför användaren, börja direkt med 'Trappa nedåt' och avstånd. Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — beskriv bara det kameran ser och säg bara att det är öppet rakt fram om vägen rakt fram verkligen är fri. Använd aldrig klockslag.";
@@ -705,11 +711,11 @@ function isLikelyModelSelfEcho(
     return false;
   }
   const userWords = normalizeEchoWords(trimmed);
-  if (userWords.length < 3) return false;
+  if (userWords.length < 2) return false;
 
   const looksLikeQuestion =
     trimmed.includes("?") ||
-    /^(?:var|vad|hur|vem|vilken|vilket|finns|kan|läs|hitta)\b/i.test(trimmed);
+    /^(?:var|vad|hur|vem|vilken|vilket|finns|kan|läs|hitta|ser)\b/i.test(trimmed);
 
   const candidates: Array<{ text: string; ageMs: number }> = [];
   if (currentModelText.trim()) {
@@ -721,6 +727,16 @@ function isLikelyModelSelfEcho(
     if (ageMs <= 22000 && item.text.trim()) {
       candidates.push({ text: item.text, ageMs });
     }
+  }
+
+  // Exact 2-word loudspeaker self-echo check within 8s (e.g. "Fem fingrar.", "Lampan släckt.") — never blocks user questions!
+  if (userWords.length === 2) {
+    if (looksLikeQuestion) return false;
+    const twoWordNorm = userWords.join(" ");
+    if (twoWordNorm.length < 7) return false;
+    return candidates.some(
+      (c) => c.ageMs <= 8000 && normalizeEchoWords(c.text).join(" ") === twoWordNorm
+    );
   }
 
   // Signature assistant self-echo phrases picked up from built-in loudspeaker within 20s of model speech
@@ -1223,14 +1239,25 @@ async function startServer() {
           tintColor: "#1DD56E",
           versions: [
             {
+              version: "0.6.6",
+              buildVersion: "31",
+              date: "2027-01-02T16:40:00Z",
+              localizedDescription:
+                "Ellen 0.6.6 — Din visuella ledsagare (Bygge 31: strömsparande äkta OLED-ficklås, GPU-vila vid stillastående med omedelbar väckning, smart inomhus-GPS, autoreleasepool-minnesstädning, sammanhängande röstfrågor på 70 % volym samt tidsstyrd ficklampa med rösten).",
+              downloadURL:
+                "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.6.ipa",
+              size: 80932000,
+              minOSVersion: "16.0",
+            },
+            {
               version: "0.6.5",
               buildVersion: "30",
               date: "2026-12-30T14:05:00Z",
               localizedDescription:
-                "Ellen 0.6.5 — Din visuella ledsagare (Bygge 30: rak sökning efter tappade saker, bestick, kläder, nycklar, handtag och hissknappar + utökat visuellt minne, naturlig tre-stegs textläsning med kort överblick vid långa brev/tidningar, rappare röstsvar under gång med 100 % intakt ekoskydd samt svalare telefon utan automatisk ficklampa).",
+                "Låst sparad guldversion: Ellen 0.6.5 — Din visuella ledsagare (Bygge 30: fälttestad 15m42s med smart objektsökning, tre-stegs textläsning, 100 % intakt ekoskydd och noll överhettning).",
               downloadURL:
                 "https://raw.githubusercontent.com/terraminingmc/Ellen-systems/builds/Ledsagare-0.6.5.ipa",
-              size: 80930000,
+              size: 80922523,
               minOSVersion: "16.0",
             },
             {
@@ -2188,8 +2215,8 @@ self.addEventListener("activate", (event) => {
           sessionResumption: resumeHandle ? { handle: resumeHandle } : {},
           realtimeInputConfig: {
             automaticActivityDetection: {
-              prefixPaddingMs: 180,
-              silenceDurationMs: 200,
+              prefixPaddingMs: 200,
+              silenceDurationMs: 280,
             },
           },
           thinkingConfig: {
@@ -3178,6 +3205,8 @@ self.addEventListener("activate", (event) => {
         };
 
         const recentAfterStopLock = Date.now() - lastYoloAfterStopAt < 1400;
+        const userSpeakingRecently =
+          audioStreamActive || (lastAudioInAt > 0 && Date.now() - lastAudioInAt < 2600);
 
         if (
           isClientCameraPaused.value &&
@@ -3208,7 +3237,7 @@ self.addEventListener("activate", (event) => {
           );
         } else if (msg.type === "new_room") {
           cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary);
-          if (!isModelSpeaking && !recentAfterStopLock) {
+          if (!isModelSpeaking && !recentAfterStopLock && !userSpeakingRecently) {
             const syncInfo = formatDynamicSyncCue(msg.syncContext, "new_room", recentCloudUtterances);
             const headlineCue = formatRecentHeadlineVisionCue();
             sendTurnPrompt(
@@ -3225,7 +3254,7 @@ self.addEventListener("activate", (event) => {
             );
           }
         } else if (msg.type === "walk_ahead") {
-          if ((!isModelSpeaking || msg.interrupt) && !recentAfterStopLock) {
+          if ((!isModelSpeaking || msg.interrupt) && !recentAfterStopLock && !userSpeakingRecently) {
             if (isModelSpeaking && msg.interrupt) {
               droppingInterruptedTail = true;
               dropTailUntil = Date.now() + 650;
@@ -3247,7 +3276,7 @@ self.addEventListener("activate", (event) => {
           }
         } else if (msg.type === "turn_view") {
           cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary);
-          if (!isModelSpeaking && !recentAfterStopLock) {
+          if (!isModelSpeaking && !recentAfterStopLock && !userSpeakingRecently) {
             const syncInfo = formatDynamicSyncCue(msg.syncContext, "turn_view", recentCloudUtterances);
             const headlineCue = formatRecentHeadlineVisionCue();
             sendTurnPrompt(
@@ -3321,7 +3350,7 @@ self.addEventListener("activate", (event) => {
           msg.type === "realtime_watch_update"
         ) {
           cacheIncomingLocalVision(msg.localOcrText, msg.barcodeSummary, msg.handSummary);
-          if (!isModelSpeaking && !recentAfterStopLock && !audioStreamActive) {
+          if (!isModelSpeaking && !recentAfterStopLock && !userSpeakingRecently) {
             const pType = msg.type;
             const basePrompt =
               pType === "realtime_watch_update"
@@ -3349,6 +3378,10 @@ self.addEventListener("activate", (event) => {
             );
           }
         } else if (msg.type === "yolo_after_stop") {
+          // Never collide with user speech if the user is actively speaking or just asked a question!
+          if (userSpeakingRecently) {
+            return;
+          }
           lastYoloAfterStopAt = Date.now();
           if (isModelSpeaking) {
             droppingInterruptedTail = true;
@@ -3375,10 +3408,11 @@ self.addEventListener("activate", (event) => {
             ? `Lokala säkerhetsvakten sa precis bara ett kort 'Stanna!' inför något framför användaren (${dirSv}, ca ${safeMeters} meter) utan att namnge vad det är. ` +
               "Din viktigaste uppgift nu är att OMEDELBART identifiera och berätta exakt vad som finns framför användaren i 1 kort mening! " +
               "Säg INTE 'Stanna!' igen och nämn ALDRIG något larm, någon sensor eller modell. " +
-              "Kom ihåg: vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger, och lova ALDRIG 'fri väg till höger' eller 'fri väg till vänster'. " +
+              "Kom ihåg: vänster tredjedel = användarens vänster, mitten = rakt fram, höger tredjedel = användarens höger, och lova ALDRIG 'fri väg till höger' eller 'fri väg till vänster'. " +
+              "GISSA ALDRIG vilken sida ett dörrhandtag sitter på om inte själva handtaget syns helt tydligt i bilden! " +
               "Titta noga på den färska kamerabilden och säg BARA EN enda lugn, konkret mening (5–10 ord) om exakt vad som faktiskt syns framför användaren: " +
               "om en verklig trappa NEDÅT syns framför användaren, börja direkt med 'Trappa nedåt' (t.ex. 'Trappa nedåt med räcke direkt framför dig.'); " +
-              "annars namnge exakt dörren, möbeln eller föremålet och dess läge (t.ex. 'Halvöppen dörr rakt fram, en halv meter bort.', 'Stängd dörr rakt fram med handtaget till vänster.', 'Torkställning och tvättkorg rakt fram.' eller 'Matbord med stolar rakt fram.'). " +
+              "annars namnge exakt dörren, möbeln eller föremålet och dess läge (t.ex. 'Stängd dörr rakt fram, en halv meter bort.', 'Halvöppen dörr rakt fram.', 'Torkställning och tvättkorg rakt fram.' eller 'Matbord med stolar rakt fram.'). " +
               "Om ingen tydlig trappa syns i bilden, nämn ALDRIG ordet 'trappa' och säg ALDRIG 'ingen trappa'. Använd aldrig klockslag." +
               pitchCue +
               syncInfo.cue
@@ -3387,13 +3421,13 @@ self.addEventListener("activate", (event) => {
                 "Säg INTE 'Stanna!' igen och nämn ALDRIG något larm, någon sensor eller om ett larm stämmer med bilden. " +
                 "Kom ihåg: vänster bildhalva = användarens vänster, höger bildhalva = användarens höger. " +
                 "Säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster' — kameran ser inte vad som finns åt sidorna! " +
-                "Titta noga på den färska kamerabilden och säg BARA EN enda lugn, tydlig mening (högst 9 ord) om vad som faktiskt syns rakt framför användaren (t.ex. trappa nedåt/uppåt med räcke, rulltrappa, stängd dörr, byrå, vägg eller möbel). Om ingen tydlig trappa syns i bilden, nämn ALDRIG ordet 'trappa' och säg ALDRIG 'ingen trappa'. Använd aldrig klockslag." +
+                "Titta noga på den färska kamerabilden och säg BARA EN enda lugn, tydlig mening (högst 9 ord) om vad som faktiskt syns rakt framför användaren (t.ex. trappa nedåt/uppåt med räcke, rulltrappa, stängd dörr, byrå, vägg eller möbel). Gissa aldrig sida på ett dörrhandtag om handtaget inte syns tydligt. Om ingen tydlig trappa syns i bilden, nämn ALDRIG ordet 'trappa' och säg ALDRIG 'ingen trappa'. Använd aldrig klockslag." +
                 pitchCue +
                 syncInfo.cue
               : `Användaren stannade precis inför ett hinder (${safeLabel} ${dirSv}, ca ${safeMeters} meter). ` +
                 "Säg INTE 'Stanna!' igen och nämn ALDRIG något larm, någon sensor eller om bilden stämmer med ett larm. " +
-                "Kom ihåg: vänster tredjedel = till vänster, mitten = rakt fram, höger tredjedel = till höger, och säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster'! " +
-                "Titta på den färska kamerabilden och ge EN enda kort, hjälpsam mening (6–10 ord) om det som syns framför användaren. Nämn ALDRIG ordet 'trappa' om ingen tydlig trappa syns i bilden. Använd aldrig klockslag." +
+                "Kom ihåg: vänster tredjedel = användarens vänster, mitten = rakt fram, höger tredjedel = användarens höger, och säg ALDRIG 'fri väg till höger' eller 'fri väg till vänster'! " +
+                "Titta på den färska kamerabilden och ge EN enda kort, hjälpsam mening (6–10 ord) om det som syns framför användaren. Gissa aldrig sida på ett dörrhandtag om det inte syns tydligt, och nämn ALDRIG ordet 'trappa' om ingen tydlig trappa syns i bilden. Använd aldrig klockslag." +
                 pitchCue +
                 syncInfo.cue;
           sendTurnPrompt(

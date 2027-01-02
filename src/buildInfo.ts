@@ -1,4 +1,4 @@
-export const APP_BUILD_ID = "2026-12-30-v0.6.5-build30";
+export const APP_BUILD_ID = "2027-01-02-v0.6.6-build31";
 
 
 
