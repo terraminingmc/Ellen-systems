@@ -1610,9 +1610,9 @@ final class GuideCoordinator: ObservableObject {
         cameraSession.onMotionReading = { [weak self] reading in
             let estimate = control.ingestMotion(reading)
             let activelyWalking = (estimate.state == .walking && estimate.walkingSpeedMps >= 0.20)
-            // Wake 3D-Depth GPU immediately (<33 ms) at earliest movement/turn onset (>= 0.08 m/s or non-stationary)
+            // Wake 3D-Depth GPU immediately (<33 ms) at earliest movement/turn onset (>= 0.08 m/s or non-standing)
             // so a fresh depth map is ready BEFORE walking speed reaches 0.22 m/s, while sleeping at 0 Hz when genuinely still!
-            let depthMotionAwake = (estimate.state != .stationary || estimate.walkingSpeedMps >= 0.08)
+            let depthMotionAwake = (estimate.state != .standing || estimate.walkingSpeedMps >= 0.08)
             yolo.setUserMoving(depthMotionAwake)
             shared.setUserStationary(!activelyWalking)
             DispatchQueue.main.async {

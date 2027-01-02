@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -20,256 +21,252 @@ struct ContentView: View {
         oledDimmed && coordinator.isActive
     }
 
-    var body: some View {
-        ZStack {
-            if isPocketLockActive {
-                // True #000000 OLED zero-power canvas: 0 mW pixel emission & zero GPU gradient/shadow compositing!
-                Color.black
-                    .ignoresSafeArea()
-            } else {
-                // Brushed midnight obsidian canvas
-                LinearGradient(
-                    colors: [Self.obsidianTop, Self.obsidianBottom],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .ignoresSafeArea()
+    @ViewBuilder
+    private var unlockedInterfaceView: some View {
+        // Brushed midnight obsidian canvas
+        LinearGradient(
+            colors: [Self.obsidianTop, Self.obsidianBottom],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .ignoresSafeArea()
 
-                // Subtle ambient studio aura
-                RadialGradient(
-                    colors: [ambientGlowColor.opacity(coordinator.isActive ? 0.22 : 0.09), Color.clear],
-                    center: .center,
-                    startRadius: 16,
-                    endRadius: 320
-                )
-                .ignoresSafeArea()
-                .animation(.easeInOut(duration: 0.45), value: coordinator.stateMachine.state)
+        // Subtle ambient studio aura
+        RadialGradient(
+            colors: [ambientGlowColor.opacity(coordinator.isActive ? 0.22 : 0.09), Color.clear],
+            center: .center,
+            startRadius: 16,
+            endRadius: 320
+        )
+        .ignoresSafeArea()
+        .animation(.easeInOut(duration: 0.45), value: coordinator.stateMachine.state)
 
-                VStack(spacing: 0) {
-                    // Clean Scandinavian top bar — zero version clutter
-                    HStack(alignment: .center) {
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text("Ellen")
-                                .font(.system(size: 26, weight: .semibold, design: .default))
-                                .tracking(-0.6)
-                                .foregroundColor(.white)
+        VStack(spacing: 0) {
+            // Clean Scandinavian top bar — zero version clutter
+            HStack(alignment: .center) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text("Ellen")
+                        .font(.system(size: 26, weight: .semibold, design: .default))
+                        .tracking(-0.6)
+                        .foregroundColor(.white)
 
-                            Text("Din visuella ledsagare")
-                                .font(.system(size: 13, weight: .medium, design: .default))
-                                .tracking(0.2)
-                                .foregroundColor(.white.opacity(0.46))
-                        }
-                        .accessibilityElement(children: .combine)
-                        .accessibilityLabel("Ellen, din visuella ledsagare")
+                    Text("Din visuella ledsagare")
+                        .font(.system(size: 13, weight: .medium, design: .default))
+                        .tracking(0.2)
+                        .foregroundColor(.white.opacity(0.46))
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Ellen, din visuella ledsagare")
 
-                        Spacer()
+                Spacer()
 
-                        Button(action: {
-                            wakeScreen()
-                            showingDiagnostics = true
-                        }) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundColor(.white.opacity(0.72))
-                                .frame(width: 44, height: 44)
-                                .background(Color.white.opacity(0.05))
-                                .clipShape(Circle())
-                                .overlay(
-                                    Circle()
-                                        .stroke(Color.white.opacity(0.10), lineWidth: 0.75)
-                                )
-                        }
-                        .accessibilityLabel("Teknisk status")
-                        .accessibilityHint("Visar driftstatus och kopiering av teknisk logg")
-                        .accessibilityHidden(coordinator.isActive)
-                    }
-                    .padding(.horizontal, 24)
-                    .padding(.top, 14)
+                Button(action: {
+                    wakeScreen()
+                    showingDiagnostics = true
+                }) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(.white.opacity(0.72))
+                        .frame(width: 44, height: 44)
+                        .background(Color.white.opacity(0.05))
+                        .clipShape(Circle())
+                        .overlay(
+                            Circle()
+                                .stroke(Color.white.opacity(0.10), lineWidth: 0.75)
+                        )
+                }
+                .accessibilityLabel("Teknisk status")
+                .accessibilityHint("Visar driftstatus och kopiering av teknisk logg")
+                .accessibilityHidden(coordinator.isActive)
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 14)
 
-                    Spacer()
+            Spacer()
 
-                    // Centerpiece: Nordic Aurora Smoked-Glass Acoustic Sphere (GPU-only scale & opacity, zero clipart)
-                    VStack(spacing: 32) {
-                        ZStack {
-                            // Outer precision satin bezel ring
+            // Centerpiece: Nordic Aurora Smoked-Glass Acoustic Sphere (GPU-only scale & opacity, zero clipart)
+            VStack(spacing: 32) {
+                ZStack {
+                    Circle()
+                        .stroke(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(coordinator.isActive ? 0.28 : 0.14),
+                                    ambientGlowColor.opacity(coordinator.isActive ? 0.34 : 0.10),
+                                    Color.white.opacity(0.04)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1.25
+                        )
+                        .frame(width: 188, height: 188)
+                        .scaleEffect(outerHaloScale)
+
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [
+                                    ambientGlowColor.opacity(coordinator.isActive ? 0.26 : 0.08),
+                                    Color.clear
+                                ],
+                                center: .center,
+                                startRadius: 20,
+                                endRadius: 96
+                            )
+                        )
+                        .frame(width: 176, height: 176)
+                        .scaleEffect(innerHaloScale)
+
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: coordinator.isActive
+                                    ? [ambientGlowColor.opacity(0.92), Self.nordicJadeDeep, Self.obsidianTop]
+                                    : [Color(red: 0.14, green: 0.18, blue: 0.22), Self.obsidianBottom, Self.obsidianTop],
+                                center: UnitPoint(x: 0.42, y: 0.32),
+                                startRadius: 6,
+                                endRadius: 76
+                            )
+                        )
+                        .frame(width: 124, height: 124)
+                        .overlay(
                             Circle()
                                 .stroke(
                                     LinearGradient(
                                         colors: [
-                                            Color.white.opacity(coordinator.isActive ? 0.28 : 0.14),
-                                            ambientGlowColor.opacity(coordinator.isActive ? 0.34 : 0.10),
-                                            Color.white.opacity(0.04)
+                                            Color.white.opacity(coordinator.isActive ? 0.42 : 0.20),
+                                            Color.white.opacity(0.03)
                                         ],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
+                                        startPoint: .top,
+                                        endPoint: .bottom
                                     ),
-                                    lineWidth: 1.25
+                                    lineWidth: 1
                                 )
-                                .frame(width: 188, height: 188)
-                                .scaleEffect(outerHaloScale)
-
-                            // Soft acoustic breathing field
-                            Circle()
-                                .fill(
-                                    RadialGradient(
-                                        colors: [
-                                            ambientGlowColor.opacity(coordinator.isActive ? 0.26 : 0.08),
-                                            Color.clear
-                                        ],
-                                        center: .center,
-                                        startRadius: 20,
-                                        endRadius: 96
-                                    )
-                                )
-                                .frame(width: 176, height: 176)
-                                .scaleEffect(innerHaloScale)
-
-                            // Machined smoked-glass emerald sphere
-                            Circle()
-                                .fill(
-                                    RadialGradient(
-                                        colors: coordinator.isActive
-                                            ? [ambientGlowColor.opacity(0.92), Self.nordicJadeDeep, Self.obsidianTop]
-                                            : [Color(red: 0.14, green: 0.18, blue: 0.22), Self.obsidianBottom, Self.obsidianTop],
-                                        center: UnitPoint(x: 0.42, y: 0.32),
-                                        startRadius: 6,
-                                        endRadius: 76
-                                    )
-                                )
-                                .frame(width: 124, height: 124)
-                                .overlay(
-                                    Circle()
-                                        .stroke(
-                                            LinearGradient(
-                                                colors: [
-                                                    Color.white.opacity(coordinator.isActive ? 0.42 : 0.20),
-                                                    Color.white.opacity(0.03)
-                                                ],
-                                                startPoint: .top,
-                                                endPoint: .bottom
-                                            ),
-                                            lineWidth: 1
-                                        )
-                                )
-                                .shadow(
-                                    color: ambientGlowColor.opacity(coordinator.isActive ? 0.36 : 0.06),
-                                    radius: 28,
-                                    x: 0,
-                                    y: 12
-                                )
-                                .scaleEffect(orbCoreScale)
-                        }
-                        .animation(.easeOut(duration: 0.18), value: coordinator.stateMachine.micLevelRms)
-                        .animation(.easeInOut(duration: 0.35), value: coordinator.stateMachine.state)
-                        .accessibilityHidden(true)
-
-                        VStack(spacing: 10) {
-                            Text(headlineStateText)
-                                .font(.system(size: 23, weight: .semibold, design: .default))
-                                .tracking(-0.4)
-                                .foregroundColor(.white)
-                                .multilineTextAlignment(.center)
-
-                            Text(liveSubtitleText)
-                                .font(.system(size: 15, weight: .regular, design: .default))
-                                .lineSpacing(3)
-                                .foregroundColor(.white.opacity(0.68))
-                                .multilineTextAlignment(.center)
-                                .lineLimit(4)
-                                .frame(maxWidth: 316)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.horizontal, 24)
-                        .accessibilityElement(children: .combine)
-                    }
-
-                    Spacer()
-
-                    // Single jewel-crafted elongated primary CTA
-                    Button(action: {
-                        wakeScreen()
-                        coordinator.toggleSession()
-                    }) {
-                        Text(coordinator.isActive ? "Stoppa ledsagare" : "Starta ledsagare")
-                            .font(.system(size: 19, weight: .semibold, design: .default))
-                            .tracking(-0.2)
-                            .foregroundColor(coordinator.isActive ? .white : Color(red: 0.02, green: 0.05, blue: 0.03))
-                            .frame(maxWidth: .infinity, minHeight: 68)
-                            .background(
-                                Capsule()
-                                    .fill(
-                                        LinearGradient(
-                                            colors: coordinator.isActive
-                                                ? [Self.titaniumSurface, Color(red: 0.071, green: 0.086, blue: 0.110)]
-                                                : [Color(red: 0.145, green: 0.878, blue: 0.478), Self.nordicEmerald],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        )
-                                    )
-                            )
-                            .overlay(
-                                Capsule()
-                                    .stroke(
-                                        LinearGradient(
-                                            colors: [
-                                                Color.white.opacity(coordinator.isActive ? 0.22 : 0.40),
-                                                Color.white.opacity(0.04)
-                                            ],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        ),
-                                        lineWidth: 1
-                                    )
-                            )
-                            .shadow(
-                                color: (coordinator.isActive ? Color.black : Self.nordicEmerald).opacity(0.26),
-                                radius: 20,
-                                x: 0,
-                                y: 10
-                            )
-                    }
-                    .buttonStyle(LuxuryScaleButtonStyle())
-                    .accessibilityLabel(coordinator.isActive ? "Stoppa ledsagare" : "Starta ledsagare")
-                    .accessibilityHint(
-                        coordinator.isActive
-                            ? "Stänger av Ellen. Dubbeltryck med två fingrar var som helst på skärmen om du i stället vill ställa en röstfråga direkt."
-                            : "Startar Ellen med kamera, lokal säkerhet och röstsamtal."
-                    )
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 28)
+                        )
+                        .shadow(
+                            color: ambientGlowColor.opacity(coordinator.isActive ? 0.36 : 0.06),
+                            radius: 28,
+                            x: 0,
+                            y: 12
+                        )
+                        .scaleEffect(orbCoreScale)
                 }
+                .animation(.easeOut(duration: 0.18), value: coordinator.stateMachine.micLevelRms)
+                .animation(.easeInOut(duration: 0.35), value: coordinator.stateMachine.state)
+                .accessibilityHidden(true)
+
+                VStack(spacing: 10) {
+                    Text(headlineStateText)
+                        .font(.system(size: 23, weight: .semibold, design: .default))
+                        .tracking(-0.4)
+                        .foregroundColor(.white)
+                        .multilineTextAlignment(.center)
+
+                    Text(liveSubtitleText)
+                        .font(.system(size: 15, weight: .regular, design: .default))
+                        .lineSpacing(3)
+                        .foregroundColor(.white.opacity(0.68))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(4)
+                        .frame(maxWidth: 316)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 24)
+                .accessibilityElement(children: .combine)
             }
 
-            // Automatic 20-second True-OLED Pocket Lock ("Ficklås") during active walks:
-            // Turns ~99.5% of OLED pixels pure #000000 off, lowers display driver brightness to minimum,
-            // pauses GPU UI animations, and blocks accidental palm/pocket taps on "Stoppa ledsagare"!
-            if isPocketLockActive {
-                ZStack {
-                    Color.black
-                        .ignoresSafeArea()
+            Spacer()
 
-                    VStack(spacing: 8) {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundColor(.white.opacity(0.18))
-                        Text("Ficklås aktivt · Dubbeltryck för att väcka")
-                            .font(.system(size: 13, weight: .medium, design: .default))
-                            .foregroundColor(.white.opacity(0.18))
-                    }
-                    .accessibilityHidden(true)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    wakeScreen(withHaptic: true)
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityAddTraits(.isButton)
-                .accessibilityLabel("Ficklås aktivt, Ellen är igång")
-                .accessibilityHint("Skärmen är i strömsparande ficklås medan kameran är igång. Dubbeltryck för att låsa upp skärmen, eller dubbeltryck med två fingrar för att ställa en röstfråga direkt.")
-                .accessibilityAction {
-                    wakeScreen(withHaptic: true)
-                }
-                .transition(.opacity)
+            Button(action: {
+                wakeScreen()
+                coordinator.toggleSession()
+            }) {
+                Text(coordinator.isActive ? "Stoppa ledsagare" : "Starta ledsagare")
+                    .font(.system(size: 19, weight: .semibold, design: .default))
+                    .tracking(-0.2)
+                    .foregroundColor(coordinator.isActive ? .white : Color(red: 0.02, green: 0.05, blue: 0.03))
+                    .frame(maxWidth: .infinity, minHeight: 68)
+                    .background(
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: coordinator.isActive
+                                        ? [Self.titaniumSurface, Color(red: 0.071, green: 0.086, blue: 0.110)]
+                                        : [Color(red: 0.145, green: 0.878, blue: 0.478), Self.nordicEmerald],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                    )
+                    .overlay(
+                        Capsule()
+                            .stroke(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(coordinator.isActive ? 0.22 : 0.40),
+                                        Color.white.opacity(0.04)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 1
+                            )
+                    )
+                    .shadow(
+                        color: (coordinator.isActive ? Color.black : Self.nordicEmerald).opacity(0.26),
+                        radius: 20,
+                        x: 0,
+                        y: 10
+                    )
+            }
+            .buttonStyle(LuxuryScaleButtonStyle())
+            .accessibilityLabel(coordinator.isActive ? "Stoppa ledsagare" : "Starta ledsagare")
+            .accessibilityHint(
+                coordinator.isActive
+                    ? "Stänger av Ellen. Dubbeltryck med två fingrar var som helst på skärmen om du i stället vill ställa en röstfråga direkt."
+                    : "Startar Ellen med kamera, lokal säkerhet och röstsamtal."
+            )
+            .padding(.horizontal, 24)
+            .padding(.bottom, 28)
+        }
+    }
+
+    private var pocketLockOverlayView: some View {
+        ZStack {
+            Color.black
+                .ignoresSafeArea()
+
+            VStack(spacing: 8) {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundColor(.white.opacity(0.18))
+                Text("Ficklås aktivt · Dubbeltryck för att väcka")
+                    .font(.system(size: 13, weight: .medium, design: .default))
+                    .foregroundColor(.white.opacity(0.18))
+            }
+            .accessibilityHidden(true)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            wakeScreen(withHaptic: true)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel("Ficklås aktivt, Ellen är igång")
+        .accessibilityHint("Skärmen är i strömsparande ficklås medan kameran är igång. Dubbeltryck för att låsa upp skärmen, eller dubbeltryck med två fingrar för att ställa en röstfråga direkt.")
+        .accessibilityAction {
+            wakeScreen(withHaptic: true)
+        }
+        .transition(.opacity)
+    }
+
+    var body: some View {
+        ZStack {
+            if isPocketLockActive {
+                pocketLockOverlayView
+            } else {
+                unlockedInterfaceView
             }
         }
         .contentShape(Rectangle())
